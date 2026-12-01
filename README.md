@@ -1,0 +1,97 @@
+# LibGDLA
+
+LibGDLA is a C++17 distributed matrix library built on MPI, LibDDLA, and LibRI. Its matrix interface supports real and complex single and double precision. A LibDDLA handle selects CPU or GPU execution. Use a CUDA-enabled or HIP-enabled LibDDLA installation for the corresponding device backend.
+
+## Matrix interface
+
+Include `<gdla/gdla.hpp>` for initialization, matrix multiplication, Cholesky, and no-pivot LU. Initialize MPI with at least `MPI_THREAD_FUNNELED` before creating a LibGDLA context. All ranks share the configured grid and agree on axis definitions, operations, and coefficients. Destroy matrices and their context before `MPI_Finalize`. Existing callers may continue to pass a configured LibDDLA handle to `gdla::Grid`. Each matrix selects storage at construction from the grid’s DDLA handle. A CPU handle allocates host storage. A GPU handle allocates device storage for the local dense buffer or each present sparse tile. A, B and C can also be constructed directly from the same configured handle.
+
+```cpp
+// All ranks have initialized MPI and selected their rank-local device.
+auto context = gdla::init(MPI_COMM_WORLD, gdla::Backend::GPU);
+auto grid = context.grid();
+auto rows = gdla::Axis::fixed(5, 4);
+auto inner = gdla::Axis::fixed(7, 4);
+auto cols = gdla::Axis::fixed(6, 4);
+gdla::Matrix<double> a(grid, gdla::Format::Tiled, rows, inner);
+gdla::Matrix<double> b(grid, gdla::Format::Tiled, inner, cols);
+gdla::Matrix<double> c(grid, gdla::Format::Tiled, rows, cols);
+
+// Each rank supplies the nonzero tiles that it owns.
+if (a.owner(0, 0) == grid.rank()) {
+    auto tile = gdla::make_tile<double>(4, 4);
+    tile(0, 0) = 2.0;
+    a.set_tile(0, 0, tile);
+}
+if (b.owner(0, 0) == grid.rank()) {
+    auto tile = gdla::make_tile<double>(4, 4);
+    tile(0, 0) = 3.0;
+    b.set_tile(0, 0, tile);
+}
+gdla::gemm('N', 'N', 1.0, a, b, 0.0, c);    // C(0,0) = 6
+gdla::gemm('N', 'N', 1.0, a, b, 0.5, c);    // C(0,0) = 9
+```
+
+| Format | Local storage | Axis definition |
+|---|---|---|
+| `Dense` | Distributed column-major buffer with a LibDDLA descriptor | Fixed blocks |
+| `Tiled` | Present tiles have the full physical block size. Logical boundary padding is zero. | Fixed blocks |
+| `AtomPair` | Present atom pairs own variable-size row-major tiles | Ordered widths and optional physical atom IDs |
+
+Use `Axis::atom({4,7,3}, {10,42,19})` to define atom widths and IDs in logical order. Fixed axes may also carry IDs. Omitted IDs default to zero-based block ordinals. The process coordinates for block ordinals `(i,j)` are `(i % nprows, j % npcols)`. Ordinary tile access takes ordinals. `set_tile_by_id` accepts the corresponding IDs. `local_tile` returns an independent physical tile. `set_tile` imports a host LibRI tensor and clears boundary padding. On a GPU matrix, `local_tile` explicitly downloads one tile. For direct backend access use `dense_data()` with `dense_size()` and `descriptor()`, or `allocate_tile(i,j)` and `tile_data(i,j)` for a rank-owned sparse block. Raw sparse writes must maintain zero padding and the diagonal tile’s UPLO convention. Use the handle’s stream or order external writes before GEMM. `local_dense()` and `local_tiles()` expose host storage on CPU matrices. A host read after an asynchronous backend operation requires synchronization. Rebuild consumers and relink against the matching library because the matrix layout has changed.
+
+For half storage, pass `Structure::Hermitian` or `Structure::Triangular` and `Uplo::Upper` or `Uplo::Lower` to a Tiled or AtomPair matrix. Both axes must have the same cuts. Supply only tiles on the selected side. A diagonal tile has its full physical size. Import reconstructs the Hermitian half, including a real scalar diagonal, or zeros the unused triangular half.
+
+The `N`, `T`, and `C` operations apply before alignment is checked. Contracted logical boundaries must match. Two fixed-format operands must also have the same nominal contracted block size. Matching is by logical position in the supplied axis order. Dense × Dense produces Dense. Every other product preserves the outer axis IDs and produces Tiled when both outer axes are regular, allowing a short final logical block. Otherwise it produces AtomPair. These format rules apply to the allocating convenience function `multiply`. For `gemm` and `pgemm`, the caller chooses C’s format and supplies matching outer axes. Existing dense buffers and surviving sparse tile addresses stay valid across the call. New sparse fill-in is allocated on C’s backend. An input aliased with C is snapshotted on the same backend. GPU dense GEMM passes the three local backend pointers directly to LibDDLA. GPU tiled GEMM packs only rank-local panels and uses LibDDLA’s handle-selected transport for nonlocal data. Host-staged MPI may temporarily stage communicated panels. Partial sums stay in device memory. A caller-supplied triangular or Hermitian `C` selects the triangle to update. With nonzero beta, existing output tiles survive. With zero alpha, the result is beta times C.
+
+## Triangular updates and factorizations
+
+All operations below are collective. `gemm` and `pgemm` have the same interface. For an upper or lower triangular or Hermitian output, they compute the selected entries of `alpha * op(A) * op(B) + beta * C`. A triangular output reads as zero on the other side. A Hermitian output reads as the conjugate mirror of the selected side and has a real diagonal, even if the full product would be non-Hermitian. To update a triangle of a **general** square matrix and preserve its other entries, call `gdla::gemmt(gdla::Uplo::Upper, op_a, op_b, alpha, a, b, beta, c)` or `gdla::pgemmt`. Selection includes the scalar entries inside diagonal and boundary tiles.
+
+| Call | Result |
+|---|---|
+| `int info = gdla::potrf(uplo, A)` | Cholesky factorization of a positive-definite matrix. Lower gives `A = L Lᴴ`, upper gives `A = Uᴴ U`. A Hermitian input becomes a triangular factor. A general input retains the opposite triangle. |
+| `int info = gdla::potrs(uplo, factor, B)` | Solve `A X = B` from a successful Cholesky factorization. One or several right-hand sides are overwritten by their solutions. |
+| `int info = gdla::pgetrf_nopiv(A)` | Square or rectangular LU without pivoting. The output packs the strict lower part of unit-diagonal L below the diagonal and U on and above it. |
+
+Use `Uplo::Lower` or `Uplo::Upper` for Cholesky. An `info` of zero indicates success. A positive factorization `info` identifies the first failing **one-based scalar pivot**. A numerical failure leaves the input matrix intact. For `potrs`, supply a factor that completed with `info == 0`. A missing or zero factor diagonal is reported before the solution is published.
+
+Dense operations use the corresponding distributed LibDDLA routines. Aligned tiled and atom-pair factorizations keep tiles distributed, create fill-in as needed, and apply batched trailing updates. The current GPU factorization adapters use temporary rank-local host workspaces and return the resulting matrix to its original device backend. Layouts that require reblocking can use a distributed dense workspace, which can require more memory for sparse inputs. All operations return results in the original matrix or RHS format with its existing axis IDs. See [the numerical tests](tests/factor.cpp) for real and complex examples.
+
+## LibRPA contraction interfaces
+
+Include `<gdla/contractions.hpp>`. The Gamma-point ports support real FP64 and unrestricted output sectors. CPU GW also supports image-resolved multi-k contractions. `gdla::contractions::Native` stores each rank's contributions under an atom, partner atom, and relative cell. Inputs use LibRI tensors. Redistribution combines additive contributions before threshold screening.
+
+- `GW` takes `set_Cs`, `set_Ws`, and `set_Gs`. Call `cal_Sigmas` and read the locally owned blocks in `Sigmas`.
+- `Polarizability` takes `set_Cs`, `set_Gs_pos`, and `set_Gs_neg`. Call `cal_chi0s` and read `chi0s`.
+- `raw_exchange` reuses the GW solver with bare Coulomb and density inputs. Its caller applies the exchange sign.
+
+Select the atom-pair or scalar block-cyclic layout and CPU or GPU execution before collective setup. See [the LibRPA-compatible example and reference test](tests/contractions.cpp) for both layouts, basis dimensions, suffixes, and MPI ownership.
+
+### Periodic CWCG on CPU and GPU
+
+For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build. A default panel contains 32 terms on CPU or 256 on GPU across the communicator. An explicit panel size overrides either default. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers the four unrestricted GW attachments. Periodic scalar-tile GW and periodic polarizability are outside its scope.
+
+A persistent numerical block has one owner for its oriented atom pair and centered relative translation. Setters sum additive rank contributions and periodic aliases before strict max-norm screening, then balance surviving blocks by bytes. Each output owner computes and keeps its entire block. The calculation forms one distributed pair intermediate at a time and transfers requested operand blocks directly from their owners for each batch. Sparse key directories are replicated. `PeriodicGW::local_input_bytes()` counts numerical payload in all live input fields on this rank. Callers that keep their input maps must budget that additional memory separately.
+
+On GPU, the output owner batches equal shapes with `gemmBatched` and mixed shapes with `gemmVbatched`. Each term writes its own partial product. A reduction on the same device queue accumulates terms for each output block. MPI moves requested real-space blocks through host memory. At each stage the owner uploads its local input blocks, packs the right-hand C in the required order when needed, and downloads the completed local stage results. Scratch buffers are reused until solver destruction or a new parallel setup. The maximum number of simultaneous three-atom term products on any rank is bounded by the panel size.
+
+The periodic MPI tests compare real and complex results with original LibRI and check rank ownership on an eight-by-eight-by-eight mesh. See [the test](tests/periodic_gw.cpp) and [the periodic products](include/gdla/contractions/detail/periodic_products.hpp).
+
+## Build and test
+
+Supply a LibDDLA installation exposing the handle-based distributed and batched GEMM APIs, LibRI and cereal headers, MPI, and BLAS. The reference tests additionally use LibComm and OpenMP. CMake builds a static LibGDLA library by default. Set `-DBUILD_SHARED_LIBS=ON` for a shared library. GEMM, Cholesky and no-pivot LU are compiled for float, double and their complex counterparts. The GPU implementations dispatch through the selected LibDDLA backend. Use the C++ compiler and MPI ABI of the selected LibDDLA build.
+
+```sh
+cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/libddla \
+  -DLIBRI_INCLUDE_DIR=/path/to/LibRI/include \
+  -DCEREAL_INCLUDE_DIR=/path/to/cereal/include \
+  -DLIBCOMM_INCLUDE_DIR=/path/to/LibComm/include
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+cmake --install build --prefix /path/to/libgdla
+```
+
+Use `-DGDLA_TEST_GPU=ON` with a GPU-enabled dependency and a GPU allocation. The matrix, triangular-update, and factorization suites use 1, 4, and 6 CPU ranks and 1 and 4 GPU ranks. A two-rank failure-injection test verifies that all ranks can catch a panel allocation or decoding failure, preserve the previous output, and retry the multiplication. GPU contraction tests require one visible device per node-local rank. Use `-DBUILD_TESTING=OFF` to build and install the library, headers and CMake package without building reference tests.
+
+An installed consumer can use `find_package(LibGDLA CONFIG REQUIRED)` and link `gdla::gdla`. Make LibDDLA, LibRI, and cereal discoverable to the consumer. The license notice for the ported LibRI code is in [licenses/LibRI-NOTICE.md](licenses/LibRI-NOTICE.md).
