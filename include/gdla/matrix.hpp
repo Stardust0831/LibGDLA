@@ -1,6 +1,7 @@
 #pragma once
 
-#include <ddla/ddla_desc.h>
+#include <ddla/ddla.h>
+#include <ddla/ddla_vector.h>
 #include <RI/global/Tensor.hpp>
 
 #include <algorithm>
@@ -21,6 +22,10 @@ enum class Format { Dense, Tiled, AtomPair };
 enum class Structure { General, Triangular, Hermitian };
 enum class Uplo { Upper, Lower };
 
+namespace detail {
+template <class T> struct MatrixAccess;
+}
+
 // Borrow a configured LibDDLA handle. The caller owns its lifetime and must
 // keep its grid fixed while any associated Grid or Matrix is in use.
 class Grid {
@@ -35,6 +40,9 @@ public:
             throw std::invalid_argument("Invalid LibDDLA process grid");
     }
 
+    bool on_device() const {
+        return !host_workspace_ && ddla::ddlaGetBackend(handle_) == ddla::DdlaBackend::GPU;
+    }
     ddla::DdlaHandle_t handle() const { return handle_; }
     MPI_Comm comm() const { return ddla::ddlaGetCommunicator(handle_); }
     int rank() const { return ddla::ddlaGetRank(handle_); }
@@ -50,8 +58,10 @@ public:
     }
 
 private:
-    ddla::DdlaHandle_t handle_;
-    int nrows_, ncols_, myrow_, mycol_;
+  template <class T> friend struct detail::MatrixAccess;
+  bool host_workspace_ = false;
+  ddla::DdlaHandle_t handle_;
+  int nrows_, ncols_, myrow_, mycol_;
 };
 
 // Logical partition and optional physical atom IDs in ownership order.
@@ -150,10 +160,14 @@ public:
     using Tile = RI::Tensor<T>;
     using TileMap = std::map<std::pair<int,int>, Tile>;
 
+    Matrix(ddla::DdlaHandle_t handle, Format format, Axis rows, Axis cols,
+           Structure structure = Structure::General, Uplo uplo = Uplo::Lower)
+        : Matrix(Grid(handle), format, std::move(rows), std::move(cols), structure, uplo) {}
+
     Matrix(const Grid& grid, Format format, Axis rows, Axis cols,
            Structure structure = Structure::General, Uplo uplo = Uplo::Lower)
         : grid_(grid), format_(format), rows_(std::move(rows)), cols_(std::move(cols)),
-          structure_(structure), uplo_(uplo) {
+          structure_(structure), uplo_(uplo), device_dense_(grid.handle()) {
         if (format_ != Format::AtomPair && (!rows_.fixed_size() || !cols_.fixed_size()))
             throw std::invalid_argument("Dense and Tiled matrices need fixed block sizes");
         if (structure_ != Structure::General) {
@@ -176,14 +190,24 @@ public:
             if (local_cols && lld > dense_.max_size() / local_cols)
                 throw std::length_error("Local dense matrix exceeds addressable memory");
             // Some BLAS libraries require a valid pointer even on empty ranks.
-            dense_.resize(std::max<std::size_t>(1, lld * local_cols));
+            const auto count = std::max<std::size_t>(1, lld * local_cols);
+            if (on_device()) {
+                device_dense_.resize(count);
+                ddla::DDLA_CHECK(
+                    ddla::ddlaMemset(grid_.handle(), device_dense_.data(), 0, count * sizeof(T)));
+            } else
+                dense_.resize(count);
         }
     }
 
     // RI::Tensor copies normally share storage. Matrix has value semantics.
     Matrix(const Matrix& x)
-        : grid_(x.grid_), format_(x.format_), rows_(x.rows_), cols_(x.cols_),
-          structure_(x.structure_), uplo_(x.uplo_), desc_(x.desc_), dense_(x.dense_) {
+        : grid_(x.grid_), format_(x.format_), rows_(x.rows_), cols_(x.cols_), structure_(x.structure_),
+          uplo_(x.uplo_), desc_(x.desc_), dense_(x.dense_), device_dense_(x.grid_.handle()) {
+        if (!x.device_dense_.empty())
+            copy_buffer(device_dense_, x.device_dense_);
+        for (const auto& [key, tile] : x.device_tiles_)
+            copy_buffer(device_tiles_.try_emplace(key, grid_.handle()).first->second, tile);
         for (const auto& item : x.tiles_)
             tiles_.emplace(item.first, clone(item.second));
     }
@@ -225,14 +249,80 @@ public:
 
     bool has_local(int row, int col) const {
         if (owner(row, col) != grid_.rank() || !stored_side(row, col)) return false;
-        return format_ == Format::Dense || tiles_.count(key(row, col)) != 0;
+        return format_ == Format::Dense ||
+               (on_device() ? device_tiles_.count(key(row, col)) : tiles_.count(key(row, col)));
     }
 
     // The map uses physical IDs; all subscripted tile methods use ordinals.
     // Treat RI tensors exposed by this read-only view as immutable.
-    const TileMap& local_tiles() const { return tiles_; }
-    const std::vector<T>& local_dense() const { require_dense(); return dense_; }
-    std::vector<T>& local_dense() { require_dense(); return dense_; }
+    bool on_device() const { return grid_.on_device(); }
+    const TileMap& local_tiles() const {
+        require_host();
+        return tiles_;
+    }
+    const std::vector<T>& local_dense() const {
+        require_dense();
+        require_host();
+        return dense_;
+    }
+    std::vector<T>& local_dense() {
+        require_dense();
+        require_host();
+        return dense_;
+    }
+
+    // Backend pointers can be passed directly to operations on the grid handle.
+    // Dense data is descriptor-local column-major. Sparse tiles are row-major.
+    std::size_t local_dense_offset(int row, int col) const {
+        require_dense();
+        require_owner(row, col);
+        return dense_start(row, col);
+    }
+    std::size_t dense_size() const {
+        require_dense();
+        return on_device() ? device_dense_.size() : dense_.size();
+    }
+    const T* dense_data() const {
+        require_dense();
+        return on_device() ? device_dense_.data() : dense_.data();
+    }
+    T* dense_data() { return const_cast<T*>(std::as_const(*this).dense_data()); }
+    const T* tile_data(int row, int col) const {
+        require_owner(row, col);
+        if (format_ == Format::Dense)
+            throw std::logic_error("Use dense_data for Dense");
+        if (!has_local(row, col))
+            return nullptr;
+        return on_device() ? device_tiles_.at(key(row, col)).data() : tiles_.at(key(row, col)).ptr();
+    }
+    T* tile_data(int row, int col) { return const_cast<T*>(std::as_const(*this).tile_data(row, col)); }
+    T* allocate_tile(int row, int col) {
+        require_owner(row, col);
+        if (format_ == Format::Dense || !stored_side(row, col))
+            throw std::invalid_argument("Expected a stored sparse tile");
+        if (!on_device())
+            return detail::MatrixAccess<T>::ensure(*this, row, col).ptr();
+        const auto id = key(row, col);
+        auto it = device_tiles_.find(id);
+        if (it == device_tiles_.end()) {
+            ddla::vector<T> buf(grid_.handle(), std::size_t(physical_rows(row)) * physical_cols(col));
+            ddla::DDLA_CHECK(ddla::ddlaMemset(grid_.handle(), buf.data(), 0, buf.size() * sizeof(T)));
+            it = device_tiles_.emplace(id, std::move(buf)).first;
+        }
+        return it->second.data();
+    }
+    template <class F> void for_each_local_tile(F visit) const {
+        if (format_ == Format::Dense)
+            throw std::logic_error("Sparse tile enumeration requires sparse storage");
+        auto each = [&](const auto& tiles) {
+            for (const auto& item : tiles)
+                visit(rows_.ordinal(item.first.first), cols_.ordinal(item.first.second));
+        };
+        if (on_device())
+            each(device_tiles_);
+        else
+            each(tiles_);
+    }
     const int* descriptor() const { require_dense(); return desc_.data(); }
 
     // Return an independent, row-major physical tile. Dense edge tiles are
@@ -240,11 +330,28 @@ public:
     Tile local_tile(int row, int col) const {
         require_owner(row, col);
         if (format_ != Format::Dense) {
+            if (on_device()) {
+                const T* src = tile_data(row, col);
+                if (!src)
+                    return {};
+                auto out = make_tile<T>(physical_rows(row), physical_cols(col));
+                transfer(out.ptr(), src, out.data->size());
+                return out;
+            }
             const auto it = tiles_.find(key(row, col));
             return it == tiles_.end() ? Tile{} : clone(it->second);
         }
         Tile out = make_tile<T>(physical_rows(row), physical_cols(col));
         const auto start = dense_start(row, col);
+        if (on_device()) {
+            const int nr = rows_.width(row), nc = cols_.width(col);
+            std::vector<T> host(std::size_t(nr) * nc);
+            copy_dense_tile(host.data(), row, col, false);
+            for (int j = 0; j < nc; ++j)
+                for (int i = 0; i < nr; ++i)
+                    out(i, j) = host[i + std::size_t(j) * nr];
+            return out;
+        }
         for (int j = 0; j < cols_.width(col); ++j)
             for (int i = 0; i < rows_.width(row); ++i)
                 out(i,j) = dense_[start + i + std::size_t(j) * desc_[ddla::DDLA_LLD_]];
@@ -265,6 +372,14 @@ public:
             value.data->size() != value.shape[0] * value.shape[1])
             throw std::invalid_argument("Tile shape does not match matrix partition");
         if (format_ == Format::Dense) {
+            if (on_device()) {
+                std::vector<T> host(std::size_t(nr) * nc);
+                for (int j = 0; j < nc; ++j)
+                    for (int i = 0; i < nr; ++i)
+                        host[i + std::size_t(j) * nr] = value(i, j);
+                copy_dense_tile(host.data(), row, col, true);
+                return;
+            }
             const auto start = dense_start(row, col);
             for (int j = 0; j < nc; ++j)
                 for (int i = 0; i < nr; ++i)
@@ -287,7 +402,13 @@ public:
                 }
             }
         }
-        tiles_.insert_or_assign(key(row, col), std::move(tile));
+        if (on_device())
+            transfer(allocate_tile(row, col), tile.ptr(), tile.data->size());
+        else {
+            auto inserted = tiles_.try_emplace(key(row, col), std::move(tile));
+            if (!inserted.second)
+                std::copy_n(tile.ptr(), tile.data->size(), inserted.first->second.ptr());
+        }
     }
 
     void set_tile_by_id(int row_id, int col_id, const Tile& value) {
@@ -296,6 +417,29 @@ public:
 
 private:
     friend struct detail::MatrixAccess<T>;
+    void require_host() const {
+        if (on_device())
+            throw std::logic_error(
+                "GPU matrix: use dense_data, tile_data or local_tile for a host copy");
+    }
+    void copy_buffer(ddla::vector<T>& dst, const ddla::vector<T>& src) {
+        dst.resize(src.size());
+        ddla::DDLA_CHECK(
+            ddla::ddlaMemcpy(grid_.handle(), dst.data(), src.data(), src.size() * sizeof(T)));
+    }
+    void transfer(T* dst, const T* src, std::size_t count) const {
+        ddla::DDLA_CHECK(ddla::ddlaMemcpy(grid_.handle(), dst, src, count * sizeof(T)));
+        ddla::DDLA_CHECK(ddla::ddlaSynchronize(grid_.handle()));
+    }
+    void copy_dense_tile(T* host, int row, int col, bool upload) const {
+        const std::size_t width = std::size_t(rows_.width(row)) * sizeof(T);
+        const std::size_t pitch = std::size_t(desc_[ddla::DDLA_LLD_]) * sizeof(T);
+        T* device = const_cast<T*>(device_dense_.data()) + dense_start(row, col);
+        ddla::DDLA_CHECK(ddla::ddlaMemcpy2D(grid_.handle(), upload ? device : host,
+                                            upload ? pitch : width, upload ? host : device,
+                                            upload ? width : pitch, width, cols_.width(col)));
+        ddla::DDLA_CHECK(ddla::ddlaSynchronize(grid_.handle()));
+    }
     static Tile clone(const Tile& t) {
         return Tile(t.shape, std::make_shared<std::valarray<T>>(*t.data));
     }
@@ -324,6 +468,8 @@ private:
     std::array<int, ddla::DDLA_DLEN_> desc_{};
     std::vector<T> dense_;
     TileMap tiles_;
+    ddla::vector<T> device_dense_;
+    std::map<std::pair<int, int>, ddla::vector<T>> device_tiles_;
 };
 
 namespace detail {
@@ -331,6 +477,40 @@ namespace detail {
 // Callers must preserve zero padding before exposing the matrix to users.
 template<class T>
 struct MatrixAccess {
+    static void publish_host_tiles(Matrix<T>& dst, Matrix<T>& src) {
+        for (auto it = dst.tiles_.begin(); it != dst.tiles_.end();) {
+            auto updated = src.tiles_.find(it->first);
+            if (updated == src.tiles_.end())
+                it = dst.tiles_.erase(it);
+            else {
+                std::copy_n(updated->second.ptr(), updated->second.data->size(), it->second.ptr());
+                src.tiles_.erase(updated);
+                ++it;
+            }
+        }
+        dst.tiles_.merge(src.tiles_);
+    }
+    static Grid host_workspace(Grid grid) {
+        grid.host_workspace_ = true;
+        return grid;
+    }
+    static Matrix<T> copy_to(const Matrix<T>& src, Grid grid) {
+        Matrix<T> dst(grid, src.format(), src.rows(), src.cols(), src.structure(), src.uplo());
+        if (src.format() == Format::Dense)
+            dst.transfer(dst.dense_data(), src.dense_data(), src.dense_size());
+        else
+            src.for_each_local_tile([&](int i, int j) {
+                dst.transfer(dst.allocate_tile(i, j), src.tile_data(i, j),
+                             std::size_t(src.physical_rows(i)) * src.physical_cols(j));
+            });
+        return dst;
+    }
+    static void erase(Matrix<T>& m, int i, int j) {
+        if (m.on_device())
+            m.device_tiles_.erase(m.key(i, j));
+        else
+            m.tiles_.erase(m.key(i, j));
+    }
     static RI::Tensor<T>& ensure(Matrix<T>& matrix, int row, int col) {
         if (matrix.format_ == Format::Dense || !matrix.stored_side(row, col))
             throw std::logic_error("Tile accumulation requires a stored sparse output block");
