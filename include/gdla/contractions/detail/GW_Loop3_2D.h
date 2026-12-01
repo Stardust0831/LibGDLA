@@ -1,0 +1,222 @@
+// Adapted from the LibRI loop3-2d-contractions branch for LibGDLA.
+// See licenses/LibRI-NOTICE.md and licenses/LibRI-LGPL-3.0.txt.
+#pragma once
+
+#include "GW_AtomPair.h"
+#include "../periodic_gw.hpp"
+#include "GW_Block2D.h"
+#include "Loop3_2D.h"
+#include <memory>
+#if DDLA_HAS_GPU
+#include <optional>
+#endif
+
+namespace gdla::contractions::detail {
+
+// Opt-in real, period-one GW on a scalar-basis block-cyclic process grid.
+// Specify the basis before set_parallel. Each rank enters the same setters
+// and contractions in the same order, as in GW_AtomPair.
+class GW_BlockCyclic : public GW_AtomPair {
+public:
+    void use_gpu(bool enabled = true) {
+        if (grid_ || periodic_) throw std::logic_error("Select the GW backend before set_parallel");
+        gpu_requested_ = enabled;
+    }
+    void use_dense_blocks(Basis ao, Basis aux, int block_size = 64) {
+        if (periodic_) throw std::logic_error("Select the GW layout before set_parallel");
+        GW_AtomPair::use_atom_pairs(std::move(ao), std::move(aux));
+        selected_ = true;
+        edge_ = block_size;
+    }
+    void use_atom_pairs(Basis ao, Basis aux) {
+        if (periodic_) throw std::logic_error("Select the GW layout before set_parallel");
+        GW_AtomPair::use_atom_pairs(std::move(ao), std::move(aux));
+        selected_ = false;
+    }
+    void set_parallel(const MPI_Comm &comm, const std::map<int, Position> &positions,
+                      const std::array<Position, 3> &lattice, const Cell &period) {
+        Cell root_period=period;
+        MPI_Bcast(root_period.data(),3,MPI_INT,0,comm);
+        periodic_detail::require(comm,root_period==period,"Inconsistent GW periods");
+        if (period != Cell{1,1,1}) {
+            periodic_detail::require(comm,!selected_,
+                                     "Multi-k GW requires the image-resolved atom-pair layout");
+            auto next=std::make_unique<PeriodicGW<double>>(ao_,aux_);
+            next->use_gpu(gpu_requested_);
+            next->set_parallel(comm,positions,lattice,period);
+            GW_BlockCyclic::Sigmas.clear();
+            inputs_.clear(); grid_.reset(); axes_.reset(); layout_.reset(); gpu_pair_products_.reset();
+#if DDLA_HAS_GPU
+            block_gpu_.reset();
+#endif
+            periodic_=std::move(next);
+            return;
+        }
+        periodic_.reset();
+        const bool gamma = period == Cell{1,1,1} && !ao_.empty();
+        int mode = selected_ ? edge_ : 0;
+        if ((selected_ && mode <= 0) || (!gamma && (selected_ || gpu_requested_))) mode = -1;
+        Loop3::detail::validate_options(comm, mode, gpu_requested_);
+#if DDLA_HAS_GPU
+        block_gpu_.reset();
+#endif
+        gpu_pair_products_.reset();
+        layout_.reset();
+        axes_.reset();
+        GW_AtomPair::set_parallel(comm, positions, lattice, period);
+        if (selected_) {
+            axes_ = std::make_unique<Block2D::BasisAxes>(*grid_, ao_, aux_);
+            layout_ = std::make_unique<BlockCyclic::Layout>(*grid_, edge_);
+#if DDLA_HAS_GPU
+            if (gpu_requested_)
+                block_gpu_ = std::make_unique<BlockGPU>(grid_->comm());
+#endif
+        } else if (gpu_requested_) {
+            Pair2D::detail::check_basis(*grid_, ao_, aux_);
+            auto products = std::make_unique<Loop3::detail::Products>(*grid_);
+            products->enable_gpu();
+            gpu_pair_products_ = std::move(products);
+        }
+    }
+    bool uses_reordered_pairs() const { return !periodic_ && GW_AtomPair::uses_reordered_pairs(); }
+    bool uses_atom_pairs() const { return bool(periodic_) || GW_AtomPair::uses_atom_pairs(); }
+    bool uses_dense_blocks() const { return bool(layout_); }
+
+    void set_Cs(const Native &in, double threshold, const std::string &suffix = "") {
+        if (periodic_) return periodic_->set_Cs(in,threshold,suffix);
+        if (!uses_dense_blocks()) return GW_AtomPair::set_Cs(in, threshold, suffix);
+        set_field("Cs_", 'C', suffix, in, threshold);
+    }
+    void set_Ws(const Native &in, double threshold, const std::string &suffix = "") {
+        if (periodic_) return periodic_->set_Ws(in,threshold,suffix);
+        if (!uses_dense_blocks()) return GW_AtomPair::set_Ws(in, threshold, suffix);
+        set_field("Ws_", 'W', suffix, in, threshold);
+    }
+    void set_Gs(const Native &in, double threshold, const std::string &suffix = "") {
+        if (periodic_) return periodic_->set_Gs(in,threshold,suffix);
+        if (!uses_dense_blocks()) return GW_AtomPair::set_Gs(in, threshold, suffix);
+        set_field("Gs_", 'G', suffix, in, threshold);
+    }
+    void free_Cs(const std::string &suffix = "") {
+        if (periodic_) return periodic_->free_Cs(suffix);
+        if (!uses_dense_blocks()) {
+            GW_AtomPair::free_Cs(suffix);
+            if (gpu_pair_products_) gpu_pair_products_->release_atom_pair_workspace();
+            return;
+        }
+        inputs_.erase("Cs_" + suffix);
+#if DDLA_HAS_GPU
+        if (block_gpu_) block_gpu_->workspace.reset();
+#endif
+    }
+    void free_Ws(const std::string &suffix = "") {
+        if (periodic_) return periodic_->free_Ws(suffix);
+        if (!uses_dense_blocks()) return GW_AtomPair::free_Ws(suffix);
+        inputs_.erase("Ws_" + suffix);
+    }
+    void free_Gs(const std::string &suffix = "") {
+        if (periodic_) return periodic_->free_Gs(suffix);
+        if (!uses_dense_blocks()) return GW_AtomPair::free_Gs(suffix);
+        inputs_.erase("Gs_" + suffix);
+    }
+    void cal_Sigmas(const std::array<std::string,3> &suffix = {"","",""}) {
+        if (periodic_) {
+            periodic_->cal_Sigmas(suffix);
+            Sigmas=std::move(periodic_->Sigmas);
+            return;
+        }
+        if (!layout_ && !gpu_pair_products_) return GW_AtomPair::cal_Sigmas(suffix);
+        const auto c = inputs_.find("Cs_" + suffix[0]);
+        const auto w = inputs_.find("Ws_" + suffix[1]);
+        const auto g = inputs_.find("Gs_" + suffix[2]);
+        int available = c != inputs_.end() && w != inputs_.end() && g != inputs_.end();
+        MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, grid_->comm());
+        if (!available) throw std::invalid_argument("Missing C, W or G for 2D GW");
+        Tiles out;
+        if (gpu_pair_products_) {
+            contract_atom_pairs_gpu(c->second, w->second, g->second, out);
+        }
+#if DDLA_HAS_GPU
+        else if (block_gpu_) {
+            auto& workspace = block_gpu_->workspace;
+            if (!workspace) workspace.emplace(block_gpu_->context.queue());
+            Block2D::detail::contract_owned_gpu(*grid_, ao_, aux_, *axes_, *layout_,
+                                               c->second, w->second, g->second, out, *workspace);
+        }
+#endif
+        else {
+            Block2D::contract_owned(*grid_, ao_, aux_, *axes_, *layout_, c->second, w->second, g->second, out);
+        }
+        Sigmas = gw_output(std::move(out));
+    }
+
+private:
+    std::unique_ptr<PeriodicGW<double>> periodic_;
+    bool selected_ = false;
+    bool gpu_requested_ = false;
+    int edge_ = 64;
+    std::unique_ptr<Block2D::BasisAxes> axes_;
+    std::unique_ptr<BlockCyclic::Layout> layout_;
+    std::unique_ptr<Loop3::detail::Products> gpu_pair_products_;
+#if DDLA_HAS_GPU
+    struct BlockGPU {
+        explicit BlockGPU(MPI_Comm comm) : context(comm) {}
+        GPU_Backend::Context context;
+        std::optional<BlockCyclic::detail::GPUSummaWorkspace> workspace;
+    };
+    std::unique_ptr<BlockGPU> block_gpu_;
+#endif
+
+    void contract_atom_pairs_gpu(const Tiles& c, const Tiles& w, const Tiles& g, Tiles& out) {
+        const auto& grid = *grid_;
+        Pair2D::detail::check_field(grid, c, ao_, aux_, 'C');
+        Pair2D::detail::check_field(grid, w, ao_, aux_, 'W');
+        Pair2D::detail::check_field(grid, g, ao_, aux_, 'G');
+
+        const auto compound = Loop3::detail::compound(aux_, ao_);
+        const auto weights = Pair2D::local_weights(grid, w);
+        auto& products = *gpu_pair_products_;
+        auto add = [&out](Tiles contribution) {
+            for (auto& item : contribution) {
+                auto entry = out.try_emplace(item.first, std::move(item.second));
+                if (!entry.second) *entry.first->second.data += *item.second.data;
+            }
+        };
+        {
+            // Reuse X for the direct term and the weighted intermediate H.
+            auto x = products(c, false, g, false, compound, ao_, ao_);
+            auto direct = Pair2D::detail::slots(grid);
+            auto h = Pair2D::weight_x(grid, ao_, aux_, c, w, g, weights, std::move(x), direct);
+            out = Pair2D::detail::release(grid, direct);
+            add(products(h, false, c, false, ao_, compound, ao_));
+        }
+
+        const Loop3::Dims dims{aux_, ao_, ao_};
+        auto t = [&] {
+            auto y = products(g, false, c, true, ao_, ao_, compound);
+            return Loop3::detail::close_right(grid, dims, dims, y, w, false);
+        }();
+        add(products(c, true, t, false, ao_, compound, ao_));
+    }
+
+    void set_field(const std::string &prefix, char role, const std::string &suffix,
+                   const Native &input, double threshold) {
+        auto tiles = screened_tiles(prefix, input, threshold, role == 'C' ? 3 : 2);
+        for (auto it = tiles.begin(); it != tiles.end();) {
+            auto& t = it->second;
+            // The dense representation previously dropped all-zero blocks on
+            // conversion to pairs, even for a negative screening threshold.
+            if (threshold < 0 && std::all_of(t.ptr(), t.ptr() + t.shape.get_shape_all(),
+                                             [](double value) { return value == 0.0; })) {
+                it = tiles.erase(it);
+            } else {
+                // Preserve the original setter's snapshot if the owner is also
+                // the input sender (Tensor copies can share their storage).
+                if (t.data.use_count() != 1) t = t.copy();
+                ++it;
+            }
+        }
+        inputs_.insert_or_assign(prefix + suffix, std::move(tiles));
+    }
+};
+} // namespace gdla::contractions::detail

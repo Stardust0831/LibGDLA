@@ -1,0 +1,120 @@
+#pragma once
+#include "periodic_distribution.hpp"
+#include <RI/global/Blas_Interface.h>
+
+namespace gdla::contractions::periodic_detail {
+enum class Stage { LeftCG, RightCG, Close22, Close21, Close12, Pair11, Close11 };
+struct Term {
+    Key out;
+    std::array<Key,3> input;
+};
+struct Operands {
+    std::array<Field,3> field;
+    int count;
+};
+inline Operands operands(Stage stage) {
+    switch (stage) {
+    case Stage::LeftCG: case Stage::RightCG: return {{C,G,G},2};
+    case Stage::Pair11: return {{C,W,G},3};
+    case Stage::Close11: return {{H,C,C},2};
+    default: return {{X,W,C},3};
+    }
+}
+
+// Metadata-only sparse joins. Each loop pairs at most two independent translations.
+template<class Emit>
+void visit(Stage stage,const Directory& cs,const Directory& ws,const Directory& gs,
+           const Directory& tmp,Cell period,Emit emit) {
+    std::map<int,std::vector<Key>> by_atom;
+    if (stage==Stage::LeftCG || stage==Stage::RightCG) {
+        const bool right = stage==Stage::RightCG;
+        for (const auto& [g,owner] : gs) by_atom[g[right ? 1 : 0]].push_back(g);
+        for (const auto& [c,owner] : cs) for (const auto& g : by_atom[c[1]]) {
+            auto r = right ? displacement(cell(c),{},cell(g),period)
+                           : displacement(cell(c),cell(g),{},period);
+            emit(Term{key(c[0],g[right ? 0 : 1],r),{c,g,{}}});
+        }
+        return;
+    }
+    for (const auto& [c,owner] : cs) by_atom[c[0]].push_back(c);
+    if (stage==Stage::Close11) {
+        for (const auto& [h,owner] : tmp) for (const auto& c : by_atom[h[1]])
+            emit(Term{key(h[0],c[1],displacement(cell(h),cell(c),{},period)),{h,c,{}}});
+        return;
+    }
+    for (const auto& [w,owner] : ws) {
+        if (stage==Stage::Pair11) {
+            if (!gs.count(w)) continue;
+            for (const auto& c : by_atom[w[0]])
+                emit(Term{key(c[1],w[1],displacement(cell(w),{},cell(c),period)),{c,w,w}});
+            continue;
+        }
+        const bool reverse=stage==Stage::Close12;
+        for (const auto& c : by_atom[w[reverse ? 0 : 1]]) {
+            Key x,out;
+            if (stage==Stage::Close22) {
+                x=key(w[0],c[1],displacement(cell(w),cell(c),{},period));
+                out=w;
+            } else if (reverse) {
+                x=key(w[1],w[0],displacement({},{},cell(w),period));
+                out=key(c[1],w[1],displacement(cell(w),{},cell(c),period));
+            } else {
+                x=w;
+                out=key(w[0],c[1],displacement(cell(w),cell(c),{},period));
+            }
+            if (tmp.count(x)) emit(Term{out,{x,w,c}});
+        }
+    }
+}
+
+template<class T>
+void gemm(bool ta,bool tb,int m,int n,int k,const T* a,const T* b,T* out,bool add=false) {
+    RI::Blas_Interface::gemm(ta?'T':'N',tb?'T':'N',m,n,k,T(1),a,ta?m:k,
+                             b,tb?k:n,add?T(1):T(0),out,n);
+}
+
+template<class T>
+void product(Stage stage,const RI::Tensor<T>& a,const RI::Tensor<T>& b,
+             const RI::Tensor<T>* third,RI::Tensor<T>& out) {
+    if (stage==Stage::LeftCG || stage==Stage::RightCG) {
+        gemm(false,stage==Stage::RightCG,a.shape[0]*a.shape[1],out.shape[2],a.shape[2],
+             a.ptr(),b.ptr(),out.ptr(),true);
+        return;
+    }
+    if (stage==Stage::Close11) {
+        gemm(false,false,out.shape[0],out.shape[1],a.shape[1]*a.shape[2],
+             a.ptr(),b.ptr(),out.ptr(),true);
+        return;
+    }
+    const auto& c=*third;
+    if (stage==Stage::Pair11) {
+        // C(u,p,i)^T W(u,v) -> (p,i,v). Reorder to (i,v,p) before G(p,s).
+        const size_t u=a.shape[0],p=a.shape[1],i=a.shape[2],v=b.shape[1],s=c.shape[1];
+        RI::Tensor<T> t({p,i,v}), packed({i,v,p});
+        gemm(true,false,p*i,v,u,a.ptr(),b.ptr(),t.ptr());
+        for (size_t n=0;n<i;++n) for (size_t h=0;h<v;++h)
+            for (size_t f=0;f<p;++f) packed(n,h,f)=t(f,n,h);
+        gemm(false,false,i*v,s,p,packed.ptr(),c.ptr(),out.ptr(),true);
+        return;
+    }
+    const bool reverse=stage==Stage::Close12;
+    const size_t u=a.shape[0], p=a.shape[1], j=a.shape[2];
+    const size_t v=c.shape[0];
+    RI::Tensor<T> y({v,p,j}), packed({p,v,j});
+    gemm(!reverse,false,v,p*j,u,b.ptr(),a.ptr(),y.ptr());
+    for (size_t f=0;f<p;++f) for (size_t h=0;h<v;++h)
+        std::copy_n(&y(h,f,0),j,&packed(f,h,0));
+    if (stage==Stage::Close22) {
+        const size_t s=c.shape[1];
+        RI::Tensor<T> right({s,v,j});
+        for (size_t f=0;f<s;++f) for (size_t h=0;h<v;++h)
+            std::copy_n(&c(h,f,0),j,&right(f,h,0));
+        gemm(false,true,p,s,v*j,packed.ptr(),right.ptr(),out.ptr(),true);
+    } else if (reverse) {
+        // Directly accumulate the transpose of packed * C into physical (I,B).
+        gemm(true,true,c.shape[2],p,v*j,c.ptr(),packed.ptr(),out.ptr(),true);
+    } else {
+        gemm(false,false,p,c.shape[2],v*j,packed.ptr(),c.ptr(),out.ptr(),true);
+    }
+}
+} // namespace gdla::contractions::periodic_detail

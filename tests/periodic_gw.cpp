@@ -1,0 +1,178 @@
+#include <gdla/contractions.hpp>
+#include <RI/physics/GW.h>
+#include <cmath>
+#include <iostream>
+
+namespace {
+using namespace gdla::contractions;
+using Point=std::array<double,3>;
+const std::array<Point,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
+const Basis ao{{3,2},{8,1}}, aux{{3,1},{8,2}};
+const std::map<int,Point> positions{{3,{0,0,0}},{8,{.5,.5,.5}}};
+template<class T> using Input=typename PeriodicGW<T>::Native;
+
+template<class T>
+Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
+    Input<T> result;
+    int id=0;
+    for (auto [a,p] : ao) for (auto [b,q] : ao)
+        for (int x=0;x<period[0];++x) for (int y=0;y<period[1];++y,++id) {
+            if ((id+f*3)%7==4) continue;
+            RI::Shape_Vector shape{p,q};
+            if (f==0) shape={aux.at(a),p,q};
+            if (f==1) shape={aux.at(a),aux.at(b)};
+            auto add=[&](int owner,Cell r,double fraction) {
+                if (rank!=owner) return;
+                RI::Tensor<T> t(shape);
+                for (size_t i=0;i<shape.get_shape_all();++i) {
+                    double re=double((id*3+i+f)%13+1)/19;
+                    if ((id+i)%3==0) re=-re;
+                    if constexpr (std::is_same_v<T,double>) t.ptr()[i]=fraction*re;
+                    else t.ptr()[i]=fraction*T(re,double(int((id+f*2+i)%5)-2)/11);
+                }
+                result[a][{b,r}]=std::move(t);
+            };
+            add(id%ranks,{x,y,0},split ? .25 : 1);
+            if (split) add((id+1)%ranks,{x-period[0],y+period[1],0},.75);
+        }
+    return result;
+}
+
+template<class T>
+void verify(int rank,int ranks,Cell period,bool gpu) {
+    auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
+    PeriodicGW<T> gw(ao,aux,7);
+    gw.use_gpu(gpu);
+    gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+    gw.set_Cs(field(0),.15,"c"); gw.set_Ws(field(1),.15,"w"); gw.set_Gs(field(2),.15,"g");
+    gw.cal_Sigmas({"c","w","g"});
+    Input<T> ref;
+    if (!rank) {
+        RI::GW<int,int,3,T> original;
+        original.set_parallel(MPI_COMM_SELF,positions,lattice,period);
+        original.set_symmetry(false,{});
+        original.set_Cs(fixture<T>(0,0,1,period,false),.15);
+        original.set_Ws(fixture<T>(1,0,1,period,false),.15);
+        original.set_Gs(fixture<T>(2,0,1,period,false),.15);
+        original.cal_Sigmas();
+        ref=std::move(original.Sigmas);
+    }
+    double error=0;
+    int bad=0;
+    for (auto [a,p] : ao) for (auto [b,q] : ao)
+        for (int x=-period[0]/2;x<(period[0]+1)/2;++x)
+            for (int y=-period[1]/2;y<(period[1]+1)/2;++y) {
+                auto k=std::make_pair(b,Cell{x,y,0});
+                int present=gw.Sigmas.count(a) && gw.Sigmas.at(a).count(k);
+                std::vector<T> value(p*q);
+                if (present) {
+                    const auto& t=gw.Sigmas.at(a).at(k);
+                    if (t.shape.size()!=2 || t.shape[0]!=p || t.shape[1]!=q) bad=1;
+                    else std::copy_n(t.ptr(),p*q,value.data());
+                }
+                MPI_Allreduce(MPI_IN_PLACE,&present,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE,value.data(),int(p*q),periodic_detail::datatype<T>(),MPI_SUM,MPI_COMM_WORLD);
+                if (present>1) bad=1;
+                if (!rank) {
+                    auto it=ref[a].find(k);
+                    if (it!=ref[a].end() && it->second.norm(2)>1e-12 && present!=1) bad=1;
+                    for (size_t i=0;i<p*q;++i) {
+                        double d=std::abs(value[i]-(it==ref[a].end() ? T(0) : it->second.ptr()[i]));
+                        if (!std::isfinite(d)) bad=1;
+                        error=std::max(error,d);
+                    }
+                }
+            }
+    if constexpr (std::is_same_v<T,double>) {
+        GW api;
+        api.use_atom_pairs(ao,aux);
+        api.use_gpu(gpu);
+        api.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        api.set_Cs(field(0),.15); api.set_Ws(field(1),.15); api.set_Gs(field(2),.15);
+        api.cal_Sigmas();
+        if (api.Sigmas.size()!=gw.Sigmas.size()) bad=1;
+        for (const auto& [a,row] : gw.Sigmas) for (const auto& [br,t] : row) {
+            auto& got=api.Sigmas[a][br];
+            if (got.empty() || (got-t).norm(2)>1e-10) bad=1;
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"reference ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]<<"x1 scalar_bytes="
+                        <<sizeof(T)<<" max_abs="<<error<<" bad="<<bad<<std::endl;
+    if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
+void wrapped_attachment(int rank,int ranks,bool gpu) {
+    // A=0,B=1,I=1,J=0. Only term 22 has a stored Green block.
+    PeriodicGW<> gw({{0,1},{1,1}},{{0,1},{1,1}},2);
+    gw.use_gpu(gpu);
+    gw.set_parallel(MPI_COMM_WORLD,{{0,{}},{1,{.5,.5,.5}}},lattice,{8,8,8});
+    Native c,w,g;
+    auto add=[](Native& map,int a,int b,Cell r,RI::Shape_Vector dims,double value) {
+        RI::Tensor<double> t(dims); t.ptr()[0]=value; map[a][{b,r}]=std::move(t);
+    };
+    if (rank==0) add(c,0,1,{3,-3,2},{1,1,1},2);
+    if (rank==1%ranks) add(c,1,0,{3,5,-3},{1,1,1},7);
+    if (rank==2%ranks) add(w,0,1,{2,-2,3},{1,1},5);
+    if (rank==3%ranks) add(g,1,0,{2,-2,-2},{1,1},3);
+    gw.set_Cs(c,0);gw.set_Ws(w,0);gw.set_Gs(g,0);gw.cal_Sigmas();
+    double target=0,other=0;
+    int blocks=0;
+    for (auto& [a,row]:gw.Sigmas) for(auto& [br,t]:row) {
+        if (a==0 && br.first==1 && br.second==Cell{2,-2,3}) {target+=t.ptr()[0];++blocks;}
+        else other+=std::abs(t.ptr()[0]);
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&target,1,MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&other,1,MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&blocks,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"wrapped ranks="<<ranks<<" mesh=8x8x8 sigma="<<target<<" off_target="<<other<<std::endl;
+    if (target!=210 || other!=0 || blocks!=1) MPI_Abort(MPI_COMM_WORLD,4);
+}
+
+void mesh8(int rank,int ranks,bool gpu) {
+    // On-site C=2. All four attachments give 4 W(R)G(R) in the same output.
+    PeriodicGW<> gw({{5,1}},{{5,1}});
+    gw.use_gpu(gpu);
+    gw.set_parallel(MPI_COMM_WORLD,{{5,{0,0,0}}},lattice,{8,8,8});
+    Native c,w,g;
+    if (!rank) { RI::Tensor<double> t({1,1,1}); t.ptr()[0]=2; c[5][{5,{0,0,0}}]=t; }
+    for (int i=rank;i<512;i+=ranks) {
+        Cell r{i/64,i/8%8,i%8};
+        RI::Tensor<double> a({1,1}),b({1,1});
+        a.ptr()[0]=i+1; b.ptr()[0]=1+(i%3);
+        w[5][{5,r}]=a; g[5][{5,r}]=b;
+    }
+    gw.set_Cs(c,0); gw.set_Gs(g,0); gw.set_Ws(w,0);
+    gw.cal_Sigmas();
+    int count=0;
+    double err=0;
+    for(const auto& [a,row]:gw.Sigmas) for(const auto& [br,t]:row) {
+        const auto& r=br.second;
+        const int i=((r[0]+8)%8)*64+((r[1]+8)%8)*8+(r[2]+8)%8;
+        err=std::max(err,std::abs(t.ptr()[0]-16.*(i+1)*(1+i%3)));
+        ++count;
+    }
+    unsigned long long bytes=gw.local_input_bytes(),hi=bytes,total=bytes;
+    MPI_Allreduce(MPI_IN_PLACE,&count,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&err,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&hi,1,MPI_UNSIGNED_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&total,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"analytic ranks="<<ranks<<" mesh=8x8x8 outputs="<<count<<" max_abs="<<err
+                        <<" input_total="<<total<<" input_max_rank="<<hi<<std::endl;
+    if (count!=512 || err!=0 || total!=8200 || hi>8+16*((512+ranks-1)/ranks)) MPI_Abort(MPI_COMM_WORLD,3);
+}
+}
+int main(int argc,char** argv) {
+    int level,rank,ranks;
+    MPI_Init_thread(&argc,&argv,MPI_THREAD_MULTIPLE,&level);
+    MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&ranks);
+    try {
+        if (level<MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
+        bool gpu=argc>1 && std::string(argv[1])=="--gpu";
+        verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
+        mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
+    } catch (const std::exception& e) {
+        std::cerr<<e.what()<<std::endl; MPI_Abort(MPI_COMM_WORLD,1);
+    }
+    MPI_Finalize();
+}

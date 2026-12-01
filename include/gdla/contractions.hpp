@@ -1,0 +1,27 @@
+#pragma once
+
+#include "contractions/detail/GW_Loop3_2D.h"
+#include "contractions/detail/RPA_Loop3_2D.h"
+
+namespace gdla::contractions {
+
+// All MPI ranks call the setters and contraction in the same order.
+// Tensor keys are (atom, (partner atom, relative cell)). Inputs are additive
+// per rank and folded modulo the specified period before screening. GW accepts
+// non-Gamma periods on CPU atom pairs. Polarizability and scalar tiles require Gamma.
+using GW = detail::GW_BlockCyclic;
+using Polarizability = detail::RPA_Loop3_2D;
+using Native = GW::Native;
+using Basis = GW::Basis;
+using Cell = GW::Cell;
+
+// Supply C, bare Coulomb V and density D with set_Cs, set_Ws and set_Gs.
+// The raw exchange matrix has the GW contraction's sign. LibRPA applies
+// its exchange-Hamiltonian sign after this call.
+inline const Native& raw_exchange(GW& solver,
+                                  const std::array<std::string, 3>& names = {"", "", ""}) {
+    solver.cal_Sigmas(names);
+    return solver.Sigmas;
+}
+
+} // namespace gdla::contractions

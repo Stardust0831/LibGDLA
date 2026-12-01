@@ -22,9 +22,10 @@ target_include_directories(gdla PUBLIC
 # The host BLAS must precede GPU solver libraries that also export LAPACK
 # names. In particular DTK's hipsolver exports a different Fortran POTRF ABI.
 target_link_libraries(gdla PUBLIC BLAS::BLAS ddla::ddla MPI::MPI_CXX)
-option(GDLA_TEST_GPU "Run the matrix tests on the LibDDLA GPU backend" OFF)
+option(GDLA_TEST_GPU "Run the matrix and contraction tests on the LibDDLA GPU backend" OFF)
 
 if(BUILD_TESTING)
+    find_path(LIBCOMM_INCLUDE_DIR Comm/Comm_Tools.h)
     add_executable(gdla_panel_failure_test tests/panel_failure.cpp)
     target_include_directories(gdla_panel_failure_test PRIVATE src)
     target_link_libraries(gdla_panel_failure_test PRIVATE gdla)
@@ -57,7 +58,8 @@ if(BUILD_TESTING)
         endif()
     endforeach()
 endif()
-set(GDLA_WITH_OPENMP OFF)
+include(cmake/Contractions.cmake)
+set(GDLA_WITH_OPENMP "${OpenMP_CXX_FOUND}")
 
 install(TARGETS gdla EXPORT LibGDLATargets)
 install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
