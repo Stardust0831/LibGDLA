@@ -39,10 +39,11 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
 }
 
 template<class T>
-void verify(int rank,int ranks,Cell period,bool gpu) {
+void verify(int rank,int ranks,Cell period,bool gpu,bool resident) {
     auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
     PeriodicGW<T> gw(ao,aux,7);
     gw.use_gpu(gpu);
+    gw.use_device_residency(resident);
     gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
     gw.set_Cs(field(0),.15,"c"); gw.set_Ws(field(1),.15,"w"); gw.set_Gs(field(2),.15,"g");
     gw.cal_Sigmas({"c","w","g"});
@@ -87,6 +88,7 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
         GW api;
         api.use_atom_pairs(ao,aux);
         api.use_gpu(gpu);
+        api.use_device_residency(resident);
         api.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
         api.set_Cs(field(0),.15); api.set_Ws(field(1),.15); api.set_Gs(field(2),.15);
         api.cal_Sigmas();
@@ -96,16 +98,46 @@ void verify(int rank,int ranks,Cell period,bool gpu) {
             if (got.empty() || (got-t).norm(2)>1e-10) bad=1;
         }
     }
+    if (resident) {
+        auto previous=gw.Sigmas;
+        auto g=field(2);
+        for (auto& row:g) for (auto& entry:row.second) {
+            auto& t=entry.second;
+            for (std::size_t i=0;i<t.shape.get_shape_all();++i) t.ptr()[i]=-t.ptr()[i];
+        }
+        gw.free_Gs("g");
+        gw.set_Gs(g,.15,"g");
+        gw.cal_Sigmas_device({"c","w","g"});
+        if (!gw.Sigmas.empty()) bad=1;
+        std::size_t visited=0,expected=0;
+        for (auto& row:previous) expected+=row.second.size();
+        gw.for_each_device_sigma([&](int a,int b,Cell r,const RI::Shape_Vector& dims,const T* ptr){
+            if (!ptr || !previous.count(a) || !previous.at(a).count({b,r}) ||
+                dims.get_shape_all()!=previous.at(a).at({b,r}).shape.get_shape_all()) bad=1;
+            ++visited;
+        });
+        if (visited!=expected) bad=1;
+        gw.download_Sigmas();
+        for (auto& [a,row]:previous) for (auto& [br,t]:row) {
+            if (!gw.Sigmas.count(a) || !gw.Sigmas.at(a).count(br) ||
+                (gw.Sigmas.at(a).at(br)+t).norm(2)>1e-10) bad=1;
+        }
+        gw.set_Ws({},0,"w"); gw.cal_Sigmas_device({"c","w","g"});
+        gw.for_each_device_sigma([&](auto&&...){bad=1;});
+        gw.download_Sigmas();
+        if (!gw.Sigmas.empty()) bad=1;
+    }
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"reference ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]<<"x1 scalar_bytes="
                         <<sizeof(T)<<" max_abs="<<error<<" bad="<<bad<<std::endl;
     if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }
 
-void wrapped_attachment(int rank,int ranks,bool gpu) {
+void wrapped_attachment(int rank,int ranks,bool gpu,bool resident) {
     // A=0,B=1,I=1,J=0. Only term 22 has a stored Green block.
     PeriodicGW<> gw({{0,1},{1,1}},{{0,1},{1,1}},2);
     gw.use_gpu(gpu);
+    gw.use_device_residency(resident);
     gw.set_parallel(MPI_COMM_WORLD,{{0,{}},{1,{.5,.5,.5}}},lattice,{8,8,8});
     Native c,w,g;
     auto add=[](Native& map,int a,int b,Cell r,RI::Shape_Vector dims,double value) {
@@ -129,10 +161,11 @@ void wrapped_attachment(int rank,int ranks,bool gpu) {
     if (target!=210 || other!=0 || blocks!=1) MPI_Abort(MPI_COMM_WORLD,4);
 }
 
-void mesh8(int rank,int ranks,bool gpu) {
+void mesh8(int rank,int ranks,bool gpu,bool resident) {
     // On-site C=2. All four attachments give 4 W(R)G(R) in the same output.
     PeriodicGW<> gw({{5,1}},{{5,1}});
     gw.use_gpu(gpu);
+    gw.use_device_residency(resident);
     gw.set_parallel(MPI_COMM_WORLD,{{5,{0,0,0}}},lattice,{8,8,8});
     Native c,w,g;
     if (!rank) { RI::Tensor<double> t({1,1,1}); t.ptr()[0]=2; c[5][{5,{0,0,0}}]=t; }
@@ -161,6 +194,33 @@ void mesh8(int rank,int ranks,bool gpu) {
                         <<" input_total="<<total<<" input_max_rank="<<hi<<std::endl;
     if (count!=512 || err!=0 || total!=8200 || hi>8+16*((512+ranks-1)/ranks)) MPI_Abort(MPI_COMM_WORLD,3);
 }
+// Each stage has 257^2 terms on one rank, just over the topology cache limit.
+void streaming_panel(int rank,int ranks) {
+    constexpr int cells=257;
+    PeriodicGW<> gw({{0,1}},{{0,1}},256);
+    gw.use_device_residency();
+    gw.set_parallel(MPI_COMM_WORLD,{{0,{}}},lattice,{cells,1,1});
+    Native c,w,g;
+    for (int i=rank;i<cells;i+=ranks) {
+        auto key=std::make_pair(0,Cell{i,0,0});
+        RI::Tensor<double> coeff({1,1,1}), scalar({1,1});
+        coeff.ptr()[0]=scalar.ptr()[0]=1;
+        c[0][key]=coeff; w[0][key]=scalar; g[0][key]=scalar;
+    }
+    gw.set_Cs(c,0); gw.set_Ws(w,0); gw.set_Gs(g,0);
+    gw.cal_Sigmas();
+    int blocks=0;
+    double error=0;
+    for (auto& row:gw.Sigmas) for (auto& entry:row.second) {
+        ++blocks;
+        error=std::max(error,std::abs(entry.second.ptr()[0]-4.*cells*cells));
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&blocks,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+    if (blocks!=cells || error!=0) MPI_Abort(MPI_COMM_WORLD,5);
+    if (!rank) std::cout<<"streaming outputs="<<blocks<<" max_abs="<<error<<std::endl;
+}
+
 }
 int main(int argc,char** argv) {
     int level,rank,ranks;
@@ -168,9 +228,11 @@ int main(int argc,char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&ranks);
     try {
         if (level<MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
-        bool gpu=argc>1 && std::string(argv[1])=="--gpu";
-        verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
-        mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
+        bool resident=argc>1 && std::string(argv[1])=="--resident";
+        bool gpu=resident || (argc>1 && std::string(argv[1])=="--gpu");
+        verify<double>(rank,ranks,{2,3,1},gpu,resident); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu,resident);
+        mesh8(rank,ranks,gpu,resident); wrapped_attachment(rank,ranks,gpu,resident);
+        if (resident && ranks==1) streaming_panel(rank,ranks);
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<std::endl; MPI_Abort(MPI_COMM_WORLD,1);
     }

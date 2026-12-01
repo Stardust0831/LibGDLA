@@ -2,11 +2,12 @@
 #pragma once
 #include "detail/periodic_products.hpp"
 #include <memory>
+#include <cstdlib>
 #if __has_include(<ddla/ddla_config.h>)
 #include <ddla/ddla_config.h>
 #endif
 #if DDLA_HAS_GPU
-#include "detail/periodic_gpu.hpp"
+#include "detail/periodic_resident.hpp"
 #endif
 
 namespace gdla::contractions {
@@ -38,7 +39,7 @@ public:
     using Position = std::array<double,3>;
     using Native = periodic_detail::Native<T>;
     Native Sigmas;
-    // The panel limit counts contraction terms across the whole communicator.
+    // The panel limit is global in the staged backend and per rank in resident mode.
     // All ranks must use the same setup, field names, thresholds and call order.
     PeriodicGW(Basis ao,Basis aux) : PeriodicGW(std::move(ao),std::move(aux),32) { default_panel_=true; }
     PeriodicGW(Basis ao,Basis aux,std::size_t panel_terms)
@@ -47,7 +48,16 @@ public:
     void use_gpu(bool enabled=true) {
         if (comm_) throw std::logic_error("Select the periodic backend before set_parallel");
         gpu_requested_=enabled;
+        if (!enabled) resident_requested_=false;
         if (default_panel_) limit_=enabled ? 256 : 32;
+    }
+
+    // Enabling residency also selects the GPU. Disabling it keeps the selected backend.
+    void use_device_residency(bool enabled=true) {
+        if (comm_) throw std::logic_error("Select periodic device residency before set_parallel");
+        if (enabled) use_gpu();
+        resident_requested_=enabled;
+        resident_explicit_=true;
     }
 
     void set_parallel(MPI_Comm comm,const std::map<int,Position>& positions,
@@ -71,12 +81,27 @@ public:
         require(comm,std::size_t(size)==spec.size(),"Inconsistent periodic GW atom count");
         auto reference=spec;
         MPI_Bcast(reference.data(),size,MPI_INT,0,comm);
-        std::array<int,5> config{period[0],period[1],period[2],int(limit_),int(gpu_requested_)}, root=config;
-        MPI_Bcast(root.data(),5,MPI_INT,0,comm);
+        bool resident=resident_requested_;
+        if (gpu_requested_ && !resident_explicit_) {
+            const char* setting=std::getenv("LIBGDLA_PERIODIC_DEVICE_RESIDENCY");
+            if (setting) {
+                std::string value(setting);
+                ok=value=="0" || value=="1";
+                resident=value=="1";
+            }
+        }
+        require(comm,ok,"LIBGDLA_PERIODIC_DEVICE_RESIDENCY must be 0 or 1");
+        std::array<int,6> config{period[0],period[1],period[2],int(limit_),int(gpu_requested_),int(resident)}, root=config;
+        MPI_Bcast(root.data(),6,MPI_INT,0,comm);
         require(comm,root==config && reference==spec,"Inconsistent periodic GW setup across ranks");
         auto next=std::make_unique<Comm>(comm);
 #if DDLA_HAS_GPU
-        device_=gpu_requested_ ? std::make_unique<PeriodicDevice<T>>(next->value) : nullptr;
+        auto next_device=gpu_requested_ ? std::make_unique<PeriodicDevice<T>>(next->value) : nullptr;
+        auto next_resident=resident ? std::make_unique<ResidentGW<T>>(
+            *next_device,next->value,rank,period,ao_,aux_,limit_) : nullptr;
+        resident_=std::move(next_resident);
+        resident_selected_=resident;
+        device_=std::move(next_device);
 #else
         if (gpu_requested_) throw std::invalid_argument("Periodic GPU contractions require a GPU-enabled LibDDLA");
 #endif
@@ -90,9 +115,9 @@ public:
     void set_Cs(const Native& v,double t,const std::string& s="") { set(Field::C,v,t,s); }
     void set_Ws(const Native& v,double t,const std::string& s="") { set(Field::W,v,t,s); }
     void set_Gs(const Native& v,double t,const std::string& s="") { set(Field::G,v,t,s); }
-    void free_Cs(const std::string& s="") { fields_.erase({Field::C,s}); }
-    void free_Ws(const std::string& s="") { fields_.erase({Field::W,s}); }
-    void free_Gs(const std::string& s="") { fields_.erase({Field::G,s}); }
+    void free_Cs(const std::string& s="") { erase(Field::C,s); }
+    void free_Ws(const std::string& s="") { erase(Field::W,s); }
+    void free_Gs(const std::string& s="") { erase(Field::G,s); }
     std::size_t local_input_bytes() const {
         std::size_t n=0;
         for (const auto& field : fields_) for (const auto& tile : field.second.local)
@@ -101,6 +126,29 @@ public:
     }
 
     void cal_Sigmas(const std::array<std::string,3>& suffix={"","",""}) {
+        calculate(suffix,true);
+    }
+    // Leave the completed owner-local Sigma on the device for GPU consumers.
+    void cal_Sigmas_device(const std::array<std::string,3>& suffix={"","",""}) {
+        if (!resident_selected_) throw std::logic_error("Device output requires periodic device residency");
+        calculate(suffix,false);
+    }
+    void download_Sigmas() {
+#if DDLA_HAS_GPU
+        if (resident_) { Sigmas=resident_->download_result(); return; }
+#endif
+        throw std::logic_error("Select periodic device residency before downloading Sigma");
+    }
+    // Borrowed, read-only pointers. Finish external device work before the next
+    // calculation, set_parallel or solver destruction. Empty ranks get no callback.
+    template<class Visit> void for_each_device_sigma(Visit visit) const {
+#if DDLA_HAS_GPU
+        if (resident_) { resident_->visit_result(visit); return; }
+#endif
+        throw std::logic_error("Device output requires periodic device residency");
+    }
+private:
+    void calculate(const std::array<std::string,3>& suffix,bool download) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic GW needs set_parallel");
         std::array<const Store*,5> data{};
@@ -109,6 +157,17 @@ public:
             require(comm_->value,it!=fields_.end(),"Missing periodic GW input field");
             data[f]=&it->second;
         }
+#if DDLA_HAS_GPU
+        if (resident_) {
+            resident_->clear_result();
+            Sigmas.clear();
+            if (resident_->matches(data)) {
+                resident_->run(data);
+                if (download) download_Sigmas();
+                return;
+            }
+        }
+#endif
         if (data[C]->owner.empty() || data[W]->owner.empty() || data[G]->owner.empty()) {
             Sigmas.clear();
             return;
@@ -148,6 +207,14 @@ public:
             if (h.count(t.out)) count({ao_.at(t.input[0][0]),ao_.at(t.input[0][1]),aux_.at(t.input[1][1])});
         });
         Store sigma{place(outputs,ranks_,[&](const Key& k){return sizeof(T)*count(shape(G,k,ao_,aux_));}),{}};
+#if DDLA_HAS_GPU
+        if (resident_) {
+            resident_->plan(data,std::move(left),std::move(right),std::move(h),std::move(sigma.owner));
+            resident_->run(data);
+            if (download) download_Sigmas();
+            return;
+        }
+#endif
         outputs.clear();
         auto evaluate=[&](Stage stage,const Directory& tmp,Store& target,Field kind) {
             if (target.owner.empty()) return;
@@ -194,20 +261,34 @@ private:
     Basis ao_,aux_;
     std::size_t limit_;
     bool gpu_requested_=false,default_panel_=false;
+    bool resident_requested_=false,resident_explicit_=false,resident_selected_=false;
     Cell period_{};
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;
 #if DDLA_HAS_GPU
     std::unique_ptr<periodic_detail::PeriodicDevice<T>> device_;
+    std::unique_ptr<periodic_detail::ResidentGW<T>> resident_;
 #endif
     std::map<std::pair<Field,std::string>,Store> fields_;
 
+    void invalidate(Field f,const std::string& s) {
+#if DDLA_HAS_GPU
+        auto it=fields_.find({f,s});
+        if (resident_ && it!=fields_.end()) resident_->discard(&it->second);
+#endif
+    }
+    void erase(Field f,const std::string& s) {
+        invalidate(f,s);
+        fields_.erase({f,s});
+    }
     void set(Field f,const Native& v,double t,const std::string& s) {
         if (!comm_) throw std::logic_error("Periodic GW needs set_parallel");
         double root_threshold=t;
         MPI_Bcast(&root_threshold,1,MPI_DOUBLE,0,comm_->value);
         periodic_detail::require(comm_->value,t==root_threshold,"Inconsistent or NaN periodic GW threshold");
-        fields_.insert_or_assign({f,s},periodic_detail::distribute(comm_->value,rank_,ranks_,period_,ao_,aux_,f,v,t));
+        auto next=periodic_detail::distribute(comm_->value,rank_,ranks_,period_,ao_,aux_,f,v,t);
+        invalidate(f,s);
+        fields_.insert_or_assign({f,s},std::move(next));
     }
     void run_batch(Stage stage,const std::vector<Term>& batch,const std::array<const Store*,5>& data,
                    Store& result,Field kind) const {

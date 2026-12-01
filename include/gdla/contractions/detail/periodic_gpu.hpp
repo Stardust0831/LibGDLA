@@ -69,26 +69,31 @@ class PeriodicDevice {
     std::map<Ref,std::size_t> local_offsets_;
     std::map<Key,std::size_t> output_offsets_;
     std::vector<T> host_;
+public:
+    gpu::Queue queue() const { return queue_; }
+    struct View { T* ptr; const RI::Shape_Vector& shape; };
     static std::size_t append(std::vector<T>& host,const Tile& t,Stage stage,Field f) {
         auto offset=host.size();
         host.resize(offset+count(t.shape));
-        T* dst=host.data()+offset;
+        pack(host.data()+offset,t.ptr(),t.shape,stage,f);
+        return offset;
+    }
+    static void pack(T* dst,const T* src,const RI::Shape_Vector& dims,Stage stage,Field f) {
         bool close22=stage==Stage::Close22;
         if (f!=C || !(close22 || stage==Stage::Close21 || stage==Stage::Close12)) {
-            std::copy_n(t.ptr(),count(t.shape),dst);
+            std::copy_n(src,count(dims),dst);
         } else {
             // Both closure layouts use (j,v,s). Other stages consume the raw C.
-            const auto v=t.shape[0], j=t.shape[close22?2:1], s=t.shape[close22?1:2];
+            const auto v=dims[0], j=dims[close22?2:1], s=dims[close22?1:2];
             for (std::size_t l=0;l<j;++l) for (std::size_t h=0;h<v;++h) {
                 if (close22) {
-                    for (std::size_t x=0;x<s;++x) *dst++=t.ptr()[(h*s+x)*j+l];
+                    for (std::size_t x=0;x<s;++x) *dst++=src[(h*s+x)*j+l];
                 } else {
-                    std::copy_n(t.ptr()+(h*j+l)*s,s,dst);
+                    std::copy_n(src+(h*j+l)*s,s,dst);
                     dst+=s;
                 }
             }
         }
-        return offset;
     }
     void upload(const std::vector<T>& host,ddla::vector<T>& device) {
         device.resize(host.size());
@@ -141,7 +146,6 @@ public:
         for (const auto& [ref,t]:received)
             remote_offsets.emplace(ref,append(host_,t,stage,ref.first));
         upload(host_,remote_);
-        struct View { T* ptr; const RI::Shape_Vector& shape; };
         auto view=[&](Field f,const Key& k)->View {
             Ref ref{f,k};
             if (fields[f]->owner.at(k)==rank)
@@ -149,12 +153,22 @@ public:
             return {remote_.data()+remote_offsets.at(ref),received.at(ref).shape};
         };
 
+        auto output=[&](const Key& k)->View {
+            return {target_.data()+output_offsets_.at(k),result.local.at(k).shape};
+        };
+        products(stage,groups,jobs,view,output);
+    }
+
+    template<class Input,class Output>
+    void products(Stage stage,const std::map<Key,std::vector<const Term*>>& groups,
+                  std::size_t jobs,Input view,Output output) {
+        if (!jobs) return;
         auto ops=operands(stage);
         const bool pair=stage==Stage::Pair11,reverse=stage==Stage::Close12;
         std::size_t ntemp=0,npartial=0,longest=0;
         for (const auto& [k,terms]:groups) {
             longest=std::max(longest,terms.size());
-            npartial+=terms.size()*count(result.local.at(k).shape);
+            npartial+=terms.size()*count(output(k).shape);
             if (ops.count==3) for (auto t:terms) {
                 const auto& a=view(ops.field[0],t->input[0]).shape;
                 const auto& b=view(W,t->input[1]).shape;
@@ -170,10 +184,11 @@ public:
         reduce_.prepare(groups.size());
         std::size_t ti=0,pi=0;
         for (const auto& [k,terms]:groups) {
-            const auto& out=result.local.at(k).shape;
+            const auto target=output(k);
+            const auto& out=target.shape;
             auto elements=count(out);
             reduce_.add(1,elements,int(terms.size()),ones_.data(),partials_.data()+pi,
-                        target_.data()+output_offsets_.at(k));
+                        target.ptr);
             for (auto t:terms) {
                 auto a=view(ops.field[0],t->input[0]), b=view(ops.field[1],t->input[1]);
                 T* partial=partials_.data()+pi;
