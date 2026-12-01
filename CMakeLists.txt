@@ -1,0 +1,72 @@
+cmake_minimum_required(VERSION 3.18)
+project(LibGDLA VERSION 0.1.0 LANGUAGES CXX)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+include(CTest)
+find_package(MPI REQUIRED COMPONENTS CXX)
+find_package(LibDDLA CONFIG REQUIRED)
+find_package(BLAS REQUIRED)
+find_path(LIBRI_INCLUDE_DIR RI/global/Tensor.hpp REQUIRED)
+find_path(CEREAL_INCLUDE_DIR cereal/cereal.hpp REQUIRED)
+
+add_library(gdla src/pgemm.cpp)
+set_target_properties(gdla PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(gdla::gdla ALIAS gdla)
+target_compile_features(gdla PUBLIC cxx_std_17)
+target_include_directories(gdla PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<BUILD_INTERFACE:${LIBRI_INCLUDE_DIR}>"
+    "$<BUILD_INTERFACE:${CEREAL_INCLUDE_DIR}>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_link_libraries(gdla PUBLIC BLAS::BLAS ddla::ddla MPI::MPI_CXX)
+option(GDLA_TEST_GPU "Run the matrix tests on the LibDDLA GPU backend" OFF)
+
+if(BUILD_TESTING)
+    add_executable(gdla_panel_failure_test tests/panel_failure.cpp)
+    target_include_directories(gdla_panel_failure_test PRIVATE src)
+    target_link_libraries(gdla_panel_failure_test PRIVATE gdla)
+    add_test(NAME panel_failure_cpu_2
+        COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:gdla_panel_failure_test> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(panel_failure_cpu_2 PROPERTIES PROCESSORS 2 TIMEOUT 30)
+
+    function(gdla_add_la_test suite backend np)
+        set(args)
+        if(backend STREQUAL "gpu")
+            set(args --gpu)
+        endif()
+        add_test(NAME ${suite}_${backend}_${np}
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_${suite}_test> ${MPIEXEC_POSTFLAGS} ${args})
+        set_tests_properties(${suite}_${backend}_${np} PROPERTIES PROCESSORS ${np}
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+    endfunction()
+    foreach(suite IN ITEMS matrix uplo)
+        add_executable(gdla_${suite}_test tests/${suite}.cpp)
+        target_link_libraries(gdla_${suite}_test PRIVATE gdla)
+        foreach(np IN ITEMS 1 4 6)
+            gdla_add_la_test(${suite} cpu ${np})
+        endforeach()
+        if(GDLA_TEST_GPU)
+            foreach(np IN ITEMS 1 4)
+                gdla_add_la_test(${suite} gpu ${np})
+            endforeach()
+        endif()
+    endforeach()
+endif()
+set(GDLA_WITH_OPENMP OFF)
+
+install(TARGETS gdla EXPORT LibGDLATargets)
+install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/LibGDLA/licenses")
+install(DIRECTORY licenses/ DESTINATION "${CMAKE_INSTALL_DATADIR}/LibGDLA/licenses")
+set(gdla_cmake_dir "${CMAKE_INSTALL_LIBDIR}/cmake/LibGDLA")
+configure_package_config_file(cmake/LibGDLAConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/LibGDLAConfig.cmake" INSTALL_DESTINATION "${gdla_cmake_dir}")
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/LibGDLAConfigVersion.cmake"
+    COMPATIBILITY SameMajorVersion)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/LibGDLAConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/LibGDLAConfigVersion.cmake"
+        DESTINATION "${gdla_cmake_dir}")
+install(EXPORT LibGDLATargets NAMESPACE gdla:: DESTINATION "${gdla_cmake_dir}")
