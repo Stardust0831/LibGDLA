@@ -4,6 +4,7 @@
 
 #include "BlockCyclic_Matrix.h"
 #include "Pair2D_Contraction.h"
+#include "Pair2D_Contraction_GPU.h"
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -183,11 +184,12 @@ namespace detail {
 // Real, one-cell CWCG. The full matrix on the composite axis would be
 // K[(A,u,p),(B,v,s)] = W[A,B](u,v) G[A,B](p,s). Its quadratic storage in
 // the *compound* basis is avoided by the two center-local W stages.
-template<class Multiply>
+template<class Multiply, class WeightX, class WeightY>
 void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& aux,
                               const BasisAxes& axes, const Layout& layout,
                               const Matrix& c, const Matrix& g, const Map& center_c,
-                              const Map& weights, const Map& center_g, Map& sigma, const Multiply& multiply) {
+                              const Map& weights, const Map& center_g, Map& sigma, const Multiply& multiply,
+                              const WeightX& weight_x, const WeightY& weight_y) {
     const auto n = axes.ao.size(), f = axes.compound.size();
     const auto local_weights = Pair2D::local_weights(grid, weights);
     Matrix result(layout, n, n);
@@ -199,7 +201,7 @@ void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& aux,
             return to_pairs(grid, layout, numeric, axes, 'C');
         }();
         auto cells = Pair2D::detail::slots(grid);
-        auto h = Pair2D::weight_x(grid, ao, aux, center_c, weights, center_g,
+        auto h = weight_x(grid, ao, aux, center_c, weights, center_g,
                                   local_weights, std::move(x), cells);
         result = from_pairs(layout, axes, Pair2D::detail::release(grid, cells), 'G');
         Matrix numeric_h = from_pairs(layout, axes, h, 'H');
@@ -214,7 +216,7 @@ void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& aux,
             multiply(c, BlockCyclic::transpose(g), numeric, 0.0);
             return to_pairs(grid, layout, numeric, axes, 'Y');
         }();
-        Pair2D::weight_y(grid, ao, aux, local_weights, t);
+        weight_y(grid, ao, aux, local_weights, t);
         // Route T directly into AO x compound orientation. C is the largest
         // input; transposing the much smaller AO result avoids a second C.
         Matrix t_transpose = from_pairs(layout, axes, t, 'C', true);
@@ -233,7 +235,7 @@ inline void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& au
                               const Matrix& c, const Matrix& g, const Map& center_c,
                               const Map& weights, const Map& center_g, Map& sigma) {
     detail::contract_prepared(grid, ao, aux, axes, layout, c, g, center_c, weights,
-                              center_g, sigma, BlockCyclic::gemm);
+                              center_g, sigma, BlockCyclic::gemm, Pair2D::weight_x, Pair2D::weight_y);
 }
 
 inline void contract(const Grid& grid, const Sizes& ao, const Sizes& aux,
@@ -262,16 +264,17 @@ namespace detail {
 // In the normal solver path the input redistribution has already delivered
 // the screened atoms to their pair owners. Keep that representation for the
 // weighted products. Only C and G participate in dense SUMMA.
-template<class Multiply>
+template<class Multiply, class WeightX, class WeightY>
 void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
                            const BasisAxes& axes, const Layout& layout,
-                           const Map& c, const Map& w, const Map& g, Map& sigma, const Multiply& multiply) {
+                           const Map& c, const Map& w, const Map& g, Map& sigma, const Multiply& multiply,
+                           const WeightX& weight_x, const WeightY& weight_y) {
     int present[3] = {!c.empty(), !w.empty(), !g.empty()};
     MPI_Allreduce(MPI_IN_PLACE, present, 3, MPI_INT, MPI_MAX, grid.comm());
     if (!present[0] || !present[1] || !present[2]) { sigma.clear(); return; }
     const auto cm = from_pairs(layout, axes, c, 'C');
     const auto gm = from_pairs(layout, axes, g, 'G');
-    contract_prepared(grid, ao, aux, axes, layout, cm, gm, c, w, g, sigma, multiply);
+    contract_prepared(grid, ao, aux, axes, layout, cm, gm, c, w, g, sigma, multiply, weight_x, weight_y);
 }
 
 } // namespace detail
@@ -279,7 +282,8 @@ void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
 inline void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
                            const BasisAxes& axes, const Layout& layout,
                            const Map& c, const Map& w, const Map& g, Map& sigma) {
-    detail::contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma, BlockCyclic::gemm);
+    detail::contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma, BlockCyclic::gemm,
+                           Pair2D::weight_x, Pair2D::weight_y);
 }
 
 #if DDLA_HAS_GPU
@@ -287,10 +291,20 @@ namespace detail {
 inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& aux,
                                const BasisAxes& axes, const Layout& layout,
                                const Map& c, const Map& w, const Map& g, Map& sigma,
-                               BlockCyclic::detail::GPUSummaWorkspace& workspace) {
+                               BlockCyclic::detail::GPUSummaWorkspace& workspace,
+                               Pair2D::GPUAtomPairBatches& batches) {
     contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma,
         [&workspace](const Matrix& left, const Matrix& right, Matrix& result, double beta) {
             BlockCyclic::detail::gemm_gpu(left, right, result, workspace, beta);
+        },
+        [&batches](const Grid& g, const Sizes& ao, const Sizes& aux,
+                   const Map& c, const Map& w, const Map& green,
+                   const std::vector<const Tile*>& weights, Map x, std::vector<Tile>& result) {
+            return Pair2D::weight_x_gpu(g, ao, aux, c, w, green, weights, std::move(x), result, batches);
+        },
+        [&batches](const Grid& g, const Sizes& ao, const Sizes& aux,
+                   const std::vector<const Tile*>& weights, Map& y) {
+            Pair2D::weight_local_gpu(g, ao, aux, weights, y, false, batches);
         });
 }
 } // namespace detail
@@ -300,7 +314,8 @@ inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& a
                                const Map& c, const Map& w, const Map& g, Map& sigma,
                                GPU_Backend::Queue queue) {
     BlockCyclic::detail::GPUSummaWorkspace workspace(queue);
-    detail::contract_owned_gpu(grid, ao, aux, axes, layout, c, w, g, sigma, workspace);
+    Pair2D::GPUAtomPairBatches batches(queue);
+    detail::contract_owned_gpu(grid, ao, aux, axes, layout, c, w, g, sigma, workspace, batches);
 }
 #endif
 

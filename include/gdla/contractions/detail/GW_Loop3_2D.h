@@ -115,7 +115,10 @@ public:
         }
         inputs_.erase("Cs_" + suffix);
 #if DDLA_HAS_GPU
-        if (block_gpu_) block_gpu_->workspace.reset();
+        if (block_gpu_) {
+            block_gpu_->workspace.reset();
+            block_gpu_->batches.reset();
+        }
 #endif
     }
     void free_Ws(const std::string &suffix = "") {
@@ -149,8 +152,9 @@ public:
         else if (block_gpu_) {
             auto& workspace = block_gpu_->workspace;
             if (!workspace) workspace.emplace(block_gpu_->context.queue());
+            if (!block_gpu_->batches) block_gpu_->batches.emplace(block_gpu_->context.queue());
             Block2D::detail::contract_owned_gpu(*grid_, ao_, aux_, *axes_, *layout_,
-                                               c->second, w->second, g->second, out, *workspace);
+                                               c->second, w->second, g->second, out, *workspace, *block_gpu_->batches);
         }
 #endif
         else {
@@ -172,6 +176,7 @@ private:
         explicit BlockGPU(MPI_Comm comm) : context(comm) {}
         GPU_Backend::Context context;
         std::optional<BlockCyclic::detail::GPUSummaWorkspace> workspace;
+        std::optional<Loop3::detail::GPUAtomPairBatches> batches;
     };
     std::unique_ptr<BlockGPU> block_gpu_;
 #endif

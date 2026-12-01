@@ -3,6 +3,7 @@
 #pragma once
 #include "Loop3_Product2D.h"
 #include "Pair2D_Chi0.h"
+#include "Loop3_Chi0_GPU.h"
 #include <RI/ri/Label_Tools.h>
 #include <climits>
 #include <memory>
@@ -183,9 +184,19 @@ public:
             auto x = products(c, false, gn, false, compound, ao, ao);
             {
                 auto y = products(gp, false, c, true, ao, ao, compound);
-                detail::close_right_into(grid, left, right, y, x, true, sums);
+#if DDLA_HAS_GPU
+                if (auto* gpu = products.gpu())
+                    detail::close_chi0_crossed_gpu(grid, ao, aux, x, y, sums, *gpu);
+                else
+#endif
+                    detail::close_right_into(grid, left, right, y, x, true, sums);
             }
-            Pair2D::chi0_detail::add_direct(grid, ao, aux, x, c, gp, sums);
+#if DDLA_HAS_GPU
+            if (auto* gpu = products.gpu())
+                detail::close_chi0_direct_gpu(grid, ao, aux, x, c, gp, sums, *gpu);
+            else
+#endif
+                Pair2D::chi0_detail::add_direct(grid, ao, aux, x, c, gp, sums);
         };
         accumulate(positive, negative);
         accumulate(negative, positive);

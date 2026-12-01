@@ -320,13 +320,14 @@ inline Matrix transpose(const Matrix& a) {
 namespace detail {
 
 struct SummaPanels {
-    std::vector<double> left, right;
+    double* left;
+    double* right;
 };
 
 // Each process row and column receives a panel for the current K block.
-template<class Multiply>
+template<class PreparePanels, class Multiply>
 void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta,
-           SummaPanels& panels, const Multiply& multiply) {
+           const PreparePanels& prepare_panels, const Multiply& multiply) {
     const auto& grid = a.layout();
     if (&grid != &b.layout() || &grid != &c.layout() || a.cols() != b.rows() ||
         a.rows() != c.rows() || b.cols() != c.cols() || &a == &c || &b == &c)
@@ -341,11 +342,7 @@ void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta,
 
     const std::size_t width = grid.block();
     const std::size_t capacity = std::min(width, a.cols());
-    auto& left = panels.left;
-    auto& right = panels.right;
-    const auto left_size = m * capacity, right_size = capacity * n;
-    if (left.size() < left_size) left.resize(left_size);
-    if (right.size() < right_size) right.resize(right_size);
+    const auto panels = prepare_panels(m * capacity, capacity * n);
     for (std::size_t k0 = 0; k0 < a.cols(); k0 += width) {
         const std::size_t block = k0 / width;
         const std::size_t k = std::min(width, a.cols() - k0);
@@ -353,14 +350,14 @@ void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta,
         if (grid.mycol() == a_root) {
             const std::size_t col = a.local_col(k0);
             for (std::size_t row = 0; row < m; ++row)
-                std::copy_n(a.data() + row * a.local_cols() + col, k, left.data() + row * k);
+                std::copy_n(a.data() + row * a.local_cols() + col, k, panels.left + row * k);
         }
         if (grid.myrow() == b_root && n)
-            std::copy_n(b.data() + b.local_row(k0) * n, k * n, right.data());
-        detail::broadcast(left.data(), m * k, a_root, grid.row_comm());
-        detail::broadcast(right.data(), k * n, b_root, grid.col_comm());
+            std::copy_n(b.data() + b.local_row(k0) * n, k * n, panels.right);
+        detail::broadcast(panels.left, m * k, a_root, grid.row_comm());
+        detail::broadcast(panels.right, k * n, b_root, grid.col_comm());
         if (m && n)
-            multiply(left.data(), right.data(), int(m), int(n), int(k), k0 == 0 ? beta : 1.0);
+            multiply(panels.left, panels.right, int(m), int(n), int(k), k0 == 0 ? beta : 1.0);
     }
 }
 
@@ -371,14 +368,37 @@ public:
     GPUSummaWorkspace(const GPUSummaWorkspace&) = delete;
     GPUSummaWorkspace& operator=(const GPUSummaWorkspace&) = delete;
     ~GPUSummaWorkspace() {
-        if (storage_) {
-            ddla::ddlaSynchronize(queue_);
-            ddla::ddlaFree(queue_, storage_);
-        }
+        if (storage_ || host_storage_) ddla::ddlaSynchronize(queue_);
+        if (uploaded_) ddla::ddlaEventDestroy(queue_, uploaded_);
+        if (host_storage_) ddla::ddlaFreeHost(queue_, host_storage_);
+        if (storage_) ddla::ddlaFree(queue_, storage_);
     }
 
     GPU_Backend::Queue queue() const { return queue_; }
-    SummaPanels& host_panels() { return panels_; }
+    ddla::ddlaEvent_t uploaded() const { return uploaded_; }
+    SummaPanels host_panels() const {
+        return {host_storage_, host_storage_ ? host_storage_ + left_capacity_ : nullptr};
+    }
+
+    SummaPanels reserve_host(std::size_t left, std::size_t right) {
+        if (left > left_capacity_ || right > right_capacity_) {
+            const auto left_capacity = std::max(left, left_capacity_);
+            const auto right_capacity = std::max(right, right_capacity_);
+            const auto max_count = std::numeric_limits<std::size_t>::max() / sizeof(double);
+            if (left_capacity > max_count || right_capacity > max_count - left_capacity)
+                throw std::length_error("GPU SUMMA host panels exceed addressable storage");
+            double* storage = nullptr;
+            ddla::DDLA_CHECK(ddla::ddlaMallocHost(queue_, &storage,
+                                                 (left_capacity + right_capacity) * sizeof(double)));
+            ddla::ddlaFreeHost(queue_, host_storage_);
+            host_storage_ = storage;
+            left_capacity_ = left_capacity;
+            right_capacity_ = right_capacity;
+        }
+        if (left && right && !uploaded_)
+            ddla::DDLA_CHECK(ddla::ddlaEventCreate(queue_, &uploaded_));
+        return host_panels();
+    }
 
     double* reserve(std::size_t count) {
         if (count > capacity_) {
@@ -397,7 +417,10 @@ private:
     GPU_Backend::Queue queue_;
     double* storage_ = nullptr;
     std::size_t capacity_ = 0;
-    SummaPanels panels_;
+    double* host_storage_ = nullptr;
+    std::size_t left_capacity_ = 0;
+    std::size_t right_capacity_ = 0;
+    ddla::ddlaEvent_t uploaded_ = nullptr;
 };
 
 class GPUSummaProduct {
@@ -418,11 +441,13 @@ public:
         }
         GPU_Backend::upload(a, left, storage, queue);
         GPU_Backend::upload(b, right, device_right, queue);
+        ddla::DDLA_CHECK(ddla::ddlaEventRecord(queue, workspace.uploaded()));
         // Devices consume column-major B^T A^T for LibRI's row-major C.
         ddla::gemm(queue, 'N', 'N', n, m, k, 1.0, device_right, n, storage, k,
                    beta, device_result, n);
-        // The host buffers will hold the next MPI panel.
-        GPU_Backend::sync(queue);
+        // MPI can reuse the host panels after DMA. The queue orders the next
+        // uploads after this GEMM so the device panels can use the same storage.
+        ddla::DDLA_CHECK(ddla::ddlaEventSynchronize(queue, workspace.uploaded()));
     }
 
     void finish() {
@@ -444,7 +469,19 @@ private:
 inline void gemm_gpu(const Matrix& a, const Matrix& b, Matrix& c, GPUSummaWorkspace& workspace, double beta) {
     GPUSummaProduct product(workspace, c);
     std::exception_ptr error;
-    summa(a, b, c, beta, workspace.host_panels(),
+    summa(a, b, c, beta, [&](std::size_t left, std::size_t right) {
+        SummaPanels panels{};
+        try {
+            panels = workspace.reserve_host(left, right);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        int failed = static_cast<bool>(error);
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, a.layout().comm());
+        if (error) std::rethrow_exception(error);
+        if (failed) throw std::runtime_error("GPU SUMMA host panel allocation failed on a peer rank");
+        return panels;
+    },
                   [&](const double* left, const double* right, int m, int n, int k, double scale) {
         if (error) return;
         try {
@@ -473,8 +510,12 @@ inline void gemm_gpu(const Matrix& a, const Matrix& b, Matrix& c, GPUSummaWorksp
 } // namespace detail
 
 inline void gemm(const Matrix& a, const Matrix& b, Matrix& c, double beta = 0.0) {
-    detail::SummaPanels panels;
-    detail::summa(a, b, c, beta, panels,
+    std::vector<double> left_panel, right_panel;
+    detail::summa(a, b, c, beta, [&](std::size_t left, std::size_t right) {
+        left_panel.resize(left);
+        right_panel.resize(right);
+        return detail::SummaPanels{left_panel.data(), right_panel.data()};
+    },
                   [&](const double* left, const double* right, int m, int n, int k, double scale) {
         RI::Blas_Interface::gemm('N', 'N', m, n, k, 1.0, left, k, right, n, scale, c.data(), n);
     });

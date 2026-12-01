@@ -68,6 +68,8 @@ Include `<gdla/contractions.hpp>`. The Gamma-point ports support real FP64 and u
 
 Select the atom-pair or scalar block-cyclic layout and CPU or GPU execution before collective setup. See [the LibRPA-compatible example and reference test](tests/contractions.cpp) for both layouts, basis dimensions, suffixes, and MPI ownership.
 
+For Gamma calculations, call `use_gpu()` before `set_parallel`. Both layouts batch the direct and crossed polarizability contractions on the device. The scalar block-cyclic GW route also batches the local Coulomb weighting and keeps intermediate products of chained GEMMs on the device. Its SUMMA multiplication broadcasts through reusable pinned host panels. Each rank can refill a panel once its upload completes while the GPU executes the preceding GEMM.
+
 ### Periodic CWCG on CPU and GPU
 
 For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build. A default panel contains 32 terms on CPU or 256 on GPU across the communicator. An explicit panel size overrides either default. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers the four unrestricted GW attachments. Periodic scalar-tile GW and periodic polarizability are outside its scope.
