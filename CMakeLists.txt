@@ -10,7 +10,7 @@ find_package(BLAS REQUIRED)
 find_path(LIBRI_INCLUDE_DIR RI/global/Tensor.hpp REQUIRED)
 find_path(CEREAL_INCLUDE_DIR cereal/cereal.hpp REQUIRED)
 
-add_library(gdla src/pgemm.cpp)
+add_library(gdla src/pgemm.cpp src/factor.cpp)
 set_target_properties(gdla PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(gdla::gdla ALIAS gdla)
 target_compile_features(gdla PUBLIC cxx_std_17)
@@ -19,6 +19,8 @@ target_include_directories(gdla PUBLIC
     "$<BUILD_INTERFACE:${LIBRI_INCLUDE_DIR}>"
     "$<BUILD_INTERFACE:${CEREAL_INCLUDE_DIR}>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+# The host BLAS must precede GPU solver libraries that also export LAPACK
+# names. In particular DTK's hipsolver exports a different Fortran POTRF ABI.
 target_link_libraries(gdla PUBLIC BLAS::BLAS ddla::ddla MPI::MPI_CXX)
 option(GDLA_TEST_GPU "Run the matrix tests on the LibDDLA GPU backend" OFF)
 
@@ -42,7 +44,7 @@ if(BUILD_TESTING)
         set_tests_properties(${suite}_${backend}_${np} PROPERTIES PROCESSORS ${np}
             ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endfunction()
-    foreach(suite IN ITEMS matrix uplo)
+    foreach(suite IN ITEMS matrix factor uplo)
         add_executable(gdla_${suite}_test tests/${suite}.cpp)
         target_link_libraries(gdla_${suite}_test PRIVATE gdla)
         foreach(np IN ITEMS 1 4 6)
