@@ -68,7 +68,7 @@ Include `<gdla/contractions.hpp>`. The Gamma-point ports support real FP64 and u
 
 Select the atom-pair or scalar block-cyclic layout and CPU or GPU execution before collective setup. See [the LibRPA-compatible example and reference test](tests/contractions.cpp) for both layouts, basis dimensions, suffixes, and MPI ownership.
 
-For Gamma calculations, call `use_gpu()` before `set_parallel`. Both layouts batch the direct and crossed polarizability contractions on the device. The scalar block-cyclic GW route also batches the local Coulomb weighting and keeps intermediate products of chained GEMMs on the device. Its SUMMA multiplication broadcasts through reusable pinned host panels. Each rank can refill a panel once its upload completes while the GPU executes the preceding GEMM.
+For Gamma calculations, call `use_gpu()` before `set_parallel`. In the GPU atom-pair layout, CUDA and HIP share the MPI panel schedule and contraction kernels. Each rank keeps its accumulated response or self-energy and the intermediate fields on its device. A finished field is copied to host once when MPI needs its panels. Both layouts batch the direct and crossed polarizability contractions on the device. The scalar block-cyclic GW route also batches the local Coulomb weighting and keeps intermediate products of chained GEMMs on the device. Its SUMMA multiplication broadcasts through reusable pinned host panels. Each rank can refill a panel once its upload completes while the GPU executes the preceding GEMM.
 
 ### Periodic CWCG on CPU and GPU
 

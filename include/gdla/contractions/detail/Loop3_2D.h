@@ -2,6 +2,7 @@
 // See licenses/LibRI-NOTICE.md and licenses/LibRI-LGPL-3.0.txt.
 #pragma once
 #include "Loop3_Product2D.h"
+#include "AtomPair_Device.h"
 #include "Pair2D_Chi0.h"
 #include "Loop3_Chi0_GPU.h"
 #include <RI/ri/Label_Tools.h>
@@ -178,6 +179,10 @@ public:
         detail::validate(grid, positive, ao, ao, nullptr);
         detail::validate(grid, negative, ao, ao, nullptr);
 
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+        if (!layout && products.gpu())
+            return Pair2D::chi0_atom_device(grid, ao, aux, c, positive, negative);
+#endif
         const auto compound = detail::compound(aux, ao);
         auto sums = Pair2D::detail::slots(grid);
         auto accumulate = [&](const Map& gp, const Map& gn) {

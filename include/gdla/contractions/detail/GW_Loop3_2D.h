@@ -146,7 +146,11 @@ public:
         if (!available) throw std::invalid_argument("Missing C, W or G for 2D GW");
         Tiles out;
         if (gpu_pair_products_) {
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+            Pair2D::contract_device(*grid_, ao_, aux_, c->second, w->second, g->second, out);
+#else
             contract_atom_pairs_gpu(c->second, w->second, g->second, out);
+#endif
         }
 #if DDLA_HAS_GPU
         else if (block_gpu_) {

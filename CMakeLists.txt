@@ -65,6 +65,7 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 include(cmake/Contractions.cmake)
+include(cmake/AtomPairGPU.cmake)
 set(GDLA_WITH_OPENMP "${OpenMP_CXX_FOUND}")
 
 install(TARGETS gdla EXPORT LibGDLATargets)

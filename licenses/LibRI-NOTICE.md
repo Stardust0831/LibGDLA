@@ -1,6 +1,6 @@
 # LibRI contraction code
 
-The 2D contraction kernels in `include/gdla/contractions/detail` are adapted from
+The 2D contraction kernels in `include/gdla/contractions/detail` and `src/atom_pair_gpu.cpp` are adapted from
 the LibRI project's `loop3-2d-contractions` branch, including its December 1, 2026
 atom-order update. The Gamma GPU kernels also incorporate the December 1, 2026
 LibRI V100-tested pinned-panel, GW weighting, and polarizability changes. The upstream project is <https://github.com/abacusmodeling/LibRI>.
