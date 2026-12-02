@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -18,13 +19,34 @@ namespace gdla::detail {
 
 // Inputs are row-major and already have the requested transpose/conjugation.
 // All C buffers in one call are disjoint and contain their previous partial sum.
+// A positive ldc selects a column-major C, e.g. a Dense block, with logical
+// m and n; ldb is then the row length of the padded B tile.
 template<class T>
 struct Product {
     int m, n, k;
     const T* a;
     const T* b;
     T* c;
+    int ldb = 0, ldc = 0;
 };
+
+// Column-major outputs grouped by shape: C += alpha A^T B^T for row-major A, B.
+// The caller supplies the pointer arrays BLAS reads for each group.
+template<class T, class Launch>
+void column_major_groups(std::vector<Product<T>>& jobs, Launch launch) {
+    std::sort(jobs.begin(), jobs.end(), [](const Product<T>& x, const Product<T>& y) {
+        return std::tie(x.m, x.n, x.k, x.ldb, x.ldc) < std::tie(y.m, y.n, y.k, y.ldb, y.ldc);
+    });
+    for (std::size_t first = 0; first < jobs.size();) {
+        std::size_t last = first + 1;
+        while (last < jobs.size() && last - first < INT_MAX &&
+               std::tie(jobs[last].m, jobs[last].n, jobs[last].k, jobs[last].ldb, jobs[last].ldc) ==
+                   std::tie(jobs[first].m, jobs[first].n, jobs[first].k, jobs[first].ldb, jobs[first].ldc))
+            ++last;
+        launch(first, last);
+        first = last;
+    }
+}
 
 template<class T>
 class BatchKernel {

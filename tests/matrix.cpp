@@ -122,8 +122,11 @@ template<class T> void formats(const Grid& grid) {
     const auto old = [](int i,int j){ return sample<T>(7,i,j); };
     const T alpha = number<T>(1.25,-0.25), beta = number<T>(-0.5,0.125);
     const Format kinds[] = {Format::Dense,Format::Tiled,Format::AtomPair};
-    for (auto fa : kinds) for (auto fb : kinds) {
-        const auto fc = fa == Format::Dense && fb == Format::Dense ? Format::Dense : Format::Tiled;
+    // Every operand pair also runs with the other fixed output format, which
+    // takes the tiled path for Dense C and Dense operands.
+    for (auto fa : kinds) for (auto fb : kinds) for (bool inferred : {true,false}) {
+        const auto product = fa == Format::Dense && fb == Format::Dense ? Format::Dense : Format::Tiled;
+        const auto fc = inferred ? product : (product == Format::Dense ? Format::Tiled : Format::Dense);
         for (char oa : {'N','T','C'}) for (char ob : {'N','T','C'}) {
             Matrix<T> a(grid,fa,oa=='N' ? rows : shared,oa=='N' ? shared : rows);
             Matrix<T> b(grid,fb,ob=='N' ? shared : cols,ob=='N' ? cols : shared);
@@ -132,7 +135,8 @@ template<class T> void formats(const Grid& grid) {
             fill(b,right,all_tiles);
             fill(c,old,all_tiles);
             const std::string name = "formats " + std::to_string(static_cast<int>(fa)) +
-                                     "/" + std::to_string(static_cast<int>(fb)) + " " + oa + ob;
+                                     "/" + std::to_string(static_cast<int>(fb)) + "->" +
+                                     std::to_string(static_cast<int>(fc)) + " " + oa + ob;
             if (oa=='N' && ob=='N') {
                 verify(a,left,all_tiles,name + " A");
                 verify(b,right,all_tiles,name + " B");
@@ -140,7 +144,7 @@ template<class T> void formats(const Grid& grid) {
             gdla::pgemm(oa,ob,alpha,a,b,beta,c);
             verify(c,[&](int i,int j) { return alpha*dot<T>(oa,ob,i,j,7,left,right) + beta*old(i,j); },
                    all_tiles,name);
-            if (oa=='N' && ob=='N') {
+            if (oa=='N' && ob=='N' && inferred) {
                 auto fresh = gdla::multiply(oa,ob,alpha,a,b);
                 require(fresh.format() == fc && fresh.rows() == rows && fresh.cols() == cols,
                         name + " inferred layout and IDs");

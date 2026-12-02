@@ -33,6 +33,12 @@ if(BUILD_TESTING)
         COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS}
                 $<TARGET_FILE:gdla_panel_failure_test> ${MPIEXEC_POSTFLAGS})
     set_tests_properties(panel_failure_cpu_2 PROPERTIES PROCESSORS 2 TIMEOUT 30)
+    if(GDLA_TEST_GPU)
+        add_test(NAME panel_failure_gpu_2
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2 ${MPIEXEC_PREFLAGS}
+                    $<TARGET_FILE:gdla_panel_failure_test> ${MPIEXEC_POSTFLAGS} --gpu)
+        set_tests_properties(panel_failure_gpu_2 PROPERTIES PROCESSORS 2 TIMEOUT 60)
+    endif()
 
     function(gdla_add_la_test suite backend np)
         set(args)
@@ -42,7 +48,7 @@ if(BUILD_TESTING)
         add_test(NAME ${suite}_${backend}_${np}
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_${suite}_test> ${MPIEXEC_POSTFLAGS} ${args})
-        set_tests_properties(${suite}_${backend}_${np} PROPERTIES PROCESSORS ${np}
+        set_tests_properties(${suite}_${backend}_${np} PROPERTIES PROCESSORS ${np} TIMEOUT 300
             ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endfunction()
     foreach(suite IN ITEMS matrix factor uplo)

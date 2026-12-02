@@ -81,8 +81,9 @@ void update(char oa, char ob, T alpha, const Matrix<T>& a, const Matrix<T>& b, T
                            c.dense_data(), c.descriptor());
         return;
     }
-    // Host panel routing has a recoverable allocation-failure contract. Keep
-    // the old values until all ranks have consumed the last panel.
+    // Allocation failures are recoverable. Host panel routing allocates per
+    // panel, so host C keeps its old values until all ranks have consumed the
+    // last panel. The GPU path allocates and agrees before C changes.
     try {
         tiled_product(oa, ob, alpha, lhs, rhs, beta, c, OutputTriangle(selection));
     } catch (...) {

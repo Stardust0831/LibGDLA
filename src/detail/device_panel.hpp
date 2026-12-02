@@ -1,22 +1,50 @@
 #pragma once
 
 #include "panels.hpp"
-#include <tuple>
+#include <cstdint>
+#include <memory>
 
 namespace gdla::detail {
 
-// Every rank constructs the same routing schedule from tile presence. Only the
-// owner and members of the destination process row/column allocate payloads.
-template <class T> struct DevicePanel {
-    std::vector<std::pair<int, const T *>> tiles;
-    std::vector<ddla::vector<T>> buffers;
-};
-
+// One contracted panel tile: op(A)(outer,k) for the left operand or
+// op(B)(k,outer) for the right one, stored at A(row,col).
 struct PanelTile {
     int outer, row, col, rows, cols;
     bool transpose, conjugate;
 };
 
+// Hermitian mirrors read the stored tile. Triangular mirrors are absent.
+template <class T>
+PanelTile panel_tile(const Matrix<T> &a, char op, bool left, int k, int i, int inner,
+                     const Matrix<T> &out) {
+    int row = left ? i : k, col = left ? k : i;
+    bool transpose = op != 'N', conjugate = op == 'C';
+    if (transpose)
+        std::swap(row, col);
+    if (!a.stored_side(row, col) && a.structure() == Structure::Hermitian) {
+        std::swap(row, col);
+        transpose = !transpose;
+        conjugate = !conjugate;
+    }
+    return {i, row, col, left ? out.physical_rows(i) : inner, left ? inner : out.physical_cols(i),
+            transpose, conjugate};
+}
+
+// Real data needs no conjugation. Complex data negates its imaginary parts.
+template <class T> void conjugate_values(ddla::DdlaHandle_t, T *, std::size_t) {}
+
+template <class R>
+void conjugate_values(ddla::DdlaHandle_t h, std::complex<R> *values, std::size_t count) {
+    R *imaginary = reinterpret_cast<R *>(values) + 1;
+    while (count) {
+        const int n = static_cast<int>(std::min<std::size_t>(count, INT_MAX));
+        ddla::scal<R>(h, n, R(-1), imaginary, 2);
+        imaginary += 2 * std::size_t(n);
+        count -= n;
+    }
+}
+
+// Write one padded row-major panel tile. Allocates nothing.
 template <class T> void pack_device_tile(const Matrix<T> &a, const PanelTile &tile, T *dst) {
     const bool dense = a.format() == Format::Dense;
     const int i = tile.row, j = tile.col;
@@ -29,22 +57,78 @@ template <class T> void pack_device_tile(const Matrix<T> &a, const PanelTile &ti
         ddla::DDLA_CHECK(ddla::ddlaMemset(h, dst, 0, std::size_t(tile.rows) * tile.cols * sizeof(T)));
     // Row-major destination is viewed as its column-major transpose by BLAS.
     const bool transpose = tile.transpose != dense;
-    if (!transpose && !tile.conjugate) {
+    if (!transpose) {
         ddla::DDLA_CHECK(ddla::ddlaMemcpy2D(h, dst, tile.cols * sizeof(T), src, ld * sizeof(T),
                                             cols * sizeof(T), rows));
-    } else if (!transpose && tile.conjugate) {
-        ddla::vector<T> temporary(h, std::size_t(rows) * cols);
-        ddla::geam<T>(h, 'C', 'N', rows, cols, T(1), src, ld, T{}, nullptr, 1, temporary.data(), rows);
-        ddla::geam<T>(h, 'T', 'N', cols, rows, T(1), temporary.data(), rows, T{}, nullptr, 1, dst,
-                      tile.cols);
+        if (tile.conjugate)
+            conjugate_values(h, dst, std::size_t(tile.rows) * tile.cols);
     } else {
         ddla::geam<T>(h, tile.conjugate ? 'C' : 'T', 'N', cols, rows, T(1), src, ld, T{}, nullptr, 1,
                       dst, tile.cols);
     }
 }
 
-// DDLA's public distributed copy honors the handle's MPI, staged MPI or CCL
-// selection. One contiguous packet carries every tile with the same route.
+// One bit per (panel, outer block) operand tile. Each rank marks its stored
+// tiles, and a single bitwise OR gives every rank the complete schedule.
+class PanelPresence {
+public:
+    template <class T>
+    PanelPresence(const Matrix<T> &a, char op_a, const Matrix<T> &b, char op_b, int panels, int rows,
+                  int cols)
+        : rows_(rows), cols_(cols), right_(std::size_t(panels) * rows) {
+        bits_.assign((right_ + std::size_t(panels) * cols) / 64 + 1, 0);
+        mark(a, op_a, true);
+        mark(b, op_b, false);
+    }
+
+    void reduce(MPI_Comm comm) {
+        for (std::size_t first = 0; first < bits_.size();) {
+            const int n = static_cast<int>(std::min<std::size_t>(bits_.size() - first, INT_MAX));
+            MPI_Allreduce(MPI_IN_PLACE, bits_.data() + first, n, MPI_UINT64_T, MPI_BOR, comm);
+            first += n;
+        }
+    }
+
+    bool test(bool left, int k, int i) const {
+        const auto bit = index(left, k, i);
+        return (bits_[bit / 64] >> (bit % 64)) & 1u;
+    }
+
+private:
+    int rows_, cols_;
+    std::size_t right_;
+    std::vector<std::uint64_t> bits_;
+
+    std::size_t index(bool left, int k, int i) const {
+        return (left ? 0 : right_) + std::size_t(k) * (left ? rows_ : cols_) + i;
+    }
+
+    // A stored tile at logical A(p,q) serves op(A)(i,k) or op(B)(k,i).
+    template <class T> void mark(const Matrix<T> &m, char op, bool left) {
+        const bool direct = left == (op == 'N');
+        auto logical = [&](int p, int q) {
+            const auto bit = index(left, direct ? q : p, direct ? p : q);
+            bits_[bit / 64] |= std::uint64_t(1) << (bit % 64);
+        };
+        auto stored = [&](int r, int c) {
+            logical(r, c);
+            if (m.structure() == Structure::Hermitian && r != c)
+                logical(c, r);
+        };
+        if (m.format() == Format::Dense) {
+            const auto &g = m.grid();
+            for (int r = g.myrow(); r < m.rows().blocks(); r += g.nrows())
+                for (int c = g.mycol(); c < m.cols().blocks(); c += g.ncols())
+                    stored(r, c);
+        } else {
+            m.for_each_local_tile(stored);
+        }
+    }
+};
+
+#if DDLA_HAS_GPU
+// LibDDLA's distributed copy of one contiguous segment between two grid
+// ranks, over the handle's MPI or CCL transport. Collective on the grid.
 template <class T>
 void send_device_packet(const Grid &g, int sr, int sc, int dr, int dc, T *packet, std::size_t count,
                         T *dummy) {
@@ -65,89 +149,301 @@ void send_device_packet(const Grid &g, int sr, int sc, int dr, int dc, T *packet
     }
 }
 
-template <class T>
-DevicePanel<T> device_panel(const Matrix<T> &a, char op, bool left, int k, int inner,
-                            const Matrix<T> &out, T *dummy) {
-    const auto &g = a.grid();
-    const int outer = left ? out.rows().blocks() : out.cols().blocks();
-    std::vector<int> present;
-    std::vector<PanelTile> layout;
-    collective_try(g, [&] {
-        present.resize(outer);
-        layout.reserve(outer);
-        for (int i = 0; i < outer; ++i) {
-            int row = left ? i : k, col = left ? k : i;
-            bool transpose = op != 'N', conjugate = op == 'C';
-            if (transpose)
-                std::swap(row, col);
-            const bool mirror = !a.stored_side(row, col);
-            if (mirror && a.structure() == Structure::Hermitian) {
-                std::swap(row, col);
-                transpose = !transpose;
-                conjugate = !conjugate;
-            }
-            layout.push_back({i, row, col, left ? out.physical_rows(i) : inner,
-                              left ? inner : out.physical_cols(i), transpose, conjugate});
-            present[i] = a.has_local(row, col);
-        }
-    });
-    MPI_Allreduce(MPI_IN_PLACE, present.data(), outer, MPI_INT, MPI_MAX, g.comm());
+// Moves one operand's panel to the GPU ranks that consume it: process row
+// outer%P_r for A, process column outer%P_c for B. Every rank derives the same
+// layout from the presence bits, so no sizes travel at run time and all
+// LibGDLA storage is sized before C changes. A tile owned outside its
+// destination row (column) first moves within the owner's process column
+// (row). Each member then broadcasts the tiles it holds to its row (column).
+// HostStagedMPI handles broadcast with MPI through host buffers. MPI and CCL
+// handles keep LibDDLA's device-to-device copy, which allocates its own
+// transfer scratch per call.
+template <class T> class DeviceSide {
+public:
+    // routing is required for HostStagedMPI handles only.
+    DeviceSide(const Matrix<T> &a, char op, bool left, const Matrix<T> &out, const PanelGrid *routing,
+               const PanelPresence &presence)
+        : a_(a), out_(out), routing_(routing), presence_(presence), op_(op), left_(left),
+          groups_(left ? out.grid().nrows() : out.grid().ncols()),
+          members_(left ? out.grid().ncols() : out.grid().nrows()),
+          group_(left ? out.grid().myrow() : out.grid().mycol()),
+          position_(left ? out.grid().mycol() : out.grid().myrow()),
+          outer_(left ? out.rows().blocks() : out.cols().blocks()),
+          staged_(ddla::ddlaGetCommunication(out.grid().handle()) ==
+                  ddla::DdlaCommunication::HostStagedMPI),
+          device_(out.grid().handle()), dummy_(out.grid().handle()) {
+        if (!staged_)
+            routes_.reserve(std::size_t(groups_) * members_ * groups_);
+        present_.reserve(outer_);
+        receivers_.reserve(outer_);
+        tiles_.reserve(outer_);
+        buckets_.reserve(std::size_t(members_) * groups_ + 1);
+        cursor_.reserve(buckets_.capacity());
+        outgoing_.reserve(std::size_t(groups_) + 1);
+        out_cursor_.reserve(outgoing_.capacity());
+    }
 
-    struct Packet {
-        std::vector<PanelTile> tiles;
-        std::size_t count = 0;
-        T *data = nullptr;
-    };
-    DevicePanel<T> panel;
-    std::map<std::tuple<int, int, int>, Packet> packets;
-    collective_try(g, [&] {
-        for (const auto &t : layout) {
-            if (!present[t.outer])
+    // Describe panel k. Returns the arena elements this rank uses for it.
+    std::size_t layout(int k, int inner) {
+        present_.clear();
+        receivers_.clear();
+        buckets_.assign(std::size_t(members_) * groups_ + 1, 0);
+        outgoing_.assign(std::size_t(groups_) + 1, 0);
+        if (!staged_)
+            routes_.assign(std::size_t(groups_) * members_ * groups_, 0);
+        for (int i = 0; i < outer_; ++i) {
+            if (!presence_.test(left_, k, i))
                 continue;
-            const int sr = t.row % g.nrows(), sc = t.col % g.ncols();
-            const int group = t.outer % (left ? g.nrows() : g.ncols());
-            const bool owner = g.myrow() == sr && g.mycol() == sc;
-            // With no remote consumer the original row-major device tile can
-            // be passed straight to GEMM, including its zero-padded edges.
-            const bool local_only = (left ? g.ncols() : g.nrows()) == 1 && (left ? sr : sc) == group;
-            if (local_only && a.format() != Format::Dense && !t.transpose && !t.conjugate &&
-                t.rows == a.physical_rows(t.row) && t.cols == a.physical_cols(t.col)) {
-                if (owner)
-                    panel.tiles.emplace_back(t.outer, a.tile_data(t.row, t.col));
-                continue;
-            }
-            auto &packet = packets[{sr, sc, group}];
-            const std::size_t size = std::size_t(t.rows) * t.cols;
-            if (size > std::numeric_limits<std::size_t>::max() / sizeof(T) - packet.count)
-                throw std::length_error("GPU panel exceeds addressable memory");
-            packet.count += size;
-            packet.tiles.push_back(t);
-        }
-        for (auto &[route, p] : packets) {
-            auto [sr, sc, group] = route;
-            const bool owner = g.myrow() == sr && g.mycol() == sc;
-            const bool member = (left ? g.myrow() : g.mycol()) == group;
-            if (!owner && !member)
-                continue;
-            p.data = panel.buffers.emplace_back(g.handle(), p.count).data();
-            std::size_t offset = 0;
-            for (const auto &t : p.tiles) {
-                if (owner)
-                    pack_device_tile(a, t, p.data + offset);
-                if (member)
-                    panel.tiles.emplace_back(t.outer, p.data + offset);
-                offset += std::size_t(t.rows) * t.cols;
+            const auto t = panel_tile(a_, op_, left_, k, i, inner, out_);
+            present_.push_back(t);
+            const auto r = route(t);
+            // Device copies are collective, so each rank sizes every group's.
+            if (!staged_ && !r.in_place)
+                add(routes_[route_index(r.group, r.member, r.owner)], extent(t));
+            if (r.group == group_) {
+                receivers_.push_back(i);
+                if (!r.in_place)
+                    add(buckets_[bucket(r.member, r.owner) + 1], extent(t));
+            } else if (r.mine) {
+                add(outgoing_[r.group + 1], extent(t));
             }
         }
-    });
-    for (auto &[route, p] : packets) {
-        auto [sr, sc, group] = route;
-        for (int q = 0; q < (left ? g.ncols() : g.nrows()); ++q) {
-            const int dr = left ? group : q, dc = left ? q : group;
-            if (dr != sr || dc != sc)
-                send_device_packet(g, sr, sc, dr, dc, p.data, p.count, dummy);
+        prefix(buckets_);
+        prefix(outgoing_);
+        auto total = buckets_.back();
+        add(total, outgoing_.back());
+        return total;
+    }
+
+    // Upper bound for this panel's point-to-point requests.
+    std::size_t requests() const {
+        std::size_t n = 0;
+        for (int g = 0; g < groups_; ++g) {
+            if (g == group_)
+                continue;
+            const auto b = bucket(position_, g);
+            n += chunks(outgoing_[g + 1] - outgoing_[g]) + chunks(buckets_[b + 1] - buckets_[b]);
+        }
+        return n;
+    }
+
+    // Outer indices this rank's process row (A) or column (B) consumes.
+    const std::vector<int> &receivers() const { return receivers_; }
+    const std::vector<std::pair<int, const T *>> &tiles() const { return tiles_; }
+
+    void allocate(std::size_t elements, std::size_t requests) {
+        if (elements > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw std::length_error("GPU panel exceeds addressable memory");
+        device_.resize(elements);
+        if (staged_) {
+            host_.reset(new unsigned char[std::max<std::size_t>(1, elements * sizeof(T))]);
+            requests_.reserve(requests);
+        } else {
+            dummy_.resize(1);
         }
     }
-    return panel;
-}
+
+    // Pack this rank's tiles for the current layout and stage those it sends.
+    void pack() {
+        tiles_.clear();
+        cursor_.assign(buckets_.begin(), buckets_.end());
+        out_cursor_.assign(outgoing_.begin(), outgoing_.end());
+        T *base = device_.data();
+        const auto panel = buckets_.back();
+        for (const auto &t : present_) {
+            const auto r = route(t);
+            if (r.group == group_) {
+                if (r.in_place) {
+                    tiles_.emplace_back(t.outer, a_.tile_data(t.row, t.col));
+                    continue;
+                }
+                auto &offset = cursor_[bucket(r.member, r.owner)];
+                T *dst = base + offset;
+                offset += extent(t);
+                if (r.mine)
+                    pack_device_tile(a_, t, dst);
+                tiles_.emplace_back(t.outer, dst);
+            } else if (r.mine) {
+                auto &offset = out_cursor_[r.group];
+                pack_device_tile(a_, t, base + panel + offset);
+                offset += extent(t);
+            }
+        }
+        if (!staged_)
+            return;
+        const auto own = bucket(position_, group_);
+        if (members_ > 1)
+            copy(host() + buckets_[own], base + buckets_[own], buckets_[own + 1] - buckets_[own]);
+        copy(host() + panel, base + panel, outgoing_.back());
+    }
+
+    // Communication only. The caller has synchronized the packing.
+    void exchange() {
+        if (!staged_) {
+            transfer();
+            return;
+        }
+        const auto panel = buckets_.back();
+        const MPI_Comm lateral = left_ ? routing_->col() : routing_->row();
+        const MPI_Comm group = left_ ? routing_->row() : routing_->col();
+        requests_.clear();
+        for (int g = 0; g < groups_; ++g) {
+            if (g == group_)
+                continue;
+            post(host() + panel + outgoing_[g], outgoing_[g + 1] - outgoing_[g], g, lateral, false);
+            const auto b = bucket(position_, g);
+            post(host() + buckets_[b], buckets_[b + 1] - buckets_[b], g, lateral, true);
+        }
+        if (!requests_.empty())
+            MPI_Waitall(static_cast<int>(requests_.size()), requests_.data(), MPI_STATUSES_IGNORE);
+        if (members_ == 1)
+            return;
+        for (int member = 0; member < members_; ++member) {
+            const auto first = buckets_[bucket(member, 0)], last = buckets_[bucket(member + 1, 0)];
+            bytes(host() + first, last - first, [&](unsigned char *p, int n) {
+                MPI_Bcast(p, n, MPI_BYTE, member, group);
+            });
+        }
+    }
+
+    // Upload what other ranks supplied. Queued behind the caller's next work.
+    void upload() {
+        if (!staged_)
+            return;
+        const auto own = bucket(position_, group_);
+        copy(device_.data(), host(), buckets_[own]);
+        copy(device_.data() + buckets_[own + 1], host() + buckets_[own + 1],
+             buckets_.back() - buckets_[own + 1]);
+    }
+
+private:
+    struct Route {
+        int group, owner, member;
+        bool mine, in_place;
+    };
+
+    const Matrix<T> &a_;
+    const Matrix<T> &out_;
+    const PanelGrid *routing_;
+    const PanelPresence &presence_;
+    char op_;
+    bool left_;
+    int groups_, members_, group_, position_, outer_;
+    bool staged_;
+    std::vector<PanelTile> present_;
+    std::vector<int> receivers_;
+    std::vector<std::pair<int, const T *>> tiles_;
+    // Panel buckets are ordered by broadcasting member, then owner group, so
+    // each broadcast and each first-hop message is contiguous.
+    std::vector<std::size_t> buckets_, cursor_, outgoing_, out_cursor_;
+    // Device copies: elements of (destination group, member, owner group).
+    std::vector<std::size_t> routes_;
+    std::vector<MPI_Request> requests_;
+    ddla::vector<T> device_, dummy_;
+    std::unique_ptr<unsigned char[]> host_;
+
+    std::size_t route_index(int group, int member, int owner) const {
+        return (std::size_t(group) * members_ + member) * groups_ + owner;
+    }
+    // Rank (group, member) in grid coordinates.
+    std::pair<int, int> coords(int group, int member) const {
+        return left_ ? std::make_pair(group, member) : std::make_pair(member, group);
+    }
+
+    // The same first hop and broadcasts as the staged path, as LibDDLA copies
+    // in a rank-independent order. Segments land directly in the device arena.
+    void transfer() {
+        const auto &g = out_.grid();
+        T *base = device_.data(), *dummy = dummy_.data();
+        const auto panel = buckets_.back();
+        auto local = [&](int group, int member, std::size_t offset) {
+            return group == group_ && member == position_ ? base + offset : dummy;
+        };
+        for (int target = 0; target < groups_; ++target)
+            for (int member = 0; member < members_; ++member)
+                for (int owner = 0; owner < groups_; ++owner) {
+                    const auto n = routes_[route_index(target, member, owner)];
+                    if (owner == target || !n)
+                        continue;
+                    const auto [sr, sc] = coords(owner, member);
+                    const auto [dr, dc] = coords(target, member);
+                    T *p = local(owner, member, panel + outgoing_[target]);
+                    if (p == dummy)
+                        p = local(target, member, buckets_[bucket(member, owner)]);
+                    send_device_packet(g, sr, sc, dr, dc, p, n, dummy);
+                }
+        for (int target = 0; target < groups_; ++target)
+            for (int member = 0; member < members_; ++member) {
+                std::size_t n = 0;
+                for (int owner = 0; owner < groups_; ++owner)
+                    n += routes_[route_index(target, member, owner)];
+                if (!n)
+                    continue;
+                const auto [sr, sc] = coords(target, member);
+                for (int q = 0; q < members_; ++q) {
+                    if (q == member)
+                        continue;
+                    const auto [dr, dc] = coords(target, q);
+                    T *p = target == group_ && (member == position_ || q == position_)
+                               ? base + buckets_[bucket(member, 0)]
+                               : dummy;
+                    send_device_packet(g, sr, sc, dr, dc, p, n, dummy);
+                }
+            }
+    }
+
+    T *host() { return reinterpret_cast<T *>(host_.get()); }
+    std::size_t bucket(int member, int owner) const {
+        return std::size_t(member) * groups_ + owner;
+    }
+    static std::size_t extent(const PanelTile &t) { return std::size_t(t.rows) * t.cols; }
+    static void add(std::size_t &sum, std::size_t value) {
+        if (value > std::numeric_limits<std::size_t>::max() - sum)
+            throw std::length_error("GPU panel exceeds addressable memory");
+        sum += value;
+    }
+    static void prefix(std::vector<std::size_t> &v) {
+        for (std::size_t i = 1; i < v.size(); ++i)
+            add(v[i], v[i - 1]);
+    }
+    static std::size_t chunks(std::size_t elements) {
+        const auto size = elements * sizeof(T);
+        return size / INT_MAX + (size % INT_MAX != 0);
+    }
+    template <class F> static void bytes(T *values, std::size_t elements, F f) {
+        auto *p = reinterpret_cast<unsigned char *>(values);
+        for (auto size = elements * sizeof(T); size;) {
+            const int n = static_cast<int>(std::min<std::size_t>(size, INT_MAX));
+            f(p, n);
+            p += n;
+            size -= n;
+        }
+    }
+    void post(T *values, std::size_t elements, int peer, MPI_Comm comm, bool receive) {
+        bytes(values, elements, [&](unsigned char *p, int n) {
+            requests_.emplace_back();
+            if (receive)
+                MPI_Irecv(p, n, MPI_BYTE, peer, 0, comm, &requests_.back());
+            else
+                MPI_Isend(p, n, MPI_BYTE, peer, 0, comm, &requests_.back());
+        });
+    }
+    void copy(T *dst, const T *src, std::size_t elements) {
+        if (elements)
+            ddla::DDLA_CHECK(ddla::ddlaMemcpy(out_.grid().handle(), dst, src, elements * sizeof(T)));
+    }
+    Route route(const PanelTile &t) const {
+        const auto &g = out_.grid();
+        const int sr = t.row % g.nrows(), sc = t.col % g.ncols();
+        Route r{t.outer % groups_, left_ ? sr : sc, left_ ? sc : sr,
+                sr == g.myrow() && sc == g.mycol(), false};
+        // A sole consumer that owns the unchanged tile passes it to GEMM directly.
+        r.in_place = members_ == 1 && r.owner == r.group && a_.format() != Format::Dense &&
+                     !t.transpose && !t.conjugate && t.rows == a_.physical_rows(t.row) &&
+                     t.cols == a_.physical_cols(t.col);
+        return r;
+    }
+};
+#endif
+
 } // namespace gdla::detail

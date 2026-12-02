@@ -3,6 +3,7 @@
 #include "device_panel.hpp"
 #include "output_triangle.hpp"
 #include "kernels.hpp"
+#include <optional>
 #include <set>
 
 namespace gdla::detail {
@@ -29,194 +30,474 @@ void selected_spans(Matrix<T> &c, int i, int j, OutputTriangle tri, F visit) {
     }
 }
 
+// A zero beta overwrites without reading the old values.
 template <class T> void scale_output(Matrix<T> &c, int i, int j, OutputTriangle tri, T beta) {
     if (beta == T(1))
         return;
     const auto h = c.grid().handle();
-    auto scale = [&](T *p, int n) {
+    if (c.format() != Format::Dense && tri.covers(c.rows(), c.cols(), i, j)) {
+        // A row-major tile is a column-major physical_cols x physical_rows block.
+        const int ld = c.physical_cols(j), rows = c.physical_rows(i);
+        if (beta == T{})
+            ddla::DDLA_CHECK(ddla::ddlaMemset(h, c.tile_data(i, j), 0, std::size_t(ld) * rows * sizeof(T)));
+        else
+            ddla::scal<T>(h, ld, rows, beta, c.tile_data(i, j), ld);
+        return;
+    }
+    selected_spans(c, i, j, tri, [&](T *p, int n, int, int) {
         if (beta == T{})
             ddla::DDLA_CHECK(ddla::ddlaMemset(h, p, 0, n * sizeof(T)));
         else
             ddla::scal(h, n, beta, p, 1);
-    };
-    if (c.format() != Format::Dense && tri.covers(c.rows(), c.cols(), i, j)) {
-        T *p = c.tile_data(i, j);
-        std::size_t count = std::size_t(c.physical_rows(i)) * c.physical_cols(j);
-        while (count) {
-            int n = static_cast<int>(std::min<std::size_t>(INT_MAX, count));
-            scale(p, n);
-            p += n;
-            count -= n;
-        }
-    } else
-        selected_spans(c, i, j, tri, [&](T *p, int n, int, int) { scale(p, n); });
+    });
 }
 
-#if DDLA_HAS_GPU
-// Pointer arrays and dimensions are the only GEMM arguments staged from host.
-// Each output appears once per contracted panel.
-template <class T>
-void run_device_batch(ddla::DdlaHandle_t h, const std::vector<Product<T>> &jobs, T alpha) {
-    for (std::size_t first = 0; first < jobs.size();) {
-        const int count = static_cast<int>(std::min<std::size_t>(jobs.size() - first, INT_MAX / 3));
-        std::vector<T *> addresses(3 * count);
-        std::vector<int> dims(3 * count);
-        const auto &shape = jobs[first];
-        bool uniform = true;
-        for (int i = 0; i < count; ++i) {
-            const auto &p = jobs[first + i];
-            addresses[i] = const_cast<T *>(p.b);
-            addresses[count + i] = const_cast<T *>(p.a);
-            addresses[2 * count + i] = p.c;
-            dims[i] = p.n;
-            dims[count + i] = p.m;
-            dims[2 * count + i] = p.k;
-            uniform = uniform && p.m == shape.m && p.n == shape.n && p.k == shape.k;
-        }
-        ddla::vector<T *> pointers(h, addresses.size());
-        ddla::vector<int> sizes(h, uniform ? 0 : dims.size());
-        try {
-            ddla::DDLA_CHECK(
-                ddla::ddlaMemcpy(h, pointers.data(), addresses.data(), addresses.size() * sizeof(T *)));
-            T **b = pointers.data(), **a = b + count, **c = a + count;
-            if (uniform)
-                ddla::gemmBatched<T>(h, 'N', 'N', shape.n, shape.m, shape.k, alpha, b, shape.n, a,
-                                     shape.k, T(1), c, shape.n, count);
-            else {
-                ddla::DDLA_CHECK(
-                    ddla::ddlaMemcpy(h, sizes.data(), dims.data(), dims.size() * sizeof(int)));
-                int *m = sizes.data(), *n = m + count, *k = n + count;
-                ddla::gemmVbatched<T>(h, 'N', 'N', m, n, k, alpha, b, m, a, k, T(1), c, m, count);
-            }
-            ddla::DDLA_CHECK(ddla::ddlaSynchronize(h));
-        } catch (...) {
-            (void)ddla::ddlaSynchronize(h);
-            throw;
-        }
-        first += count;
+template <class T> void scale_local(Matrix<T> &c, OutputTriangle tri, T beta) {
+    if (beta == T(1))
+        return;
+    const auto &g = c.grid();
+    if (c.format() != Format::Dense) {
+        c.for_each_local_tile([&](int i, int j) { scale_output(c, i, j, tri, beta); });
+    } else if (!tri.selected()) {
+        const int lr = ddla::num_loc(c.rows().size(), c.rows().fixed_size(), g.myrow(), 0, g.nrows());
+        const int lc = ddla::num_loc(c.cols().size(), c.cols().fixed_size(), g.mycol(), 0, g.ncols());
+        if (lr && lc && beta == T{})
+            ddla::DDLA_CHECK(ddla::ddlaMemset(g.handle(), c.dense_data(), 0, c.dense_size() * sizeof(T)));
+        else if (lr && lc)
+            ddla::scal<T>(g.handle(), lr, lc, beta, c.dense_data(), c.descriptor()[ddla::DDLA_LLD_]);
+    } else {
+        for (int i = g.myrow(); i < c.rows().blocks(); i += g.nrows())
+            for (int j = g.mycol(); j < c.cols().blocks(); j += g.ncols())
+                scale_output(c, i, j, tri, beta);
     }
 }
 
+// One panel's products. A covered Dense block is updated in place in column-
+// major order. Other blocks crossing the selected triangle accumulate through
+// a zeroed row-major partial that add_partials copies into C.
+template <class T, class Lhs, class Rhs, class Tile, class Partial>
+void panel_products(Matrix<T> &c, OutputTriangle tri, int width, const Lhs &lhs, const Rhs &rhs,
+                    std::vector<Product<T>> &tiles, std::vector<Product<T>> &blocks, Tile tile,
+                    Partial partial) {
+    const bool dense = c.format() == Format::Dense;
+    const int ld = dense ? c.descriptor()[ddla::DDLA_LLD_] : 0;
+    for (const auto &[i, l] : lhs)
+        for (const auto &[j, r] : rhs) {
+            if (!tri.touches(c.rows(), c.cols(), i, j))
+                continue;
+            const int m = c.physical_rows(i), n = c.physical_cols(j);
+            const bool covered = tri.covers(c.rows(), c.cols(), i, j);
+            if (dense && covered) {
+                blocks.push_back({c.rows().width(i), c.cols().width(j), width, l, r,
+                                  c.dense_data() + c.local_dense_offset(i, j), n, ld});
+                continue;
+            }
+            T *target = dense ? nullptr : tile(i, j);
+            if (dense || !covered)
+                target = partial(i, j, std::size_t(m) * n);
+            tiles.push_back({m, n, width, l, r, target});
+        }
+}
+
+template <class T> struct Pending {
+    int i, j;
+    const T *values;
+};
+
+template <class T>
+void add_partials(Matrix<T> &c, OutputTriangle tri, const std::vector<Pending<T>> &partials) {
+    const auto h = c.grid().handle();
+    for (const auto &p : partials) {
+        const int ld = c.physical_cols(p.j);
+        selected_spans(c, p.i, p.j, tri, [&](T *dst, int count, int row, int col) {
+            ddla::axpy(h, count, T(1), p.values + std::size_t(row) * ld + col,
+                       c.format() == Format::Dense ? ld : 1, dst, 1);
+        });
+    }
+}
+
+// Release blocks with no contribution after a zero beta, complete Hermitian
+// diagonals and restore zero padding.
+template <class T> void finish_output(Matrix<T> &c, const std::vector<std::pair<int, int>> &discard) {
+    const auto h = c.grid().handle();
+    for (const auto &[i, j] : discard)
+        MatrixAccess<T>::erase(c, i, j);
+    if (c.format() != Format::Dense)
+        c.for_each_local_tile([&](int i, int j) {
+            T *tile = c.tile_data(i, j);
+            const int m = c.rows().width(i), n = c.cols().width(j), ld = c.physical_cols(j);
+            if (c.structure() == Structure::Hermitian && i == j)
+                ddla::herm_complete(h, c.uplo() == Uplo::Upper ? 'L' : 'U', m, tile, ld);
+            if (n < ld)
+                for (int row = 0; row < m; ++row)
+                    ddla::DDLA_CHECK(ddla::ddlaMemset(h, tile + std::size_t(row) * ld + n, 0,
+                                                      (ld - n) * sizeof(T)));
+            if (m < c.physical_rows(i))
+                ddla::DDLA_CHECK(ddla::ddlaMemset(h, tile + std::size_t(m) * ld, 0,
+                                                  std::size_t(c.physical_rows(i) - m) * ld * sizeof(T)));
+        });
+    ddla::DDLA_CHECK(ddla::ddlaSynchronize(h));
+}
+
+template <class T> int panel_width(const Matrix<T> &a, char oa, const Matrix<T> &b, char ob, int k) {
+    const auto &inner = oa == 'N' ? a.cols() : a.rows();
+    if (a.format() != Format::AtomPair)
+        return inner.fixed_size();
+    if (b.format() != Format::AtomPair)
+        return (ob == 'N' ? b.rows() : b.cols()).fixed_size();
+    return inner.width(k);
+}
+
+// CPU handles only: host pointer arrays.
+template <class T> void host_column_major(ddla::DdlaHandle_t h, std::vector<Product<T>> &blocks, T alpha) {
+    std::vector<const T *> a, b;
+    std::vector<T *> c;
+    column_major_groups(blocks, [&](std::size_t first, std::size_t last) {
+        a.clear();
+        b.clear();
+        c.clear();
+        for (auto i = first; i < last; ++i) {
+            a.push_back(blocks[i].a);
+            b.push_back(blocks[i].b);
+            c.push_back(blocks[i].c);
+        }
+        const auto &p = blocks[first];
+        ddla::gemmBatched<T>(h, 'T', 'T', p.m, p.n, p.k, alpha, a.data(), p.k, b.data(), p.ldb, T(1),
+                             c.data(), p.ldc, static_cast<int>(last - first));
+    });
+}
+
+// Host panel routing keeps the recoverable allocation contract through the
+// caller's rollback copy: an exception here can follow a partial update.
+template <class T>
+void host_product(char oa, char ob, T alpha, const Matrix<T> &a, const Matrix<T> &b, T beta,
+                  Matrix<T> &c, OutputTriangle tri) {
+    const auto &g = c.grid();
+    const auto h = g.handle();
+    const auto &inner = oa == 'N' ? a.cols() : a.rows();
+    const bool active = alpha != T{} && c.rows().size() && c.cols().size() && inner.size();
+    std::set<std::pair<int, int>> discard;
+    collective_try(g, [&] {
+        if (c.format() != Format::Dense && beta == T{})
+            c.for_each_local_tile([&](int i, int j) {
+                if (c.structure() != Structure::General || tri.covers(c.rows(), c.cols(), i, j))
+                    discard.emplace(i, j);
+            });
+        scale_local(c, tri, beta);
+    });
+    if (active) {
+        std::optional<PanelIndices> left_index, right_index;
+        collective_try(g, [&] {
+            left_index.emplace(a, oa, true);
+            right_index.emplace(b, ob, false);
+        });
+        PanelGrid routing(g);
+        BatchKernel<T> kernel(h);
+        for (int k = 0; k < inner.blocks(); ++k) {
+            const int width = panel_width(a, oa, b, ob, k);
+            auto host_left = operand_panel(routing, a, *left_index, oa, true, k, width, c);
+            auto host_right = operand_panel(routing, b, *right_index, ob, false, k, width, c);
+            collective_try(g, [&] {
+                std::vector<std::pair<int, const T *>> lhs, rhs;
+                for (const auto &[i, t] : host_left)
+                    lhs.emplace_back(i, t.ptr());
+                for (const auto &[j, t] : host_right)
+                    rhs.emplace_back(j, t.ptr());
+                std::vector<ddla::vector<T>> storage;
+                std::vector<Pending<T>> partials;
+                std::vector<Product<T>> tiles, blocks;
+                panel_products(
+                    c, tri, width, lhs, rhs, tiles, blocks,
+                    [&](int i, int j) {
+                        discard.erase({i, j});
+                        return c.allocate_tile(i, j);
+                    },
+                    [&](int i, int j, std::size_t count) {
+                        T *p = storage.emplace_back(h, count).data();
+                        ddla::DDLA_CHECK(ddla::ddlaMemset(h, p, 0, count * sizeof(T)));
+                        partials.push_back({i, j, p});
+                        return p;
+                    });
+                kernel.accumulate(tiles, alpha);
+                host_column_major(h, blocks, alpha);
+                add_partials(c, tri, partials);
+            });
+        }
+    }
+    collective_try(g, [&] { finish_output(c, {discard.begin(), discard.end()}); });
+}
+
+#if DDLA_HAS_GPU
+// Device pointer and dimension arrays, sized once per product. The host
+// arrays alternate between two slots; each slot waits for its last upload
+// before it is rewritten, so the panel loop needs no full synchronization.
+template <class T> class DeviceBatches {
+public:
+    explicit DeviceBatches(ddla::DdlaHandle_t h) : h_(h), pointers_(h), dims_(h) {}
+    DeviceBatches(const DeviceBatches &) = delete;
+    DeviceBatches &operator=(const DeviceBatches &) = delete;
+    ~DeviceBatches() {
+        for (auto event : events_)
+            if (event)
+                (void)ddla::ddlaEventDestroy(h_, event);
+    }
+
+    void reserve(std::size_t jobs) {
+        if (jobs > std::size_t(INT_MAX) / 3)
+            throw std::length_error("GPU panel has too many tile products");
+        for (int slot = 0; slot < 2; ++slot) {
+            host_pointers_[slot].reserve(3 * jobs);
+            host_dims_[slot].reserve(3 * jobs);
+            ddla::DDLA_CHECK(ddla::ddlaEventCreate(h_, &events_[slot]));
+        }
+        pointers_.resize(3 * jobs);
+        dims_.resize(3 * jobs);
+    }
+
+    // Row-major tiles: one batched or variable-size call, with column-major
+    // C^T = B^T A^T. Column-major Dense blocks: one batched call per shape.
+    void run(const std::vector<Product<T>> &tiles, std::vector<Product<T>> &blocks, T alpha) {
+        auto &host_pointers = host_pointers_[slot_];
+        auto &host_dims = host_dims_[slot_];
+        if (recorded_[slot_])
+            ddla::DDLA_CHECK(ddla::ddlaEventSynchronize(h_, events_[slot_]));
+        recorded_[slot_] = false;
+        host_pointers.clear();
+        host_dims.clear();
+        const int count = static_cast<int>(tiles.size());
+        bool uniform = true;
+        for (const auto &p : tiles)
+            uniform = uniform && p.m == tiles[0].m && p.n == tiles[0].n && p.k == tiles[0].k;
+        for (const auto &p : tiles)
+            host_pointers.push_back(const_cast<T *>(p.b));
+        for (const auto &p : tiles)
+            host_pointers.push_back(const_cast<T *>(p.a));
+        for (const auto &p : tiles)
+            host_pointers.push_back(p.c);
+        if (!uniform) {
+            for (const auto &p : tiles)
+                host_dims.push_back(p.n);
+            for (const auto &p : tiles)
+                host_dims.push_back(p.m);
+            for (const auto &p : tiles)
+                host_dims.push_back(p.k);
+        }
+        column_major_groups(blocks, [&](std::size_t first, std::size_t last) {
+            for (auto i = first; i < last; ++i)
+                host_pointers.push_back(const_cast<T *>(blocks[i].a));
+            for (auto i = first; i < last; ++i)
+                host_pointers.push_back(const_cast<T *>(blocks[i].b));
+            for (auto i = first; i < last; ++i)
+                host_pointers.push_back(blocks[i].c);
+        });
+        if (host_pointers.empty())
+            return;
+        ddla::DDLA_CHECK(ddla::ddlaMemcpy(h_, pointers_.data(), host_pointers.data(),
+                                          host_pointers.size() * sizeof(T *)));
+        if (!host_dims.empty())
+            ddla::DDLA_CHECK(
+                ddla::ddlaMemcpy(h_, dims_.data(), host_dims.data(), host_dims.size() * sizeof(int)));
+        ddla::DDLA_CHECK(ddla::ddlaEventRecord(h_, events_[slot_]));
+        recorded_[slot_] = true;
+        slot_ ^= 1;
+        T **next = pointers_.data();
+        if (count) {
+            T **b = next, **a = b + count, **c = a + count;
+            const auto &p = tiles[0];
+            if (uniform) {
+                ddla::gemmBatched<T>(h_, 'N', 'N', p.n, p.m, p.k, alpha, b, p.n, a, p.k, T(1), c, p.n,
+                                     count);
+            } else {
+                int *m = dims_.data(), *n = m + count, *k = n + count;
+                ddla::gemmVbatched<T>(h_, 'N', 'N', m, n, k, alpha, b, m, a, k, T(1), c, m, count);
+            }
+            next += 3 * std::size_t(count);
+        }
+        std::size_t first = 0;
+        while (first < blocks.size()) {
+            std::size_t last = first + 1;
+            const auto &p = blocks[first];
+            while (last < blocks.size() && blocks[last].m == p.m && blocks[last].n == p.n &&
+                   blocks[last].k == p.k && blocks[last].ldb == p.ldb && blocks[last].ldc == p.ldc &&
+                   last - first < INT_MAX)
+                ++last;
+            const int group = static_cast<int>(last - first);
+            T **a = next, **b = a + group, **c = b + group;
+            ddla::gemmBatched<T>(h_, 'T', 'T', p.m, p.n, p.k, alpha, a, p.k, b, p.ldb, T(1), c, p.ldc,
+                                 group);
+            next += 3 * std::size_t(group);
+            first = last;
+        }
+    }
+
+private:
+    ddla::DdlaHandle_t h_;
+    std::array<std::vector<T *>, 2> host_pointers_;
+    std::array<std::vector<int>, 2> host_dims_;
+    std::array<ddla::ddlaEvent_t, 2> events_{};
+    std::array<bool, 2> recorded_{};
+    int slot_ = 0;
+    ddla::vector<T *> pointers_;
+    ddla::vector<int> dims_;
+};
+
+// Every allocation of the product (panel arenas, staging, pointer arrays,
+// partial sums and C fill-in) happens and is agreed before C changes. An
+// allocation failure therefore leaves C as it was. A device fault during the
+// panel loop leaves C unspecified.
+template <class T>
+void device_product(char oa, char ob, T alpha, const Matrix<T> &a, const Matrix<T> &b, T beta,
+                    Matrix<T> &c, OutputTriangle tri) {
+    const auto &g = c.grid();
+    const auto h = g.handle();
+    const int panels = (oa == 'N' ? a.cols() : a.rows()).blocks();
+    const bool dense = c.format() == Format::Dense;
+    std::optional<PanelPresence> presence;
+    collective_try(g, [&] {
+        presence.emplace(a, oa, b, ob, panels, c.rows().blocks(), c.cols().blocks());
+    });
+    presence->reduce(g.comm());
+    // Only the host-staged broadcast uses the private row and column communicators.
+    std::optional<PanelGrid> routing;
+    if (ddla::ddlaGetCommunication(h) == ddla::DdlaCommunication::HostStagedMPI)
+        routing.emplace(g);
+    const PanelGrid *routes = routing ? &*routing : nullptr;
+    std::optional<DeviceSide<T>> left, right;
+    DeviceBatches<T> batches(h);
+    ddla::vector<T> partial(h);
+    std::vector<Product<T>> tiles, blocks;
+    std::vector<Pending<T>> pending;
+    std::vector<std::pair<int, int>> created, discard;
+    auto prepare = [&] {
+        left.emplace(a, oa, true, c, routes, *presence);
+        right.emplace(b, ob, false, c, routes, *presence);
+        // Local output blocks are (myrow + P_r i', mycol + P_c j').
+        const int rows = std::max(0, (c.rows().blocks() - g.myrow() + g.nrows() - 1) / g.nrows());
+        const int cols = std::max(0, (c.cols().blocks() - g.mycol() + g.ncols() - 1) / g.ncols());
+        std::vector<char> needed(dense ? 0 : std::size_t(rows) * cols);
+        std::size_t left_size = 0, right_size = 0, left_requests = 0, right_requests = 0;
+        std::size_t jobs = 0, partial_size = 0;
+        for (int k = 0; k < panels; ++k) {
+            const int width = panel_width(a, oa, b, ob, k);
+            left_size = std::max(left_size, left->layout(k, width));
+            right_size = std::max(right_size, right->layout(k, width));
+            left_requests = std::max(left_requests, left->requests());
+            right_requests = std::max(right_requests, right->requests());
+            const auto &lhs = left->receivers();
+            const auto &rhs = right->receivers();
+            jobs = std::max(jobs, lhs.size() * rhs.size());
+            if (dense && !tri.selected())
+                continue;
+            std::size_t sum = 0;
+            for (int i : lhs)
+                for (int j : rhs) {
+                    if (!tri.touches(c.rows(), c.cols(), i, j))
+                        continue;
+                    if (!dense)
+                        needed[std::size_t(i / g.nrows()) * cols + j / g.ncols()] = 1;
+                    if (!tri.covers(c.rows(), c.cols(), i, j))
+                        sum += std::size_t(c.physical_rows(i)) * c.physical_cols(j);
+                }
+            partial_size = std::max(partial_size, sum);
+        }
+        if (!dense) {
+            auto use = [&](int i, int j) {
+                return needed[std::size_t(i / g.nrows()) * cols + j / g.ncols()] != 0;
+            };
+            if (beta == T{})
+                c.for_each_local_tile([&](int i, int j) {
+                    if ((c.structure() != Structure::General || tri.covers(c.rows(), c.cols(), i, j)) &&
+                        !use(i, j))
+                        discard.emplace_back(i, j);
+                });
+            created.reserve(std::count(needed.begin(), needed.end(), char(1)));
+            for (int i = g.myrow(); i < c.rows().blocks(); i += g.nrows())
+                for (int j = g.mycol(); j < c.cols().blocks(); j += g.ncols())
+                    if (use(i, j) && !c.has_local(i, j)) {
+                        c.allocate_tile(i, j);
+                        created.emplace_back(i, j);
+                    }
+        }
+        left->allocate(left_size, left_requests);
+        right->allocate(right_size, right_requests);
+        batches.reserve(jobs);
+        tiles.reserve(jobs);
+        blocks.reserve(jobs);
+        pending.reserve(jobs);
+        partial.resize(partial_size);
+    };
+    try {
+        collective_try(g, prepare);
+    } catch (...) {
+        for (const auto &[i, j] : created)
+            MatrixAccess<T>::erase(c, i, j);
+        throw;
+    }
+
+    collective_try(g, [&] { scale_local(c, tri, beta); });
+    int width = 0;
+    auto finish = [&] {
+        left->upload();
+        right->upload();
+        tiles.clear();
+        blocks.clear();
+        pending.clear();
+        std::size_t used = 0;
+        panel_products(
+            c, tri, width, left->tiles(), right->tiles(), tiles, blocks,
+            [&](int i, int j) { return c.tile_data(i, j); },
+            [&](int i, int j, std::size_t count) {
+                T *p = partial.data() + used;
+                used += count;
+                pending.push_back({i, j, p});
+                return p;
+            });
+        if (used)
+            ddla::DDLA_CHECK(ddla::ddlaMemset(h, partial.data(), 0, used * sizeof(T)));
+        batches.run(tiles, blocks, alpha);
+        add_partials(c, tri, pending);
+    };
+    // One agreement per panel: it covers the previous panel's products and
+    // this panel's packing, and precedes the panel's communication. Host
+    // staging needs the packed panel before MPI. Device copies are queued on
+    // the handle behind the previous GEMM, so that path synchronizes only at
+    // the end.
+    for (int k = 0; k <= panels; ++k) {
+        collective_try(g, [&] {
+            if (k)
+                finish();
+            if (k < panels) {
+                width = panel_width(a, oa, b, ob, k);
+                left->layout(k, width);
+                right->layout(k, width);
+                left->pack();
+                right->pack();
+            }
+            if (routing || k == panels)
+                ddla::DDLA_CHECK(ddla::ddlaSynchronize(h));
+        });
+        if (k < panels) {
+            left->exchange();
+            right->exchange();
+        }
+    }
+    collective_try(g, [&] { finish_output(c, discard); });
+}
 #endif
 
 template <class T>
 void tiled_product(char oa, char ob, T alpha, const Matrix<T> &a, const Matrix<T> &b, T beta,
                    Matrix<T> &c, OutputTriangle tri) {
-    const auto &g = c.grid();
-    const auto h = g.handle();
     const auto &inner = oa == 'N' ? a.cols() : a.rows();
     const bool active = alpha != T{} && c.rows().size() && c.cols().size() && inner.size();
     if (!active && beta == T(1))
         return;
-    using Key = std::pair<int, int>;
-    std::set<Key> discard;
-    ddla::vector<T> dummy(h);
-    collective_try(g, [&] {
-        if (active && c.on_device())
-            dummy.resize(1);
-        if (c.format() == Format::Dense) {
-            for (int i = g.myrow(); i < c.rows().blocks(); i += g.nrows())
-                for (int j = g.mycol(); j < c.cols().blocks(); j += g.ncols())
-                    scale_output(c, i, j, tri, beta);
-        } else
-            c.for_each_local_tile([&](int i, int j) {
-                if (beta == T{} &&
-                    (c.structure() != Structure::General || tri.covers(c.rows(), c.cols(), i, j)))
-                    discard.emplace(i, j);
-                scale_output(c, i, j, tri, beta);
-            });
-    });
-    std::optional<PanelGrid> routing;
-    std::optional<PanelIndices> left_index, right_index;
-    BatchKernel<T> host_kernel(h);
-    if (active && !c.on_device()) {
-        collective_try(g, [&] {
-            left_index.emplace(a, oa, true);
-            right_index.emplace(b, ob, false);
-        });
-        routing.emplace(g);
-    }
-    for (int k = 0; active && k < inner.blocks(); ++k) {
-        const int width = a.format() != Format::AtomPair ? inner.fixed_size()
-                          : b.format() != Format::AtomPair
-                              ? (ob == 'N' ? b.rows() : b.cols()).fixed_size()
-                              : inner.width(k);
-        DevicePanel<T> lhs, rhs;
-        Panel<T> host_left, host_right;
-        if (routing) {
-            host_left = operand_panel(*routing, a, *left_index, oa, true, k, width, c);
-            host_right = operand_panel(*routing, b, *right_index, ob, false, k, width, c);
-            collective_try(g, [&] {
-                for (const auto &[i, t] : host_left)
-                    lhs.tiles.emplace_back(i, t.ptr());
-                for (const auto &[j, t] : host_right)
-                    rhs.tiles.emplace_back(j, t.ptr());
-            });
-        }
 #if DDLA_HAS_GPU
-        else {
-            lhs = device_panel(a, oa, true, k, width, c, dummy.data());
-            rhs = device_panel(b, ob, false, k, width, c, dummy.data());
-        }
-#endif
-        collective_try(g, [&] {
-            struct Partial {
-                int i, j;
-                ddla::vector<T> values;
-            };
-            std::vector<Partial> partials;
-            std::vector<Product<T>> jobs;
-            for (const auto &[i, l] : lhs.tiles)
-                for (const auto &[j, r] : rhs.tiles) {
-                    if (!tri.touches(c.rows(), c.cols(), i, j))
-                        continue;
-                    const int m = c.physical_rows(i), n = c.physical_cols(j);
-                    T *target = nullptr;
-                    if (c.format() != Format::Dense) {
-                        target = c.allocate_tile(i, j);
-                        discard.erase({i, j});
-                    }
-                    if (!target || !tri.covers(c.rows(), c.cols(), i, j)) {
-                        partials.push_back({i, j, ddla::vector<T>(h, std::size_t(m) * n)});
-                        target = partials.back().values.data();
-                        ddla::DDLA_CHECK(ddla::ddlaMemset(h, target, 0, std::size_t(m) * n * sizeof(T)));
-                    }
-                    jobs.push_back({m, n, width, l, r, target});
-                }
-#if DDLA_HAS_GPU
-            if (c.on_device())
-                run_device_batch(h, jobs, alpha);
-            else
-#endif
-                host_kernel.accumulate(jobs, alpha);
-            for (auto &p : partials) {
-                const int ld = c.physical_cols(p.j);
-                selected_spans(c, p.i, p.j, tri, [&](T *dst, int count, int row, int col) {
-                    ddla::axpy(h, count, T(1), p.values.data() + std::size_t(row) * ld + col,
-                               c.format() == Format::Dense ? ld : 1, dst, 1);
-                });
-            }
-        });
+    if (active && c.on_device()) {
+        device_product(oa, ob, alpha, a, b, beta, c, tri);
+        return;
     }
-    collective_try(g, [&] {
-        for (const auto &[i, j] : discard)
-            MatrixAccess<T>::erase(c, i, j);
-        if (c.format() != Format::Dense)
-            c.for_each_local_tile([&](int i, int j) {
-                T *tile = c.tile_data(i, j);
-                const int m = c.rows().width(i), n = c.cols().width(j), ld = c.physical_cols(j);
-                if (c.structure() == Structure::Hermitian && i == j)
-                    ddla::herm_complete(h, c.uplo() == Uplo::Upper ? 'L' : 'U', m, tile, ld);
-                if (n < ld)
-                    for (int row = 0; row < m; ++row)
-                        ddla::DDLA_CHECK(ddla::ddlaMemset(h, tile + std::size_t(row) * ld + n, 0,
-                                                          (ld - n) * sizeof(T)));
-                if (m < c.physical_rows(i))
-                    ddla::DDLA_CHECK(
-                        ddla::ddlaMemset(h, tile + std::size_t(m) * ld, 0,
-                                         std::size_t(c.physical_rows(i) - m) * ld * sizeof(T)));
-            });
-        ddla::DDLA_CHECK(ddla::ddlaSynchronize(h));
-    });
+#endif
+    host_product(oa, ob, alpha, a, b, beta, c, tri);
 }
 } // namespace gdla::detail
