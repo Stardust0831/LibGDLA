@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dense_factor.hpp"
 #include "output_triangle.hpp"
 #include "panels.hpp"
 #include "tile_factor_kernels.hpp"
@@ -181,8 +182,8 @@ int tile_factor(Matrix<T>& a, char uplo, bool lu) {
                           work,lu || !lower ? 'N' : 'C',lu || !lower ? row : column,
                           work,index,lu ? 'A' : uplo);
     }
-    if (work.format() == Format::Tiled) finish_sparse<T>(work,nullptr,OutputTriangle(std::nullopt));
-    a = std::move(work);
+    if (work.format() == Format::Tiled) zero_sparse_padding(work);
+    factor_publish(a, work);
     return 0;
 }
 
@@ -230,8 +231,8 @@ int tile_cholesky_solve(const Matrix<T>& a, Matrix<T>& b, char uplo) {
         for (const auto& item : rhs.local_tiles())
             b.set_tile_by_id(item.first.first,item.first.second,item.second);
     } else {
-        if (rhs.format() == Format::Tiled) finish_sparse<T>(rhs,nullptr,OutputTriangle(std::nullopt));
-        b = std::move(rhs);
+        if (rhs.format() == Format::Tiled) zero_sparse_padding(rhs);
+        factor_publish(b, rhs);
     }
     return 0;
 }

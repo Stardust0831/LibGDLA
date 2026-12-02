@@ -2,6 +2,7 @@
 #include <cmath>
 #include <complex>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -64,6 +65,24 @@ void compare(const Matrix<T>& a, Fn ref, const char* name) {
         throw std::runtime_error(std::string(name)+" relative error "+std::to_string(err));
 }
 
+// A published result keeps the address of storage it retains.
+template<class T> std::map<std::pair<int,int>,const T*> addresses(const Matrix<T>& a) {
+    std::map<std::pair<int,int>,const T*> out;
+    if (a.format()==Format::Dense) out[{-1,-1}]=a.dense_data();
+    else a.for_each_local_tile([&](int i,int j){out[{i,j}]=a.tile_data(i,j);});
+    return out;
+}
+template<class T>
+void check_addresses(const Matrix<T>& a,const std::map<std::pair<int,int>,const T*>& before,const char* name) {
+    int ok=1;
+    for (const auto& [key,ptr] : addresses(a)) {
+        const auto it=before.find(key);
+        if (it!=before.end() && it->second!=ptr) ok=0;
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&ok,1,MPI_INT,MPI_MIN,a.grid().comm());
+    check(ok,name);
+}
+
 template<class T> T spd(int r,int c) {
     if (r==c) return value<T>(12+r);
     if (r>c) return c==0 ? value<T>((r+1)*0.15,0.1*r) : T{};
@@ -92,7 +111,9 @@ template<class T> void chol(const Grid& grid) {
                 if (fmt==Format::Dense && structure!=Structure::General) continue;
                 Matrix<T> a(grid,fmt,ax,ax,structure,u);
                 fill(a,initial);
+                const auto stored=addresses(a);
                 check(potrf(u,a)==0,"potrf failed on SPD input");
+                check_addresses(a,stored,"potrf moved retained storage");
                 check(a.format()==fmt && a.rows()==ax && a.cols()==ax,"potrf changed format or axes");
                 check(a.structure()==(structure==Structure::General ? structure : Structure::Triangular),
                       "Cholesky result structure");
@@ -101,17 +122,29 @@ template<class T> void chol(const Grid& grid) {
                     return lower ? l[r*n+c] : adj(l[c*n+r]);
                 },"potrf");
                 for (auto bf : {Format::Dense,Format::Tiled,Format::AtomPair}) {
-                    auto rows = bf==Format::AtomPair ? Axis::atom({2,1,4},{19,5,8}) :
-                        Axis::fixed(n,fmt==Format::AtomPair ? 2 : 3);
+                    // RHS rows must be cut like the factor; fixed blocks cannot
+                    // reproduce the {2,1,4} atom partition.
+                    auto rows = bf!=Format::AtomPair ? Axis::fixed(n,3) :
+                        fmt==Format::AtomPair ? Axis::atom({2,1,4},{19,5,8}) : Axis::atom({3,3,1},{19,5,8});
                     auto cols=bf==Format::AtomPair ? Axis::atom({1,2},{99,3}) : Axis::fixed(3,2);
                     Matrix<T> b(grid,bf,rows,cols);
                     auto x=[](int r,int c){return value<T>(0.75+r-2*c,0.25*(r+c));};
-                    fill(b,[&](int r,int c) {
-                        T rhs{};
-                        for(int k=0;k<n;++k) rhs+=spd<T>(r,k)*x(k,c);
-                        return rhs;
-                    });
+                    auto rhs=[&](int r,int c) {
+                        T sum{};
+                        for(int k=0;k<n;++k) sum+=spd<T>(r,k)*x(k,c);
+                        return sum;
+                    };
+                    fill(b,rhs);
+                    if (fmt==Format::AtomPair && bf!=Format::AtomPair) {
+                        bool rejected=false;
+                        try { potrs(u,a,b); } catch(const std::invalid_argument&) {rejected=true;}
+                        check(rejected,"potrs accepted a differently partitioned RHS");
+                        compare(b,rhs,"rejected potrs preserves RHS");
+                        continue;
+                    }
+                    const auto rhs_storage=addresses(b);
                     check(potrs(u,a,b)==0,"potrs failed");
+                    check_addresses(b,rhs_storage,"potrs moved retained storage");
                     check(b.format()==bf && b.rows()==rows && b.cols()==cols,"potrs changed RHS layout");
                     compare(b,x,"potrs");
                 }
@@ -146,12 +179,36 @@ template<class T> void lu(const Grid& grid, int m, int n, bool aligned = false) 
         }
         Matrix<T> a(grid,fmt,rows,cols);
         fill(a,lu_entry<T>);
+        if (m!=n && !aligned) {
+            // Pivot blocks would not be square; LibGDLA does not reblock.
+            bool rejected=false;
+            try { pgetrf_nopiv(a); } catch(const std::invalid_argument&) {rejected=true;}
+            check(rejected,"LU accepted non-square pivot blocks");
+            compare(a,lu_entry<T>,"rejected LU preserves input");
+            continue;
+        }
+        const auto stored=addresses(a);
         check(pgetrf_nopiv(a)==0,"no-pivot LU failed");
+        check_addresses(a,stored,"pgetrf_nopiv moved retained storage");
         check(a.rows()==rows && a.cols()==cols && a.format()==fmt,"LU changed layout");
         compare(a,[&](int i,int j){return ref[i*n+j];},"pgetrf_nopiv");
     }
 }
 void failures(const Grid& grid) {
+    for (auto fmt : {Format::Dense,Format::Tiled,Format::AtomPair}) {
+        auto rows=fmt==Format::AtomPair ? Axis::atom({2,1,4}) : Axis::fixed(7,3);
+        auto cols=fmt==Format::AtomPair ? Axis::atom({1,2,4}) : Axis::fixed(7,2);
+        Matrix<double> a(grid,fmt,rows,cols);
+        auto diag=[](int i,int j){return i==j ? 4.:0.;};
+        fill(a,diag);
+        for (bool cholesky : {true,false}) {
+            bool rejected=false;
+            try { cholesky ? potrf(Uplo::Lower,a) : pgetrf_nopiv(a); }
+            catch(const std::invalid_argument&) {rejected=true;}
+            check(rejected,"Factorization accepted non-square diagonal blocks");
+            compare(a,diag,"rejected factorization preserves input");
+        }
+    }
     for (auto fmt : {Format::Dense,Format::Tiled,Format::AtomPair}) {
         auto ax=fmt==Format::AtomPair ? Axis::atom({2,1,4}) : Axis::fixed(7,3);
         for (bool cholesky : {false,true}) {

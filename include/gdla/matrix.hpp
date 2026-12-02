@@ -494,6 +494,11 @@ struct MatrixAccess {
         grid.host_workspace_ = true;
         return grid;
     }
+    // A Hermitian input publishes its triangular factor in the same storage.
+    static void set_structure(Matrix<T>& m, Structure structure, Uplo uplo) {
+        m.structure_ = structure;
+        m.uplo_ = uplo;
+    }
     static Matrix<T> copy_to(const Matrix<T>& src, Grid grid) {
         Matrix<T> dst(grid, src.format(), src.rows(), src.cols(), src.structure(), src.uplo());
         if (src.format() == Format::Dense)

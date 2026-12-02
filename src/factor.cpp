@@ -33,11 +33,22 @@ inline bool aligned_lu_pivots(const Axis& rows, const Axis& cols) {
     return end == 0;
 }
 
+// LibGDLA factors square diagonal blocks where they are and never reblocks.
+// Dense storage needs equal row and column block sizes. Sparse storage needs
+// row and column cuts that agree up to the last pivot.
+template<class T>
+bool square_pivot_blocks(const Matrix<T>& a) {
+    if (a.format() == Format::Dense) return a.rows().fixed_size() == a.cols().fixed_size();
+    return aligned_lu_pivots(a.rows(), a.cols());
+}
+
 template<class T>
 void validate_factor_triangle(const Matrix<T>& a, Uplo uplo) {
     (void)factor_uplo(uplo);
     if (a.rows().size() != a.cols().size())
         throw std::invalid_argument("Cholesky requires a square coefficient matrix");
+    if (!square_pivot_blocks(a))
+        throw std::invalid_argument("Cholesky requires square diagonal blocks: matching row and column partitions");
     if (a.structure() != Structure::General && a.uplo() != uplo)
         throw std::invalid_argument("Requested UPLO differs from the stored triangle");
 }
@@ -56,11 +67,11 @@ int potrf(Uplo uplo, Matrix<T>& a) {
             a.grid(), [&] { return Access::copy_to(a, Access::host_workspace(a.grid())); });
         const int info = potrf(uplo, work);
         if (!info)
-            a = detail::factor_storage(a.grid(), [&] { return Access::copy_to(work, a.grid()); });
+            detail::factor_publish(a, work);
         return info;
     }
     const char side = detail::factor_uplo(uplo);
-    if (a.format() == Format::Dense || !a.rows().aligned(a.cols()))
+    if (a.format() == Format::Dense)
         return detail::factor_dense_potrf(side,a);
     return detail::tile_factor(a,side,false);
 }
@@ -70,6 +81,8 @@ int pgetrf_nopiv(Matrix<T>& a) {
     detail::collective_try(a.grid(), [&] {
         if (a.structure() != Structure::General)
             throw std::invalid_argument("Pivot-free LU requires general matrix storage");
+        if (!detail::square_pivot_blocks(a))
+            throw std::invalid_argument("Pivot-free LU requires square pivot blocks: matching row and column partitions");
     });
     if (a.on_device()) {
         using Access = detail::MatrixAccess<T>;
@@ -77,10 +90,10 @@ int pgetrf_nopiv(Matrix<T>& a) {
             a.grid(), [&] { return Access::copy_to(a, Access::host_workspace(a.grid())); });
         const int info = pgetrf_nopiv(work);
         if (!info)
-            a = detail::factor_storage(a.grid(), [&] { return Access::copy_to(work, a.grid()); });
+            detail::factor_publish(a, work);
         return info;
     }
-    if (a.format() == Format::Dense || !detail::aligned_lu_pivots(a.rows(),a.cols()))
+    if (a.format() == Format::Dense)
         return detail::factor_dense_lu(a);
     return detail::tile_factor(a,'L',true);
 }
@@ -93,6 +106,9 @@ int potrs(Uplo uplo, const Matrix<T>& a, Matrix<T>& b) {
             throw std::invalid_argument("Cholesky solve needs a shared grid and matching system size");
         if (&a == &b || b.structure() != Structure::General || a.structure() == Structure::Hermitian)
             throw std::invalid_argument("Cholesky solve needs a triangular factor and a separate general RHS");
+        if (!a.rows().aligned(b.rows()) || (a.format() == Format::Dense && b.format() == Format::Dense &&
+                                            a.rows().fixed_size() != b.rows().fixed_size()))
+            throw std::invalid_argument("Cholesky solve needs RHS rows partitioned like the factor");
     });
     if (a.rows().size() == 0 || b.cols().size() == 0) return 0;
     if (b.on_device()) {
@@ -102,13 +118,12 @@ int potrs(Uplo uplo, const Matrix<T>& a, Matrix<T>& b) {
         auto rhs = detail::factor_storage(b.grid(), [&] { return Access::copy_to(b, host); });
         const int info = potrs(uplo, factor, rhs);
         if (!info)
-            b = detail::factor_storage(b.grid(), [&] { return Access::copy_to(rhs, b.grid()); });
+            detail::factor_publish(b, rhs);
         return info;
     }
     const char side = detail::factor_uplo(uplo);
-    if ((a.format() == Format::Dense && b.format() == Format::Dense) ||
-        !a.rows().aligned(a.cols()) || !a.rows().aligned(b.rows()))
-        return detail::factor_dense_potrs('L',side,'N',a,b);
+    if (a.format() == Format::Dense && b.format() == Format::Dense)
+        return detail::factor_dense_potrs(side,a,b);
     return detail::tile_cholesky_solve(a,b,side);
 }
 

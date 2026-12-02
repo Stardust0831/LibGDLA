@@ -66,7 +66,7 @@ private:
     ddla::vector<T> device_data_, device_diagonal_;
     ddla::vector<int> device_info_;
     bool gpu_;
-    std::vector<T> values_;
+    std::vector<T> values_, pivots_;
     T* diagonal_ = nullptr;
 
     T* upload(ddla::vector<T>& device, std::vector<T>& host) {
@@ -93,12 +93,10 @@ private:
     // LibDDLA exposes distributed pivot-free LU; its public local GETRF
     // performs pivoting. Use local TRSM and GEMM for the diagonal tile.
     int lu_diagonal(int m, int n, T* a) {
-        for (int p = 0; p < std::min(m, n); ++p) {
+        const int d = std::min(m, n);
+        for (int p = 0; p < d; ++p) {
             T* pivot = a + p + std::size_t(p) * m;
-            T value;
-            if (gpu_) download(&value, pivot, 1);
-            else value = *pivot;
-            if (value == T{}) return p+1;
+            if (!gpu_ && *pivot == T{}) return p+1;
             const int below = m-p-1, right = n-p-1;
             if (!below) continue;
             ddla::trsm<T>(handle_, 'R', 'U', 'N', 'N', below, 1, T(1), pivot, 1, pivot+1, m);
@@ -106,6 +104,16 @@ private:
                 ddla::gemm<T>(handle_, 'N', 'N', below, right, 1, T(-1), pivot+1, m,
                               pivot+m, m, T(1), pivot+m+1, m);
         }
+        if (!gpu_) return 0;
+        // Pivots before the first zero are computed exactly as in the checked
+        // loop, so the first exact zero of the final diagonal is the failing
+        // pivot. Later entries may be non-finite and are discarded.
+        pivots_.resize(d);
+        ddla::DDLA_CHECK(ddla::ddlaMemcpy2D(handle_, pivots_.data(), sizeof(T), a,
+                                            (std::size_t(m) + 1) * sizeof(T), sizeof(T), d));
+        ddla::DDLA_CHECK(ddla::ddlaSynchronize(handle_));
+        for (int p = 0; p < d; ++p)
+            if (pivots_[p] == T{}) return p+1;
         return 0;
     }
 };
