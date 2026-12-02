@@ -185,32 +185,22 @@ inline Map weight_x(const Grid& grid, const Sizes& ao, const Sizes& aux,
                     const std::vector<const Tile*>& local_w,
                     Map xmap, std::vector<Tile>& result) {
     // a0b0_a2b2: W[A,B] remains at its owner while X[A,J] and C[B,J] pass through.
-    for (int j : grid.atoms()) {
-        const auto left = grid.panel(xmap, grid.row_atoms(), Atoms{j}, Scope::Row);
-        const auto right = grid.panel(c, grid.col_atoms(), Atoms{j}, Scope::ColumnShared);
-        const auto l = detail::strip(left, grid.row_atoms(), j, false);
-        const auto r = detail::strip(right, grid.col_atoms(), j, false);
-        // Repack the shared right-C panel once per J, not once per (A,B,J).
-        std::vector<Tile> packed(r.size());
-        #pragma omp parallel for schedule(static)
-        for (std::size_t y = 0; y < r.size(); ++y) {
-            if (!r[y]) continue;
-            const int b = grid.col_atoms()[y];
-            packed[y] = Tile({ao.at(b),aux.at(b),ao.at(j)});
-            detail::swap01(r[y]->ptr(), packed[y].ptr(), aux.at(b), ao.at(b), ao.at(j));
+    {
+        Grid::PackedPanel left, right;
+        for (int j : grid.atoms()) {
+            grid.atom_panel(xmap, j, Scope::Row, left);
+            grid.atom_panel(c, j, Scope::ColumnShared, right, false, true);
+            detail::for_cells(grid, [&](std::size_t index, std::size_t ix, std::size_t iy, int a, int b, detail::Scratch& scratch) {
+                const auto* weight = local_w[index];
+                if (!weight || left.offsets[ix] == left.offsets[ix+1] || right.offsets[iy] == right.offsets[iy+1]) return;
+                const int u = aux.at(a), v = aux.at(b), p = ao.at(a), s = ao.at(b), q = ao.at(j);
+                // X[u,p,q]^T W[u,v] writes [p,q,v] directly. The shared C panel is [s,q,v].
+                scratch.first.resize(std::size_t(p) * q * v);
+                gemm(true,false,p*q,v,u,left.values.data()+left.offsets[ix],weight->ptr(),scratch.first.data());
+                detail::allocate(result[index], {ao.at(a),ao.at(b)});
+                gemm(false,true,p,s,q*v,scratch.first.data(),right.values.data()+right.offsets[iy],result[index].ptr(),1);
+            });
         }
-        detail::for_cells(grid, [&](std::size_t index, std::size_t ix, std::size_t iy, int a, int b, detail::Scratch& scratch) {
-            const auto* weight = local_w[index];
-            if (!weight || !l[ix] || !r[iy]) return;
-            const int u = aux.at(a), v = aux.at(b), p = ao.at(a), s = ao.at(b), q = ao.at(j);
-            const std::size_t elements = std::size_t(v) * p * q;
-            scratch.first.resize(elements);
-            scratch.second.resize(elements);
-            gemm(true, false, v, p*q, u, weight->ptr(), l[ix]->ptr(), scratch.first.data());
-            detail::swap01(scratch.first.data(), scratch.second.data(), v, p, q);
-            detail::allocate(result[index], {ao.at(a),ao.at(b)});
-            gemm(false,true,p,s,v*q,scratch.second.data(),packed[iy].ptr(),result[index].ptr(),1);
-        });
     }
 
     // a0b0_a2b1: replace X[A,B] by H[A,B](p,nu,s) = W[A,B]^T X[A,B].

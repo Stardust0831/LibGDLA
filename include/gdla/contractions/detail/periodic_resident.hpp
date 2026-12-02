@@ -273,7 +273,7 @@ public:
                     std::map<Key,std::vector<const Term*>> groups;
                     std::size_t jobs=0;
                     auto flush=[&] {
-                        engine_.products(s,groups,jobs,input,target);
+                        engine_.products(s,groups,jobs,input,target,true);
                         groups.clear(); jobs=0;
                     };
                     auto add=[&](const Term& t) {

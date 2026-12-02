@@ -370,6 +370,15 @@ std::vector<BasisPair> basis_on(const Atoms &atoms, const Sizes &ao, const Sizes
         result.push_back({static_cast<int>(ao.at(a)), static_cast<int>(aux.at(a))});
     return result;
 }
+// Route C[b,a] to owner(a,b) once, preserving the tensor's original [aux,b,a] layout.
+// Grid::to_owners shares same-owner tensors and exchanges remote tiles in bounded packets.
+Map reversed_coefficients(const Grid &grid, const Map &c) {
+    Map reversed;
+    for (const auto &[key, tile] : c)
+        reversed.emplace(std::make_pair(key.second, key.first), tile);
+    return grid.to_owners(reversed);
+}
+
 enum class Product { X, Y, HC, CT };
 template <class Left, class Right>
 void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &first, const Right &second,
@@ -377,9 +386,8 @@ void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &f
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
     Panel left, right;
     for (int k : grid.atoms()) {
-        bool reverse_left = kind == Product::CT, reverse_right = kind == Product::Y;
-        left.share(grid, first, k, reverse_left ? Scope::RowShared : Scope::Row);
-        right.share(grid, second, k, reverse_right ? Scope::ColumnShared : Scope::Column);
+        left.share(grid, first, k, Scope::Row);
+        right.share(grid, second, k, Scope::Column);
         const int k_ao = ao.at(k), k_aux = aux.at(k);
         Batch batch;
         cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
@@ -395,7 +403,7 @@ void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &f
                 m *= rows[x].auxiliaries;
             else
                 inner *= k_aux;
-            batch.add(reverse_left, false, m, n, inner, l, r, result.output(id));
+            batch.add(kind == Product::CT, false, m, n, inner, l, r, result.output(id));
         });
         engine.run(batch, 1.0);
     }
@@ -460,14 +468,14 @@ class WeightedBatch {
     }
 };
 
-void weighted_x(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w, const Map &g,
+void weighted_x(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &reversed_c, const Map &w, const Map &g,
                 const Panel &weight, const Field &x, Field &result, Field &h, Engine &engine) {
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
     {
         Panel left, right;
         for (int j : grid.atoms()) {
             left.share(grid, x, j, Scope::Row);
-            right.share(grid, c, j, Scope::ColumnShared, true);
+            right.share(grid, reversed_c, j, Scope::Column, true);
             WeightedBatch batch(engine, Weight::BothCenters);
             const int q = ao.at(j);
             cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
@@ -494,7 +502,7 @@ void weighted_x(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &
     {
         Panel cp, wp, gp;
         for (int a : grid.atoms()) {
-            cp.share(grid, c, a, Scope::RowShared);
+            cp.share(grid, reversed_c, a, Scope::Row);
             wp.share(grid, w, a, Scope::Column);
             gp.share(grid, g, a, Scope::Column);
             WeightedBatch batch(engine, Weight::LeftPartner);
@@ -550,6 +558,7 @@ template <class Work> auto run_sweep(const Grid &grid, const char *stage, Work w
 void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                    const Map &g, Map &sigma) {
     Engine engine;
+    const auto reversed_c = reversed_coefficients(grid, c);
     Field out(grid, [&](int a, int b) { return Shape_Vector{ao.at(a), ao.at(b)}; });
     Panel weight;
     weight.set(local_weights(grid, w));
@@ -559,7 +568,7 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
         {
             Field x(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; });
             multiply(grid, ao, aux, c, g, Product::X, x, engine);
-            weighted_x(grid, ao, aux, c, w, g, weight, x, out, h, engine);
+            weighted_x(grid, ao, aux, reversed_c, w, g, weight, x, out, h, engine);
         }
         multiply(grid, ao, aux, h, c, Product::HC, out, engine);
     }
@@ -567,10 +576,10 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
         Field t(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; });
         {
             Field y(grid, [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; });
-            multiply(grid, ao, aux, g, c, Product::Y, y, engine);
+            multiply(grid, ao, aux, g, reversed_c, Product::Y, y, engine);
             weighted_y(grid, ao, aux, weight, y, t, engine);
         }
-        multiply(grid, ao, aux, c, t, Product::CT, out, engine);
+        multiply(grid, ao, aux, reversed_c, t, Product::CT, out, engine);
     }
     auto tiles = out.download();
     sigma = detail::release(grid, tiles);
@@ -631,7 +640,7 @@ void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field
     flush();
 }
 
-void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Map &c,
+void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Map &reversed_c,
                  const Map &gp, Field &sum, Engine &engine) {
     Panel weight;
     weight.set(local_weights(grid, gp));
@@ -640,7 +649,7 @@ void chi0_direct(const Grid &grid, const Sizes &ao, const Sizes &aux, const Fiel
     Buffer<double> lp, rp;
     for (int j : grid.atoms()) {
         left.share(grid, x, j, Scope::Row);
-        right.share(grid, c, j, Scope::ColumnShared);
+        right.share(grid, reversed_c, j, Scope::Column);
         const auto &lo = left.packed.offsets;
         const auto &ro = right.packed.offsets;
         lp.reserve(lo.back());
@@ -676,15 +685,16 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
     return run_sweep(grid, "atom pair chi0", [&] {
         Engine engine;
         Field sum(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), aux.at(b)}; });
+        const auto reversed_c = reversed_coefficients(grid, c);
         auto accumulate = [&](const Map &gp, const Map &gn) {
             Field x(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; });
             multiply(grid, ao, aux, c, gn, Product::X, x, engine);
             {
                 Field y(grid, [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; });
-                multiply(grid, ao, aux, gp, c, Product::Y, y, engine);
+                multiply(grid, ao, aux, gp, reversed_c, Product::Y, y, engine);
                 chi0_cross(grid, ao, aux, x, y, sum, engine);
             }
-            chi0_direct(grid, ao, aux, x, c, gp, sum, engine);
+            chi0_direct(grid, ao, aux, x, reversed_c, gp, sum, engine);
         };
         accumulate(plus, minus);
         accumulate(minus, plus);

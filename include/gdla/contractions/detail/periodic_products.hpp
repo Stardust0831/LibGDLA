@@ -1,6 +1,7 @@
 #pragma once
 #include "periodic_distribution.hpp"
 #include <RI/global/Blas_Interface.h>
+#include <optional>
 
 namespace gdla::contractions::periodic_detail {
 enum class Stage { LeftCG, RightCG, Close22, Close21, Close12, Pair11, Close11 };
@@ -73,8 +74,15 @@ void gemm(bool ta,bool tb,int m,int n,int k,const T* a,const T* b,T* out,bool ad
                              b,tb?k:n,add?T(1):T(0),out,n);
 }
 
+// Close21 and Close12 visit W first. All C images joined to that W share
+// the same X, so one CPU panel needs only the last packed W-X product.
+template<class T> struct ProductScratch {
+    std::vector<T> temporary,packed;
+    std::optional<Key> last_w;
+};
+
 template<class T>
-void product(Stage stage,const RI::Tensor<T>& a,const RI::Tensor<T>& b,
+void product(ProductScratch<T>& scratch,Stage stage,const Key& w_key,const RI::Tensor<T>& a,const RI::Tensor<T>& b,
              const RI::Tensor<T>* third,RI::Tensor<T>& out) {
     if (stage==Stage::LeftCG || stage==Stage::RightCG) {
         gemm(false,stage==Stage::RightCG,a.shape[0]*a.shape[1],out.shape[2],a.shape[2],
@@ -88,33 +96,35 @@ void product(Stage stage,const RI::Tensor<T>& a,const RI::Tensor<T>& b,
     }
     const auto& c=*third;
     if (stage==Stage::Pair11) {
-        // C(u,p,i)^T W(u,v) -> (p,i,v). Reorder to (i,v,p) before G(p,s).
+        // The first GEMM already stores (p,i*v). Its ordinary transpose is (i*v,p).
         const size_t u=a.shape[0],p=a.shape[1],i=a.shape[2],v=b.shape[1],s=c.shape[1];
-        RI::Tensor<T> t({p,i,v}), packed({i,v,p});
-        gemm(true,false,p*i,v,u,a.ptr(),b.ptr(),t.ptr());
-        for (size_t n=0;n<i;++n) for (size_t h=0;h<v;++h)
-            for (size_t f=0;f<p;++f) packed(n,h,f)=t(f,n,h);
-        gemm(false,false,i*v,s,p,packed.ptr(),c.ptr(),out.ptr(),true);
+        scratch.temporary.resize(p*i*v);
+        gemm(true,false,p*i,v,u,a.ptr(),b.ptr(),scratch.temporary.data());
+        gemm(true,false,i*v,s,p,scratch.temporary.data(),c.ptr(),out.ptr(),true);
         return;
     }
     const bool reverse=stage==Stage::Close12;
     const size_t u=a.shape[0], p=a.shape[1], j=a.shape[2];
     const size_t v=c.shape[0];
-    RI::Tensor<T> y({v,p,j}), packed({p,v,j});
-    gemm(!reverse,false,v,p*j,u,b.ptr(),a.ptr(),y.ptr());
-    for (size_t f=0;f<p;++f) for (size_t h=0;h<v;++h)
-        std::copy_n(&y(h,f,0),j,&packed(f,h,0));
+    if (stage==Stage::Close22 || scratch.last_w!=w_key) {
+        scratch.temporary.resize(v*p*j);
+        scratch.packed.resize(p*v*j);
+        gemm(!reverse,false,v,p*j,u,b.ptr(),a.ptr(),scratch.temporary.data());
+        for (size_t f=0;f<p;++f) for (size_t h=0;h<v;++h)
+            std::copy_n(scratch.temporary.data()+(h*p+f)*j,j,scratch.packed.data()+(f*v+h)*j);
+        scratch.last_w=w_key;
+    }
     if (stage==Stage::Close22) {
         const size_t s=c.shape[1];
-        RI::Tensor<T> right({s,v,j});
+        scratch.temporary.resize(s*v*j);
         for (size_t f=0;f<s;++f) for (size_t h=0;h<v;++h)
-            std::copy_n(&c(h,f,0),j,&right(f,h,0));
-        gemm(false,true,p,s,v*j,packed.ptr(),right.ptr(),out.ptr(),true);
+            std::copy_n(c.ptr()+(h*s+f)*j,j,scratch.temporary.data()+(f*v+h)*j);
+        gemm(false,true,p,s,v*j,scratch.packed.data(),scratch.temporary.data(),out.ptr(),true);
     } else if (reverse) {
         // Directly accumulate the transpose of packed * C into physical (I,B).
-        gemm(true,true,c.shape[2],p,v*j,c.ptr(),packed.ptr(),out.ptr(),true);
+        gemm(true,true,c.shape[2],p,v*j,c.ptr(),scratch.packed.data(),out.ptr(),true);
     } else {
-        gemm(false,false,p,c.shape[2],v*j,packed.ptr(),c.ptr(),out.ptr(),true);
+        gemm(false,false,p,c.shape[2],v*j,scratch.packed.data(),c.ptr(),out.ptr(),true);
     }
 }
 } // namespace gdla::contractions::periodic_detail

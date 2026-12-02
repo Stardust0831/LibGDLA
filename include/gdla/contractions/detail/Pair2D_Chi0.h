@@ -8,28 +8,6 @@ namespace gdla::contractions::detail {
 namespace Pair2D {
 namespace chi0_detail {
 
-inline void add_crossed(const Grid& grid, const Sizes& ao, const Sizes& aux,
-                        const Map& x, const Map& y, std::vector<Tile>& sums)
-{
-    // X_AB[mu,p,s] Y_AB[nu,s,p] summed over the two AO indices.
-    detail::for_cells(grid,[&](std::size_t i, std::size_t, std::size_t,
-                               int a, int b, detail::Scratch& scratch) {
-        const Tile* left = tensor(x,a,b);
-        const Tile* right = tensor(y,a,b);
-        if (!left || !right) return;
-        const std::size_t na=ao.at(a), nb=ao.at(b), ma=aux.at(a), mb=aux.at(b);
-        auto& ordered = scratch.first;
-        ordered.resize(mb*na*nb);
-        for (std::size_t v=0; v<mb; ++v)
-            for (std::size_t p=0; p<na; ++p)
-                for (std::size_t s=0; s<nb; ++s)
-                    ordered[(v*na+p)*nb+s] = right->ptr()[(v*nb+s)*na+p];
-        auto& out = sums[i];
-        detail::allocate(out,{ma,mb});
-        gemm(false,true,ma,mb,na*nb,left->ptr(),ordered.data(),out.ptr(),1.0);
-    });
-}
-
 // Pack [outer,orbital,j] as [outer,j,orbital] for the direct contraction.
 inline void order_panel(const Grid::PackedPanel& panel, const Atoms& atoms,
                         const Sizes& ao, const Sizes& aux, std::size_t nj,
@@ -83,27 +61,6 @@ inline void add_direct(const Grid& grid, const Sizes& ao, const Sizes& aux,
 }
 
 } // namespace chi0_detail
-
-inline void chi0(const Grid& grid, const Sizes& ao, const Sizes& aux,
-                 const Map& c, const Map& gpos, const Map& gneg, Map& out)
-{
-    detail::check_basis(grid,ao,aux);
-    detail::check_field(grid,c,ao,aux,'C');
-    detail::check_field(grid,gpos,ao,aux,'G');
-    detail::check_field(grid,gneg,ao,aux,'G');
-    auto sums = detail::slots(grid);
-    const auto accumulate = [&](const Map& gp, const Map& gn) {
-        auto x = make_x(grid,ao,aux,c,gn);
-        {
-            auto y = make_y(grid,ao,aux,gp,c);
-            chi0_detail::add_crossed(grid,ao,aux,x,y,sums);
-        }
-        chi0_detail::add_direct(grid,ao,aux,x,c,gp,sums);
-    };
-    accumulate(gpos,gneg);
-    accumulate(gneg,gpos);
-    out = detail::release(grid,sums);
-}
 
 } // namespace Pair2D
 } // namespace gdla::contractions::detail

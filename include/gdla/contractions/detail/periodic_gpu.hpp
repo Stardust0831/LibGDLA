@@ -161,15 +161,20 @@ public:
 
     template<class Input,class Output>
     void products(Stage stage,const std::map<Key,std::vector<const Term*>>& groups,
-                  std::size_t jobs,Input view,Output output) {
+                  std::size_t jobs,Input view,Output output,bool resident=false) {
         if (!jobs) return;
         auto ops=operands(stage);
         const bool pair=stage==Stage::Pair11,reverse=stage==Stage::Close12;
+        // For these two closures the W key also fixes X. Neighboring C images
+        // read the same temporary in the second GEMM of a resident panel.
+        const bool share_wx=resident && (stage==Stage::Close21 || reverse);
+        std::map<Key,std::size_t> wx_offsets;
         std::size_t ntemp=0,npartial=0,longest=0;
         for (const auto& [k,terms]:groups) {
             longest=std::max(longest,terms.size());
             npartial+=terms.size()*count(output(k).shape);
             if (ops.count==3) for (auto t:terms) {
+                if (share_wx && !wx_offsets.try_emplace(t->input[1],ntemp).second) continue;
                 const auto& a=view(ops.field[0],t->input[0]).shape;
                 const auto& b=view(W,t->input[1]).shape;
                 ntemp+=a[1]*a[2]*b[reverse?0:1];
@@ -179,7 +184,7 @@ public:
         // Keep this host array alive through the queue synchronization below.
         std::vector<T> units;
         if (ones_.size()<longest) { units.assign(longest,T(1)); upload(units,ones_); }
-        first_.prepare(jobs,ops.count==3,reverse || stage==Stage::RightCG);
+        first_.prepare(share_wx?wx_offsets.size():jobs,ops.count==3,reverse || stage==Stage::RightCG);
         if (ops.count==3) second_.prepare(jobs,pair||reverse,reverse);
         reduce_.prepare(groups.size());
         std::size_t ti=0,pi=0;
@@ -199,8 +204,12 @@ public:
                 } else {
                     auto c=view(ops.field[2],t->input[2]);
                     auto p=a.shape[1],j=a.shape[2],v=b.shape[reverse?0:1];
-                    T* tmp=tmp_.data()+ti; ti+=p*j*v;
-                    first_.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
+                    const auto offset=share_wx ? wx_offsets.at(t->input[1]) : ti;
+                    T* tmp=tmp_.data()+offset;
+                    if (offset==ti) { // First use in the same traversal order as allocation above.
+                        first_.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
+                        ti+=p*j*v;
+                    }
                     if (pair) second_.add(j*v,c.shape[1],p,tmp,c.ptr,partial);
                     else if (reverse) second_.add(out[0],p,j*v,c.ptr,tmp,partial);
                     else second_.add(p,out[1],j*v,tmp,c.ptr,partial);

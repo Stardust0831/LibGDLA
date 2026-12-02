@@ -89,14 +89,26 @@ public:
             }
         }
         require(comm,ok,"LIBGDLA_PERIODIC_DEVICE_RESIDENCY must be 0 or 1");
-        std::array<int,6> config{period[0],period[1],period[2],int(limit_),int(gpu_requested_),int(resident)}, root=config;
+        auto panel_terms=limit_;
+        if (resident && default_panel_) {
+            // A term needs at most two tiles of max_aux * max_ao^2 scalars.
+            // Widen small-tile panels within 64 MiB of temporary and partial products.
+            std::size_t max_ao=1,max_aux=1;
+            for (const auto& [atom,n]:ao_) {
+                max_ao=std::max(max_ao,n);
+                max_aux=std::max(max_aux,aux_.at(atom));
+            }
+            const auto fitting=(64u << 20)/sizeof(T)/2/max_aux/max_ao/max_ao;
+            panel_terms=std::clamp<std::size_t>(fitting,limit_,1024);
+        }
+        std::array<int,6> config{period[0],period[1],period[2],int(panel_terms),int(gpu_requested_),int(resident)}, root=config;
         MPI_Bcast(root.data(),6,MPI_INT,0,comm);
         require(comm,root==config && reference==spec,"Inconsistent periodic GW setup across ranks");
         auto next=std::make_unique<Comm>(comm);
 #if DDLA_HAS_GPU
         auto next_device=gpu_requested_ ? std::make_unique<PeriodicDevice<T>>(next->value) : nullptr;
         auto next_resident=resident ? std::make_unique<ResidentGW<T>>(
-            *next_device,next->value,rank,period,ao_,aux_,limit_) : nullptr;
+            *next_device,next->value,rank,period,ao_,aux_,panel_terms) : nullptr;
         resident_=std::move(next_resident);
         resident_selected_=resident;
         device_=std::move(next_device);
@@ -360,10 +372,11 @@ private:
             auto get=[&](Field f,const Key& k)->const Tile& {
                 return data[f]->owner.at(k)==rank_ ? data[f]->local.at(k) : received.at({f,k});
             };
+            ProductScratch<T> scratch;
             for (const Term& t : batch) if (result.owner.at(t.out)==rank_) {
                 auto& target=result.local.try_emplace(t.out,shape(kind,t.out,ao_,aux_)).first->second;
                 const Tile* third=ops.count==3 ? &get(ops.field[2],t.input[2]) : nullptr;
-                product(stage,get(ops.field[0],t.input[0]),get(ops.field[1],t.input[1]),third,target);
+                product(scratch,stage,t.input[1],get(ops.field[0],t.input[0]),get(ops.field[1],t.input[1]),third,target);
             }
         });
     }
