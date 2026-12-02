@@ -72,7 +72,7 @@ For Gamma calculations, call `use_gpu()` before `set_parallel`. Both layouts bat
 
 ### Periodic CWCG on CPU and GPU
 
-For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build. A default panel contains 32 terms on CPU or 256 on GPU across the communicator. An explicit panel size overrides either default. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers the four unrestricted GW attachments. Periodic scalar-tile GW and periodic polarizability are outside its scope.
+For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build. A default panel contains 32 terms on CPU or 256 on GPU across the communicator. An explicit panel size overrides either default. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers the four unrestricted GW attachments. Periodic scalar-tile GW is outside its scope.
 
 A persistent numerical block has one owner for its oriented atom pair and centered relative translation. Setters sum additive rank contributions and periodic aliases before strict max-norm screening, then balance surviving blocks by bytes. Each output owner computes and keeps its entire block. The calculation forms one distributed pair intermediate at a time and transfers requested operand blocks directly from their owners for each batch. Sparse key directories are replicated. `PeriodicGW::local_input_bytes()` counts numerical payload in all live input fields on this rank. Callers that keep their input maps must budget that additional memory separately.
 
@@ -96,6 +96,25 @@ gw.for_each_device_sigma([&](int a, int b, auto cell, const auto& dims, const au
 The callback visits only the current rank's row-major tiles. The pointers are read-only and valid until the next calculation, parallel setup, or solver destruction. Complete work on any external queue before that point. Call `gw.download_Sigmas()` when the host map is needed. Ordinary `use_gpu()` retains the stage-by-stage transfer mode.
 
 The periodic MPI tests compare real and complex results with original LibRI and check rank ownership on an eight-by-eight-by-eight mesh. See [the test](tests/periodic_gw.cpp) and [the periodic products](include/gdla/contractions/detail/periodic_products.hpp).
+
+## Periodic polarizability
+
+For an unrestricted periodic cell, construct `gdla::contractions::PeriodicPolarizability<T> chi(ao, aux)`. Real and complex FP64 use the same interface. Select `chi.use_gpu()` before parallel setup for a GPU build of LibDDLA. Each rank supplies its additive real-space blocks through the ordinary setters.
+
+```cpp
+chi.set_parallel(comm, positions, lattice, period);
+chi.set_Cs(C, threshold_C);
+for (auto tau : times) {
+    chi.set_Gs_pos(Gplus(tau), threshold_G);
+    chi.set_Gs_neg(Gminus(tau), threshold_G);
+    chi.cal_chi0s();
+    consume(chi.chi0s);
+}
+```
+
+The solver folds relative cells and screens the combined input. For each sign order it contracts C with the translated Green function in panels of up to 256 target orbital columns (a single wider atom stays intact). It uses the resulting pair intermediates in the direct and crossed terms. The crossed term uses a plain transpose, including for complex inputs. Each output atom-pair and cell has one MPI owner. The direct term uses scratch for one output at a time. The GPU keeps the right-hand coefficient panels across time points and the intermediate between its two direct GEMMs on the device. Replacing or freeing C clears the cached panels.
+
+This implementation targets small primitive cells with several translations. It replicates screened inputs on each rank and stores two host coefficient layouts. The output ownership distributes work and result memory. The replicated inputs and half contractions can limit large-cell or fine-mesh memory scaling. Irreducible output sectors require a different solver.
 
 ## Build and test
 
