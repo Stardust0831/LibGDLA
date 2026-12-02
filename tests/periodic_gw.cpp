@@ -1,6 +1,7 @@
 #include <gdla/contractions.hpp>
 #include <RI/physics/GW.h>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 
 namespace {
@@ -39,11 +40,11 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
 }
 
 template<class T>
-void verify(int rank,int ranks,Cell period,bool gpu,bool resident) {
+void verify(int rank,int ranks,Cell period,bool gpu,bool resident,bool explicit_residency=true) {
     auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
     PeriodicGW<T> gw(ao,aux,7);
     gw.use_gpu(gpu);
-    gw.use_device_residency(resident);
+    if (explicit_residency) gw.use_device_residency(resident);
     gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
     gw.set_Cs(field(0),.15,"c"); gw.set_Ws(field(1),.15,"w"); gw.set_Gs(field(2),.15,"g");
     gw.cal_Sigmas({"c","w","g"});
@@ -88,7 +89,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,bool resident) {
         GW api;
         api.use_atom_pairs(ao,aux);
         api.use_gpu(gpu);
-        api.use_device_residency(resident);
+        if (explicit_residency) api.use_device_residency(resident);
         api.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
         api.set_Cs(field(0),.15); api.set_Ws(field(1),.15); api.set_Gs(field(2),.15);
         api.cal_Sigmas();
@@ -126,6 +127,13 @@ void verify(int rank,int ranks,Cell period,bool gpu,bool resident) {
         gw.for_each_device_sigma([&](auto&&...){bad=1;});
         gw.download_Sigmas();
         if (!gw.Sigmas.empty()) bad=1;
+    } else if (gpu) {
+        bool rejected=false;
+        try { gw.cal_Sigmas_device({"c","w","g"}); }
+        catch (const std::logic_error& error) {
+            rejected=std::string(error.what())=="Device output requires periodic device residency";
+        }
+        if (!rejected) bad=1;
     }
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"reference ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]<<"x1 scalar_bytes="
@@ -233,6 +241,15 @@ int main(int argc,char** argv) {
         verify<double>(rank,ranks,{2,3,1},gpu,resident); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu,resident);
         mesh8(rank,ranks,gpu,resident); wrapped_attachment(rank,ranks,gpu,resident);
         if (resident && ranks==1) streaming_panel(rank,ranks);
+        if (gpu) {
+            constexpr const char* setting="LIBGDLA_PERIODIC_DEVICE_RESIDENCY";
+            if (unsetenv(setting)!=0) throw std::runtime_error("Cannot clear residency setting");
+            verify<double>(rank,ranks,{2,3,1},true,true,false);
+            if (setenv(setting,"0",1)!=0) throw std::runtime_error("Cannot set residency opt-out");
+            verify<double>(rank,ranks,{2,3,1},true,false,false);
+            verify<double>(rank,ranks,{2,3,1},true,true,true);
+            if (!rank) std::cout<<"periodic GPU residency default and opt-out passed"<<std::endl;
+        }
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<std::endl; MPI_Abort(MPI_COMM_WORLD,1);
     }

@@ -79,7 +79,7 @@ public:
         require(comm,std::size_t(size)==spec.size(),"Inconsistent periodic GW atom count");
         auto reference=spec;
         MPI_Bcast(reference.data(),size,MPI_INT,0,comm);
-        bool resident=resident_requested_;
+        bool resident=gpu_requested_ && (!resident_explicit_ || resident_requested_);
         if (gpu_requested_ && !resident_explicit_) {
             const char* setting=std::getenv("LIBGDLA_PERIODIC_DEVICE_RESIDENCY");
             if (setting) {
