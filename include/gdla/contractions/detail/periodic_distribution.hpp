@@ -7,6 +7,7 @@
 #include <climits>
 #include <complex>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 #include <queue>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace gdla::contractions::periodic_detail {
@@ -39,6 +41,26 @@ inline void require(MPI_Comm comm, bool valid, const char* message) {
     MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm);
     if (!ok) throw std::invalid_argument(message);
 }
+// A local failure, such as a device allocation, must not leave peers waiting
+// in a point-to-point exchange. Local work runs through run(). agree() before
+// each exchange makes every rank throw together.
+class Verdict {
+public:
+    explicit Verdict(MPI_Comm comm) : comm_(comm) {}
+    template<class F> void run(F&& f) {
+        if (error_) return;
+        try { f(); } catch (...) { error_ = std::current_exception(); }
+    }
+    void agree() {
+        int failed = error_ ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm_);
+        if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
+        if (failed) throw std::runtime_error("Periodic contraction failed on another MPI rank");
+    }
+private:
+    MPI_Comm comm_;
+    std::exception_ptr error_;
+};
 template<class T> MPI_Datatype datatype() {
     static_assert(std::is_same_v<T,double> || std::is_same_v<T,std::complex<double>>);
     if constexpr (std::is_same_v<T,double>) return MPI_DOUBLE;

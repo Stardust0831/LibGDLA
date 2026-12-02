@@ -16,7 +16,8 @@ const std::array<Point, 3> lattice{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
 
 enum class Field { Coefficients, Screened, Positive, Negative, Bare, Density };
 
-Native input(Field field, int rank = 0, int ranks = 1) {
+// The distributed inputs also carry empty tensors for absent blocks.
+Native input(Field field, int rank = 0, int ranks = 1, bool empty_blocks = false) {
     Native data;
     int pair = 0;
     for (auto [a, na] : ao) {
@@ -27,7 +28,10 @@ Native input(Field field, int rank = 0, int ranks = 1) {
             const bool image = split && (index + 1) % ranks == rank;
             if (!primary && !image) continue;
             int role = static_cast<int>(field);
-            if ((index + 3 * role) % 11 == 8) continue;
+            if ((index + 3 * role) % 11 == 8) {
+                if (empty_blocks && primary) data[a][{b, Cell{}}] = RI::Tensor<double>{};
+                continue;
+            }
             RI::Shape_Vector shape{na, nb};
             if (field == Field::Coefficients) shape = {aux.at(a), na, nb};
             if (field == Field::Screened || field == Field::Bare) shape = {aux.at(a), aux.at(b)};
@@ -54,19 +58,19 @@ void setup(Solver& solver, MPI_Comm comm) {
 }
 
 template<class Solver>
-void set_gw(Solver& solver, int rank, int ranks) {
-    solver.set_Cs(input(Field::Coefficients, rank, ranks), 0.0, "basis");
-    solver.set_Ws(input(Field::Screened, rank, ranks), 0.0, "screened");
-    solver.set_Gs(input(Field::Positive, rank, ranks), 0.0, "green");
-    solver.set_Ws(input(Field::Bare, rank, ranks), 0.0, "bare");
-    solver.set_Gs(input(Field::Density, rank, ranks), 0.0, "density");
+void set_gw(Solver& solver, int rank, int ranks, bool empty = false) {
+    solver.set_Cs(input(Field::Coefficients, rank, ranks, empty), 0.0, "basis");
+    solver.set_Ws(input(Field::Screened, rank, ranks, empty), 0.0, "screened");
+    solver.set_Gs(input(Field::Positive, rank, ranks, empty), 0.0, "green");
+    solver.set_Ws(input(Field::Bare, rank, ranks, empty), 0.0, "bare");
+    solver.set_Gs(input(Field::Density, rank, ranks, empty), 0.0, "density");
 }
 
 template<class Solver>
-void set_chi(Solver& solver, int rank, int ranks) {
-    solver.set_Cs(input(Field::Coefficients, rank, ranks), 0.0, "basis");
-    solver.set_Gs_pos(input(Field::Positive, rank, ranks), 0.0, "positive");
-    solver.set_Gs_neg(input(Field::Negative, rank, ranks), 0.0, "negative");
+void set_chi(Solver& solver, int rank, int ranks, bool empty = false) {
+    solver.set_Cs(input(Field::Coefficients, rank, ranks, empty), 0.0, "basis");
+    solver.set_Gs_pos(input(Field::Positive, rank, ranks, empty), 0.0, "positive");
+    solver.set_Gs_neg(input(Field::Negative, rank, ranks, empty), 0.0, "negative");
 }
 
 void compare(const Native& local, const Native& serial, int rank, int ranks) {
@@ -136,8 +140,8 @@ void run(bool gpu, int rank, int ranks) {
         chi.select_layout(edge);
         setup(gw, MPI_COMM_WORLD);
         setup(chi, MPI_COMM_WORLD);
-        set_gw(gw, rank, ranks);
-        set_chi(chi, rank, ranks);
+        set_gw(gw, rank, ranks, true);
+        set_chi(chi, rank, ranks, true);
         if (!rank) std::cout << (edge ? "scalar blocks" : "atom pairs") << (gpu ? " GPU" : " CPU");
         gw.cal_Sigmas(gw_names);
         compare(gw.Sigmas, sigma, rank, ranks);

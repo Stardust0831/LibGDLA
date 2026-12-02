@@ -87,6 +87,8 @@ public:
         bool invalid = false;
         for (const auto& left : input) {
             for (const auto& pair : left.second) {
+                // An empty tensor is an absent block, as in the input screen.
+                if (pair.second.empty()) continue;
                 Key key{left.first, pair.first.first};
                 if (!index_.count(key.first) || !index_.count(key.second) || !valid(pair.second)) {
                     invalid = true;

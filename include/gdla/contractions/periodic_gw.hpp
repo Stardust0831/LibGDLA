@@ -3,9 +3,7 @@
 #include "detail/periodic_products.hpp"
 #include <memory>
 #include <cstdlib>
-#if __has_include(<ddla/ddla_config.h>)
 #include <ddla/ddla_config.h>
-#endif
 #if DDLA_HAS_GPU
 #include "detail/periodic_resident.hpp"
 #endif
@@ -157,13 +155,19 @@ private:
             require(comm_->value,it!=fields_.end(),"Missing periodic GW input field");
             data[f]=&it->second;
         }
+        // Local failures are agreed before every exchange and before return.
+        Verdict verdict(comm_->value);
 #if DDLA_HAS_GPU
+        auto finish_resident=[&] {
+            verdict.run([&]{ if (download) Sigmas=resident_->download_result(); });
+            verdict.agree();
+        };
         if (resident_) {
             resident_->clear_result();
             Sigmas.clear();
             if (resident_->matches(data)) {
-                resident_->run(data);
-                if (download) download_Sigmas();
+                resident_->run(data,verdict);
+                finish_resident();
                 return;
             }
         }
@@ -176,55 +180,65 @@ private:
         auto walk=[&](Stage stage,const Directory& tmp,auto emit) {
             visit(stage,data[C]->owner,data[W]->owner,data[G]->owner,tmp,period_,emit);
         };
-        auto candidates=[&](Stage stage) {
-            Directory keys;
-            walk(stage,empty,[&](const Term& t){keys.try_emplace(t.out,-1);});
-            return keys;
-        };
-        auto left=candidates(Stage::LeftCG), right=candidates(Stage::RightCG), h=candidates(Stage::Pair11);
+        Directory left,right,h;
         std::set<Key> outputs;
-        auto close_plan=[&](Stage stage,Directory& tmp) {
-            walk(stage,tmp,[&](const Term& t){
-                outputs.insert(t.out);
-                tmp.at(t.input[0])=0; // This intermediate can reach a requested output.
-                if (stage!=Stage::Close11) {
-                    const auto& x=t.input[0];
-                    count({aux_.at(t.input[2][0]),ao_.at(x[0]),ao_.at(x[1])});
-                }
+        Store sigma;
+        verdict.run([&] {
+            auto candidates=[&](Stage stage) {
+                Directory keys;
+                walk(stage,empty,[&](const Term& t){keys.try_emplace(t.out,-1);});
+                return keys;
+            };
+            left=candidates(Stage::LeftCG); right=candidates(Stage::RightCG); h=candidates(Stage::Pair11);
+            auto close_plan=[&](Stage stage,Directory& tmp) {
+                walk(stage,tmp,[&](const Term& t){
+                    outputs.insert(t.out);
+                    tmp.at(t.input[0])=0; // This intermediate can reach a requested output.
+                    if (stage!=Stage::Close11) {
+                        const auto& x=t.input[0];
+                        count({aux_.at(t.input[2][0]),ao_.at(x[0]),ao_.at(x[1])});
+                    }
+                });
+            };
+            close_plan(Stage::Close22,left); close_plan(Stage::Close21,left);
+            close_plan(Stage::Close12,right); close_plan(Stage::Close11,h);
+            if (outputs.empty()) return;
+            auto assign_needed=[&](Directory& tmp,Field kind) {
+                std::vector<Key> needed;
+                for (const auto& [k,used] : tmp) if (used==0) needed.push_back(k);
+                tmp=place(needed,ranks_,[&](const Key& k){return sizeof(T)*count(shape(kind,k,ao_,aux_));});
+            };
+            assign_needed(left,X); assign_needed(right,X); assign_needed(h,H);
+            // Pair11 reorders (p,i,v), whose size can exceed either input tile.
+            walk(Stage::Pair11,empty,[&](const Term& t){
+                if (h.count(t.out)) count({ao_.at(t.input[0][0]),ao_.at(t.input[0][1]),aux_.at(t.input[1][1])});
             });
-        };
-        close_plan(Stage::Close22,left); close_plan(Stage::Close21,left);
-        close_plan(Stage::Close12,right); close_plan(Stage::Close11,h);
-        if (outputs.empty()) { Sigmas.clear(); return; }
-        auto assign_needed=[&](Directory& tmp,Field kind) {
-            std::vector<Key> needed;
-            for (const auto& [k,used] : tmp) if (used==0) needed.push_back(k);
-            tmp=place(needed,ranks_,[&](const Key& k){return sizeof(T)*count(shape(kind,k,ao_,aux_));});
-        };
-        assign_needed(left,X); assign_needed(right,X); assign_needed(h,H);
-        // Pair11 reorders (p,i,v), whose size can exceed either input tile.
-        walk(Stage::Pair11,empty,[&](const Term& t){
-            if (h.count(t.out)) count({ao_.at(t.input[0][0]),ao_.at(t.input[0][1]),aux_.at(t.input[1][1])});
+            sigma.owner=place(outputs,ranks_,[&](const Key& k){return sizeof(T)*count(shape(G,k,ao_,aux_));});
         });
-        Store sigma{place(outputs,ranks_,[&](const Key& k){return sizeof(T)*count(shape(G,k,ao_,aux_));}),{}};
+        verdict.agree();
+        // The directories are replicated, so every rank takes the same branch.
+        if (outputs.empty()) { Sigmas.clear(); return; }
 #if DDLA_HAS_GPU
         if (resident_) {
-            resident_->plan(data,std::move(left),std::move(right),std::move(h),std::move(sigma.owner));
-            resident_->run(data);
-            if (download) download_Sigmas();
+            verdict.run([&]{ resident_->plan(data,std::move(left),std::move(right),std::move(h),std::move(sigma.owner)); });
+            resident_->run(data,verdict);
+            finish_resident();
             return;
         }
 #endif
         outputs.clear();
         auto evaluate=[&](Stage stage,const Directory& tmp,Store& target,Field kind) {
             if (target.owner.empty()) return;
-#if DDLA_HAS_GPU
-            if (device_) device_->begin(stage,data,target,kind,ao_,aux_,rank_);
-#endif
             std::vector<Term> batch;
-            batch.reserve(limit_);
+            verdict.run([&] {
+#if DDLA_HAS_GPU
+                if (device_) device_->begin(stage,data,target,kind,ao_,aux_,rank_);
+#endif
+                batch.reserve(limit_);
+            });
+            verdict.agree();
             auto flush=[&] {
-                if (!batch.empty()) run_batch(stage,batch,data,target,kind);
+                if (!batch.empty()) run_batch(stage,batch,data,target,kind,verdict);
                 batch.clear();
             };
             walk(stage,tmp,[&](const Term& term){
@@ -234,7 +248,7 @@ private:
             });
             flush();
 #if DDLA_HAS_GPU
-            if (device_) device_->finish(target);
+            if (device_) verdict.run([&]{ device_->finish(target); });
 #endif
         };
         // Each scope releases its numerical pair intermediate before the next is allocated.
@@ -253,9 +267,12 @@ private:
             evaluate(Stage::Pair11,empty,pairs,H); data[H]=&pairs;
             evaluate(Stage::Close11,pairs.owner,sigma,G);
         }
-        Native result;
-        for (auto& [k,tile] : sigma.local) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(tile));
-        Sigmas.swap(result);
+        verdict.run([&] {
+            Native result;
+            for (auto& [k,tile] : sigma.local) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(tile));
+            Sigmas.swap(result);
+        });
+        verdict.agree();
     }
 private:
     Basis ao_,aux_;
@@ -291,22 +308,35 @@ private:
         fields_.insert_or_assign({f,s},std::move(next));
     }
     void run_batch(Stage stage,const std::vector<Term>& batch,const std::array<const Store*,5>& data,
-                   Store& result,Field kind) const {
+                   Store& result,Field kind,periodic_detail::Verdict& verdict) const {
         using namespace periodic_detail;
         using Ref=std::pair<Field,Key>;
         std::map<Ref,std::set<int>> targets;
-        const auto ops=operands(stage);
-        for (const Term& t : batch) {
-            int target=result.owner.at(t.out);
-            for (int i=0;i<ops.count;++i) {
-                Ref ref{ops.field[i],t.input[i]};
-                if (data[ref.first]->owner.at(ref.second)!=target) targets[ref].insert(target);
-            }
-        }
         std::map<Ref,Tile> received;
         std::vector<MPI_Request> requests;
-        // Every rank traverses identical refs and destinations. MPI preserves
-        // message order for each peer pair on this solver's private communicator.
+        const auto ops=operands(stage);
+        // Every rank traverses identical refs and destinations. Receive
+        // buffers exist on every rank before any message is posted.
+        verdict.run([&] {
+            for (const Term& t : batch) {
+                int target=result.owner.at(t.out);
+                for (int i=0;i<ops.count;++i) {
+                    Ref ref{ops.field[i],t.input[i]};
+                    if (data[ref.first]->owner.at(ref.second)!=target) targets[ref].insert(target);
+                }
+            }
+            std::size_t messages=0;
+            for (const auto& [ref,destinations] : targets) {
+                if (rank_==data[ref.first]->owner.at(ref.second)) messages+=destinations.size();
+                else if (destinations.count(rank_)) {
+                    received.try_emplace(ref,shape(ref.first,ref.second,ao_,aux_));
+                    ++messages;
+                }
+            }
+            requests.reserve(messages);
+        });
+        verdict.agree();
+        // MPI preserves message order for each peer pair on this solver's private communicator.
         for (const auto& [ref,destinations] : targets) {
             auto [f,k]=ref;
             const int from=data[f]->owner.at(k);
@@ -315,25 +345,27 @@ private:
                 for (int to : destinations)
                     MPI_Isend(tile.ptr(),count(tile.shape),datatype<T>(),to,1,comm_->value,&requests.emplace_back());
             } else if (destinations.count(rank_)) {
-                Tile& tile=received.try_emplace(ref,shape(f,k,ao_,aux_)).first->second;
+                Tile& tile=received.at(ref);
                 MPI_Irecv(tile.ptr(),count(tile.shape),datatype<T>(),from,1,comm_->value,&requests.emplace_back());
             }
         }
         if (!requests.empty()) MPI_Waitall(int(requests.size()),requests.data(),MPI_STATUSES_IGNORE);
+        verdict.run([&] {
 #if DDLA_HAS_GPU
-        if (device_) {
-            device_->calculate(stage,batch,data,received,result,rank_);
-            return;
-        }
+            if (device_) {
+                device_->calculate(stage,batch,data,received,result,rank_);
+                return;
+            }
 #endif
-        auto get=[&](Field f,const Key& k)->const Tile& {
-            return data[f]->owner.at(k)==rank_ ? data[f]->local.at(k) : received.at({f,k});
-        };
-        for (const Term& t : batch) if (result.owner.at(t.out)==rank_) {
-            auto& target=result.local.try_emplace(t.out,shape(kind,t.out,ao_,aux_)).first->second;
-            const Tile* third=ops.count==3 ? &get(ops.field[2],t.input[2]) : nullptr;
-            product(stage,get(ops.field[0],t.input[0]),get(ops.field[1],t.input[1]),third,target);
-        }
+            auto get=[&](Field f,const Key& k)->const Tile& {
+                return data[f]->owner.at(k)==rank_ ? data[f]->local.at(k) : received.at({f,k});
+            };
+            for (const Term& t : batch) if (result.owner.at(t.out)==rank_) {
+                auto& target=result.local.try_emplace(t.out,shape(kind,t.out,ao_,aux_)).first->second;
+                const Tile* third=ops.count==3 ? &get(ops.field[2],t.input[2]) : nullptr;
+                product(stage,get(ops.field[0],t.input[0]),get(ops.field[1],t.input[1]),third,target);
+            }
+        });
     }
 };
 } // namespace gdla::contractions

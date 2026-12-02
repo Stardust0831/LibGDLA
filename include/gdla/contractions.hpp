@@ -9,7 +9,7 @@ namespace gdla::contractions {
 // All MPI ranks call the setters and contraction in the same order.
 // Tensor keys are (atom, (partner atom, relative cell)). Inputs are additive
 // per rank and folded modulo the specified period before screening. GW accepts
-// non-Gamma periods on CPU atom pairs. Use PeriodicPolarizability for image-resolved chi0. The scalar-tile layout requires Gamma.
+// non-Gamma periods on atom pairs, on CPU or GPU. Use PeriodicPolarizability for image-resolved chi0. The scalar-tile layout requires Gamma.
 using GW = detail::GW_BlockCyclic;
 using Polarizability = detail::RPA_Loop3_2D;
 using Native = GW::Native;

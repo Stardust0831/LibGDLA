@@ -94,11 +94,39 @@ class ResidentGW {
 
     // Pack each peer's unique blocks once. Chunk large messages at the MPI int
     // boundary. All buffers passed to MPI are host pointers, also on HIP systems.
-    template<class Source> Packet exchange(Slot s,Source source) const {
+    // Every rank agrees on its packing before any message is posted.
+    template<class Source> Packet exchange(Slot s,Source source,Verdict& verdict) const {
         const auto& route=routes_[s];
         std::vector<std::vector<T>> send;
-        send.reserve(route.send.size());
         std::vector<MPI_Request> requests;
+        Packet recv;
+        std::map<int,std::pair<std::size_t,std::size_t>> spans;
+        auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
+        verdict.run([&] {
+            send.reserve(route.send.size());
+            std::size_t size=0,messages=0;
+            for (const auto& [peer,keys]:route.recv) {
+                const auto begin=size;
+                for (const auto& k:keys) {
+                    recv.offsets.emplace(k,size);
+                    size+=count(shape(field(s),k,ao_,aux_));
+                }
+                spans[peer]={begin,size-begin};
+                messages+=chunks(size-begin);
+            }
+            recv.data.resize(size);
+            for (const auto& [peer,keys]:route.send) {
+                auto& packet=send.emplace_back();
+                for (const auto& k:keys) {
+                    const auto n=count(shape(field(s),k,ao_,aux_));
+                    const T* ptr=source(k);
+                    packet.insert(packet.end(),ptr,ptr+n);
+                }
+                messages+=chunks(packet.size());
+            }
+            requests.reserve(messages);
+        });
+        verdict.agree();
         auto post=[&](T* p,std::size_t n,int peer,bool receiving) {
             while (n) {
                 const int chunk=int(std::min<std::size_t>(n,INT_MAX));
@@ -108,26 +136,6 @@ class ResidentGW {
                 p+=chunk; n-=chunk;
             }
         };
-        Packet recv;
-        std::size_t size=0;
-        std::map<int,std::pair<std::size_t,std::size_t>> spans;
-        for (const auto& [peer,keys]:route.recv) {
-            const auto begin=size;
-            for (const auto& k:keys) {
-                recv.offsets.emplace(k,size);
-                size+=count(shape(field(s),k,ao_,aux_));
-            }
-            spans[peer]={begin,size-begin};
-        }
-        recv.data.resize(size);
-        for (const auto& [peer,keys]:route.send) {
-            auto& packet=send.emplace_back();
-            for (const auto& k:keys) {
-                const auto n=count(shape(field(s),k,ao_,aux_));
-                const T* ptr=source(k);
-                packet.insert(packet.end(),ptr,ptr+n);
-            }
-        }
         for (auto [peer,span]:spans)
             post(recv.data.data()+span.first,span.second,peer,true);
         std::size_t i=0;
@@ -142,29 +150,31 @@ class ResidentGW {
         }
         return recv;
     }
-    void load_input(Slot s,const Store<T>& store) {
+    void load_input(Slot s,const Store<T>& store,Verdict& verdict) {
         if (sources_[s]==&store) return;
         auto local=[&](const Key& k){return store.local.at(k).ptr();};
-        auto received=exchange(s,local);
-        auto next=arena();
-        const auto f=field(s);
-        int layouts=f==C ? 3 : 1;
-        for (const auto& k:routes_[s].local) next->add(k,shape(f,k,ao_,aux_),layouts);
-        for (const auto& kv:received.offsets) next->add(kv.first,shape(f,kv.first,ao_,aux_),layouts);
-        std::vector<T> packed(next->length);
-        for (const auto& [k,b]:next->blocks) {
-            auto r=received.offsets.find(k);
-            const T* src=r==received.offsets.end() ? local(k) : received.data.data()+r->second;
-            T* dst=packed.data()+b.offset;
-            Engine::pack(dst,src,b.dims,Stage::LeftCG,f);
-            if (f==C) {
-                Engine::pack(dst+b.size,src,b.dims,Stage::Close22,C);
-                Engine::pack(dst+2*std::size_t(b.size),src,b.dims,Stage::Close21,C);
+        auto received=exchange(s,local,verdict);
+        verdict.run([&] {
+            auto next=arena();
+            const auto f=field(s);
+            int layouts=f==C ? 3 : 1;
+            for (const auto& k:routes_[s].local) next->add(k,shape(f,k,ao_,aux_),layouts);
+            for (const auto& kv:received.offsets) next->add(kv.first,shape(f,kv.first,ao_,aux_),layouts);
+            std::vector<T> packed(next->length);
+            for (const auto& [k,b]:next->blocks) {
+                auto r=received.offsets.find(k);
+                const T* src=r==received.offsets.end() ? local(k) : received.data.data()+r->second;
+                T* dst=packed.data()+b.offset;
+                Engine::pack(dst,src,b.dims,Stage::LeftCG,f);
+                if (f==C) {
+                    Engine::pack(dst+b.size,src,b.dims,Stage::Close22,C);
+                    Engine::pack(dst+2*std::size_t(b.size),src,b.dims,Stage::Close21,C);
+                }
             }
-        }
-        engine_.upload(packed,next->values);
-        gpu::sync(engine_.queue());
-        inputs_[s]=std::move(next); sources_[s]=&store;
+            engine_.upload(packed,next->values);
+            gpu::sync(engine_.queue());
+            inputs_[s]=std::move(next); sources_[s]=&store;
+        });
     }
     std::unique_ptr<Arena> zero_output(Slot s) {
         auto out=arena();
@@ -175,18 +185,21 @@ class ResidentGW {
                                                           0,gpu::bytes<T>(out->length)));
         return out;
     }
-    std::unique_ptr<Arena> exchange_intermediate(Slot s,const Arena& local) {
+    std::unique_ptr<Arena> exchange_intermediate(Slot s,const Arena& local,Verdict& verdict) {
         std::vector<T> host;
-        if (!routes_[s].send.empty()) host=local.download();
-        auto packet=exchange(s,[&](const Key& k){return host.data()+local.blocks.at(k).offset;});
-        auto halo=arena();
-        for (const auto& [k,offset]:packet.offsets) {
-            auto dims=shape(field(s),k,ao_,aux_);
-            halo->blocks.emplace(k,typename Arena::Block{offset,dims,count(dims)});
-        }
-        halo->length=packet.data.size();
-        engine_.upload(packet.data,halo->values);
-        if (!packet.data.empty()) gpu::sync(engine_.queue());
+        verdict.run([&]{ if (!routes_[s].send.empty()) host=local.download(); });
+        auto packet=exchange(s,[&](const Key& k){return host.data()+local.blocks.at(k).offset;},verdict);
+        std::unique_ptr<Arena> halo;
+        verdict.run([&] {
+            halo=arena();
+            for (const auto& [k,offset]:packet.offsets) {
+                auto dims=shape(field(s),k,ao_,aux_);
+                halo->blocks.emplace(k,typename Arena::Block{offset,dims,count(dims)});
+            }
+            halo->length=packet.data.size();
+            engine_.upload(packet.data,halo->values);
+            if (!packet.data.empty()) gpu::sync(engine_.queue());
+        });
         return halo;
     }
 public:
@@ -232,55 +245,71 @@ public:
         }
         planned_=true;
     }
-    void run(const Stores& stores) {
-        for (auto s:{Coeff,Screened,Green}) load_input(s,*stores[field(s)]);
-        sigma_=zero_output(Sigma);
-        std::unique_ptr<Arena> intermediate,halo;
-        for (auto s:stages) {
-            auto dest=output_slot(s);
-            if (dest!=Sigma) {
-                halo.reset(); intermediate.reset();
-                intermediate=zero_output(dest);
-            }
-            Arena& output=dest==Sigma ? *sigma_ : *intermediate;
-            auto target=[&](const Key& k){return output.view(k);};
-            auto input=[&](Field f,const Key& k)->View {
-                auto slot=input_slot(f,s);
-                if (slot<=Green) {
-                    int layout=f!=C ? 0 : s==Stage::Close22 ? 1 :
-                               (s==Stage::Close21 || s==Stage::Close12) ? 2 : 0;
-                    return inputs_[slot]->view(k,layout);
-                }
-                return owners_[slot].at(k)==rank_ ? intermediate->view(k) : halo->view(k);
-            };
-            std::map<Key,std::vector<const Term*>> groups;
-            std::size_t jobs=0;
-            auto flush=[&] {
-                engine_.products(s,groups,jobs,input,target);
-                groups.clear(); jobs=0;
-            };
-            auto add=[&](const Term& t) {
-                groups[t.out].push_back(&t);
-                if (++jobs==limit_) flush();
-            };
-            auto index=static_cast<std::size_t>(s);
-            if (streaming_[index]) {
-                std::vector<Term> panel;
-                panel.reserve(limit_);
-                walk(s,[&](const Term& t) {
-                    auto it=owners_[dest].find(t.out);
-                    if (it==owners_[dest].end() || it->second!=rank_) return;
-                    panel.push_back(t); add(panel.back());
-                    if (!jobs) panel.clear();
+    // Collective. A failure on any rank throws on every rank and drops the
+    // cached plan and inputs, so the next call rebuilds them consistently.
+    void run(const Stores& stores,Verdict& verdict) {
+        try {
+            for (auto s:{Coeff,Screened,Green}) load_input(s,*stores[field(s)],verdict);
+            verdict.run([&]{ sigma_=zero_output(Sigma); });
+            std::unique_ptr<Arena> intermediate,halo;
+            for (auto s:stages) {
+                auto dest=output_slot(s);
+                verdict.run([&] {
+                    if (dest!=Sigma) {
+                        halo.reset(); intermediate.reset();
+                        intermediate=zero_output(dest);
+                    }
+                    Arena& output=dest==Sigma ? *sigma_ : *intermediate;
+                    auto target=[&](const Key& k){return output.view(k);};
+                    auto input=[&](Field f,const Key& k)->View {
+                        auto slot=input_slot(f,s);
+                        if (slot<=Green) {
+                            int layout=f!=C ? 0 : s==Stage::Close22 ? 1 :
+                                       (s==Stage::Close21 || s==Stage::Close12) ? 2 : 0;
+                            return inputs_[slot]->view(k,layout);
+                        }
+                        return owners_[slot].at(k)==rank_ ? intermediate->view(k) : halo->view(k);
+                    };
+                    std::map<Key,std::vector<const Term*>> groups;
+                    std::size_t jobs=0;
+                    auto flush=[&] {
+                        engine_.products(s,groups,jobs,input,target);
+                        groups.clear(); jobs=0;
+                    };
+                    auto add=[&](const Term& t) {
+                        groups[t.out].push_back(&t);
+                        if (++jobs==limit_) flush();
+                    };
+                    auto index=static_cast<std::size_t>(s);
+                    if (streaming_[index]) {
+                        std::vector<Term> panel;
+                        panel.reserve(limit_);
+                        walk(s,[&](const Term& t) {
+                            auto it=owners_[dest].find(t.out);
+                            if (it==owners_[dest].end() || it->second!=rank_) return;
+                            panel.push_back(t); add(panel.back());
+                            if (!jobs) panel.clear();
+                        });
+                        flush();
+                    } else {
+                        for (const auto& t:work_[index]) add(t);
+                        flush();
+                    }
                 });
-                flush();
-            } else {
-                for (const auto& t:work_[index]) add(t);
-                flush();
+                if (dest!=Sigma) {
+                    verdict.agree();
+                    halo=exchange_intermediate(dest,*intermediate,verdict);
+                }
             }
-            if (dest!=Sigma) halo=exchange_intermediate(dest,*intermediate);
+            verdict.run([&]{ gpu::sync(engine_.queue()); });
+            verdict.agree();
+        } catch (...) {
+            planned_=false;
+            for (auto& input:inputs_) input.reset();
+            sources_.fill(nullptr);
+            sigma_.reset();
+            throw;
         }
-        gpu::sync(engine_.queue());
     }
     template<class Visit> void visit_result(Visit visit) const {
         if (!sigma_) return;
