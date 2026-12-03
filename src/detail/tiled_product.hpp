@@ -35,14 +35,21 @@ template <class T> void scale_output(Matrix<T> &c, int i, int j, OutputTriangle 
     if (beta == T(1))
         return;
     const auto h = c.grid().handle();
-    if (c.format() != Format::Dense && tri.covers(c.rows(), c.cols(), i, j)) {
-        // A row-major tile is a column-major physical_cols x physical_rows block.
-        const int ld = c.physical_cols(j), rows = c.physical_rows(i);
-        if (beta == T{})
-            ddla::DDLA_CHECK(ddla::ddlaMemset(h, c.tile_data(i, j), 0, std::size_t(ld) * rows * sizeof(T)));
-        else
-            ddla::scal<T>(h, ld, rows, beta, c.tile_data(i, j), ld);
-        return;
+    if (tri.covers(c.rows(), c.cols(), i, j)) {
+        if (c.format() != Format::Dense) {
+            // A row-major tile is a column-major physical_cols x physical_rows block.
+            const int ld = c.physical_cols(j), rows = c.physical_rows(i);
+            if (beta == T{})
+                ddla::DDLA_CHECK(ddla::ddlaMemset(h, c.tile_data(i, j), 0, std::size_t(ld) * rows * sizeof(T)));
+            else
+                ddla::scal<T>(h, ld, rows, beta, c.tile_data(i, j), ld);
+            return;
+        }
+        if (c.on_device() && beta != T{}) {
+            ddla::scal<T>(h, c.rows().width(i), c.cols().width(j), beta,
+                          c.dense_data() + c.local_dense_offset(i, j), c.descriptor()[ddla::DDLA_LLD_]);
+            return;
+        }
     }
     selected_spans(c, i, j, tri, [&](T *p, int n, int, int) {
         if (beta == T{})
