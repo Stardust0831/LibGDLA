@@ -88,10 +88,14 @@ template <class T, class Operation>
 int call_dense_factor(Matrix<T> &output, const Matrix<T> *factor, Operation op) {
     const auto &grid = output.grid();
     auto handle = grid.handle();
-    auto &out = output.local_dense();
     int info = 0;
 #if DDLA_HAS_GPU
-    if (ddla::ddlaGetBackend(handle) == ddla::DdlaBackend::GPU) {
+    if (output.on_device()) {
+        dense_gpu_phase(handle, [&] {
+            op(output.dense_data(), factor ? factor->dense_data() : nullptr, info);
+        });
+    } else if (ddla::ddlaGetBackend(handle) == ddla::DdlaBackend::GPU) {
+        auto &out = output.local_dense();
         ddla::vector<T> device_out(handle), device_factor(handle);
         dense_gpu_phase(handle, [&] {
             device_out.resize(out.size());
@@ -112,6 +116,7 @@ int call_dense_factor(Matrix<T> &output, const Matrix<T> *factor, Operation op) 
     } else
 #endif
     {
+        auto &out = output.local_dense();
         collective_try(grid, [&] { op(out.data(), factor ? factor->local_dense().data() : nullptr, info); });
     }
     MPI_Allreduce(MPI_IN_PLACE, &info, 1, MPI_INT, MPI_MAX, grid.comm());
@@ -130,13 +135,74 @@ int factor_dense_potrf(char uplo, Matrix<T> &a) {
     if (info) return info;
     // HIP POTRF may clobber the unused half. Publish only the requested
     // entries; preserve the user's opposite half and local LLD padding.
+    const auto &g = a.grid();
     const int block = a.rows().fixed_size(), ld = a.descriptor()[ddla::DDLA_LLD_];
-    const int nr = ddla::num_loc(a.rows().size(), block, a.grid().myrow(), 0, a.grid().nrows());
-    const int nc = ddla::num_loc(a.cols().size(), block, a.grid().mycol(), 0, a.grid().ncols());
+    const int nr = ddla::num_loc(a.rows().size(), block, g.myrow(), 0, g.nrows());
+    const int nc = ddla::num_loc(a.cols().size(), block, g.mycol(), 0, g.ncols());
+    if (a.on_device()) {
+        const auto h = g.handle();
+        T *dst_base = a.dense_data();
+        const T *src_base = work.dense_data();
+        const std::size_t pitch = std::size_t(ld) * sizeof(T);
+        collective_try(g, [&] {
+            for (int c0 = 0; c0 < nc; c0 += block) {
+                const int cw = std::min(block, nc - c0);
+                const int gc = (c0 / block) * g.ncols() + g.mycol();
+                const bool has_diag = gc >= g.myrow() && (gc - g.myrow()) % g.nrows() == 0;
+                const int diag_r0 = has_diag ? ((gc - g.myrow()) / g.nrows()) * block : 0;
+                if (uplo == 'L') {
+                    if (has_diag && diag_r0 < nr) {
+                        const int r_end = std::min(nr, diag_r0 + block);
+                        for (int dc = 0; dc < cw; ++dc) {
+                            const int r_start = diag_r0 + dc;
+                            if (r_start < r_end) {
+                                const std::size_t off = r_start + std::size_t(c0 + dc) * ld;
+                                ddla::DDLA_CHECK(ddla::ddlaMemcpy(
+                                    h, dst_base + off, src_base + off,
+                                    std::size_t(r_end - r_start) * sizeof(T)));
+                            }
+                        }
+                    }
+                    const int rb_after = gc < g.myrow() ? 0 : (gc - g.myrow()) / g.nrows() + 1;
+                    const int r_after = rb_after * block;
+                    if (r_after < nr) {
+                        const std::size_t off = r_after + std::size_t(c0) * ld;
+                        ddla::DDLA_CHECK(ddla::ddlaMemcpy2D(
+                            h, dst_base + off, pitch, src_base + off, pitch,
+                            std::size_t(nr - r_after) * sizeof(T), cw));
+                    }
+                } else {
+                    const int rb_before =
+                        gc <= g.myrow() ? 0 : (gc - g.myrow() + g.nrows() - 1) / g.nrows();
+                    const int r_before = std::min(nr, rb_before * block);
+                    if (r_before > 0) {
+                        const std::size_t off = std::size_t(c0) * ld;
+                        ddla::DDLA_CHECK(ddla::ddlaMemcpy2D(
+                            h, dst_base + off, pitch, src_base + off, pitch,
+                            std::size_t(r_before) * sizeof(T), cw));
+                    }
+                    if (has_diag && diag_r0 < nr) {
+                        const int max_len = nr - diag_r0;
+                        for (int dc = 0; dc < cw; ++dc) {
+                            const int len = std::min(max_len, dc + 1);
+                            if (len > 0) {
+                                const std::size_t off = diag_r0 + std::size_t(c0 + dc) * ld;
+                                ddla::DDLA_CHECK(ddla::ddlaMemcpy(
+                                    h, dst_base + off, src_base + off,
+                                    std::size_t(len) * sizeof(T)));
+                            }
+                        }
+                    }
+                }
+            }
+            ddla::DDLA_CHECK(ddla::ddlaSynchronize(h));
+        });
+        return 0;
+    }
     for (int c = 0; c < nc; ++c) {
-        const int j = ddla::indxl2g(c, block, a.grid().mycol(), 0, a.grid().ncols());
+        const int j = ddla::indxl2g(c, block, g.mycol(), 0, g.ncols());
         for (int r = 0; r < nr; ++r) {
-            const int i = ddla::indxl2g(r, block, a.grid().myrow(), 0, a.grid().nrows());
+            const int i = ddla::indxl2g(r, block, g.myrow(), 0, g.nrows());
             if (factor_entry(uplo, i, j))
                 a.local_dense()[r + std::size_t(c) * ld] = work.local_dense()[r + std::size_t(c) * ld];
         }
@@ -164,21 +230,61 @@ int factor_zero_diagonal(const Matrix<T> &factor) {
     const auto &grid = factor.grid();
     const int n = factor.rows().size(), block = factor.rows().fixed_size();
     int first = n;
-    for (int i = 0; i < n;) {
-        const int width = std::min(block, n - i);
-        const int ordinal = i / block;
-        if (ordinal % grid.nrows() == grid.myrow() && ordinal % grid.ncols() == grid.mycol()) {
-            auto pos = factor_dense_index(factor, i, i);
-            const std::size_t stride = std::size_t(factor.descriptor()[ddla::DDLA_LLD_]) + 1;
-            for (int k = 0; k < width; ++k, pos += stride) {
-                if (factor.local_dense()[pos] == T{}) {
+    const std::size_t stride = std::size_t(factor.descriptor()[ddla::DDLA_LLD_]) + 1;
+    if (factor.on_device()) {
+        std::vector<std::pair<int, int>> owned;
+        std::size_t total = 0;
+        for (int i = 0; i < n;) {
+            const int width = std::min(block, n - i);
+            const int ordinal = i / block;
+            if (ordinal % grid.nrows() == grid.myrow() && ordinal % grid.ncols() == grid.mycol()) {
+                owned.emplace_back(i, width);
+                total += static_cast<std::size_t>(width);
+            }
+            i += width;
+        }
+        std::vector<T> diag;
+        collective_try(grid, [&] {
+            diag.resize(total);
+            std::size_t off = 0;
+            for (const auto &[i, width] : owned) {
+                const auto pos = factor_dense_index(factor, i, i);
+                ddla::DDLA_CHECK(ddla::ddlaMemcpy2D(
+                    grid.handle(), diag.data() + off, sizeof(T),
+                    factor.dense_data() + pos, stride * sizeof(T),
+                    sizeof(T), width));
+                off += static_cast<std::size_t>(width);
+            }
+            if (!owned.empty())
+                ddla::DDLA_CHECK(ddla::ddlaSynchronize(grid.handle()));
+        });
+        std::size_t off = 0;
+        for (const auto &[i, width] : owned) {
+            for (int k = 0; k < width; ++k) {
+                if (diag[off + k] == T{}) {
                     first = i + k;
                     break;
                 }
             }
             if (first != n) break;
+            off += static_cast<std::size_t>(width);
         }
-        i += width;
+    } else {
+        for (int i = 0; i < n;) {
+            const int width = std::min(block, n - i);
+            const int ordinal = i / block;
+            if (ordinal % grid.nrows() == grid.myrow() && ordinal % grid.ncols() == grid.mycol()) {
+                auto pos = factor_dense_index(factor, i, i);
+                for (int k = 0; k < width; ++k, pos += stride) {
+                    if (factor.local_dense()[pos] == T{}) {
+                        first = i + k;
+                        break;
+                    }
+                }
+                if (first != n) break;
+            }
+            i += width;
+        }
     }
     MPI_Allreduce(MPI_IN_PLACE, &first, 1, MPI_INT, MPI_MIN, grid.comm());
     return first == n ? 0 : first + 1;

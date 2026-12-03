@@ -61,6 +61,9 @@ void validate_factor_triangle(const Matrix<T>& a, Uplo uplo) {
 template<class T>
 int potrf(Uplo uplo, Matrix<T>& a) {
     detail::collective_try(a.grid(), [&] { detail::validate_factor_triangle(a,uplo); });
+    const char side = detail::factor_uplo(uplo);
+    if (a.format() == Format::Dense)
+        return detail::factor_dense_potrf(side,a);
     if (a.on_device()) {
         using Access = detail::MatrixAccess<T>;
         auto work = detail::factor_storage(
@@ -70,9 +73,6 @@ int potrf(Uplo uplo, Matrix<T>& a) {
             detail::factor_publish(a, work);
         return info;
     }
-    const char side = detail::factor_uplo(uplo);
-    if (a.format() == Format::Dense)
-        return detail::factor_dense_potrf(side,a);
     return detail::tile_factor(a,side,false);
 }
 
@@ -84,6 +84,8 @@ int pgetrf_nopiv(Matrix<T>& a) {
         if (!detail::square_pivot_blocks(a))
             throw std::invalid_argument("Pivot-free LU requires square pivot blocks: matching row and column partitions");
     });
+    if (a.format() == Format::Dense)
+        return detail::factor_dense_lu(a);
     if (a.on_device()) {
         using Access = detail::MatrixAccess<T>;
         auto work = detail::factor_storage(
@@ -93,8 +95,6 @@ int pgetrf_nopiv(Matrix<T>& a) {
             detail::factor_publish(a, work);
         return info;
     }
-    if (a.format() == Format::Dense)
-        return detail::factor_dense_lu(a);
     return detail::tile_factor(a,'L',true);
 }
 
@@ -111,6 +111,9 @@ int potrs(Uplo uplo, const Matrix<T>& a, Matrix<T>& b) {
             throw std::invalid_argument("Cholesky solve needs RHS rows partitioned like the factor");
     });
     if (a.rows().size() == 0 || b.cols().size() == 0) return 0;
+    const char side = detail::factor_uplo(uplo);
+    if (a.format() == Format::Dense && b.format() == Format::Dense)
+        return detail::factor_dense_potrs(side,a,b);
     if (b.on_device()) {
         using Access = detail::MatrixAccess<T>;
         const Grid host = Access::host_workspace(b.grid());
@@ -121,9 +124,6 @@ int potrs(Uplo uplo, const Matrix<T>& a, Matrix<T>& b) {
             detail::factor_publish(b, rhs);
         return info;
     }
-    const char side = detail::factor_uplo(uplo);
-    if (a.format() == Format::Dense && b.format() == Format::Dense)
-        return detail::factor_dense_potrs(side,a,b);
     return detail::tile_cholesky_solve(a,b,side);
 }
 
