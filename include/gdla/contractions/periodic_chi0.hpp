@@ -110,10 +110,41 @@ private:
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
         auto store=distribute(comm_->value,rank_,ranks_,period_,ao_,aux_,field,input,threshold);
-        if (ranks_>1) for (const auto& [k,owner]:store.owner) {
-            if (rank_!=owner) store.local.try_emplace(k,shape(field,k,ao_,aux_));
-            auto& t=store.local.at(k);
-            MPI_Bcast(t.ptr(),count(t.shape),datatype<T>(),owner,comm_->value);
+        if (ranks_>1) {
+            std::vector<std::vector<Key>> by_owner(ranks_);
+            for (const auto& [k,owner]:store.owner) by_owner[owner].push_back(k);
+            std::vector<T> buf;
+            for (int owner=0; owner<ranks_; ++owner) {
+                const auto& ks=by_owner[owner];
+                if (ks.empty()) continue;
+                std::size_t total=0;
+                for (const auto& k:ks) total+=static_cast<std::size_t>(count(shape(field,k,ao_,aux_)));
+                buf.resize(total);
+                if (rank_==owner) {
+                    std::size_t off=0;
+                    for (const auto& k:ks) {
+                        const auto& t=store.local.at(k);
+                        const auto n=static_cast<std::size_t>(count(t.shape));
+                        std::copy_n(t.ptr(),n,buf.data()+off);
+                        off+=n;
+                    }
+                }
+                for (std::size_t pos=0; pos<total;) {
+                    const int chunk=static_cast<int>(std::min<std::size_t>(total-pos,INT_MAX));
+                    MPI_Bcast(buf.data()+pos,chunk,datatype<T>(),owner,comm_->value);
+                    pos+=static_cast<std::size_t>(chunk);
+                }
+                if (rank_!=owner) {
+                    std::size_t off=0;
+                    for (const auto& k:ks) {
+                        auto dims=shape(field,k,ao_,aux_);
+                        const auto n=static_cast<std::size_t>(count(dims));
+                        auto& t=store.local.try_emplace(k,std::move(dims)).first->second;
+                        std::copy_n(buf.data()+off,n,t.ptr());
+                        off+=n;
+                    }
+                }
+            }
         }
         return std::move(store.local);
     }
