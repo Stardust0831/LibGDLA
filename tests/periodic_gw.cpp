@@ -12,6 +12,28 @@ const Basis ao{{3,2},{8,1}}, aux{{3,1},{8,2}};
 const std::map<int,Point> positions{{3,{0,0,0}},{8,{.5,.5,.5}}};
 template<class T> using Input=typename PeriodicGW<T>::Native;
 
+// The initial owner of the third equal-weight key is rank 2. Summing
+// its contribution first would round away the one and screen the tile.
+void check_screening_order(int rank, int ranks) {
+    if (ranks < 3) return;
+    Input<double> input;
+    auto add = [&](int cell, double value) {
+        RI::Tensor<double> tile({1,1});
+        tile.ptr()[0] = value;
+        input[0][{0,Cell{cell,0,0}}] = std::move(tile);
+    };
+    if (rank == 0) { add(-1,2); add(0,2); add(1,1e16); }
+    if (rank == 1) add(1,-1e16);
+    if (rank == 2) add(1,1);
+    const Basis basis{{0,1}};
+    auto store = periodic_detail::distribute(MPI_COMM_WORLD,rank,ranks,{3,1,1},
+        basis,basis,periodic_detail::G,input,0.5);
+    auto it = store.local.find(periodic_detail::key(0,0,{1,0,0}));
+    double value = it == store.local.end() ? 0. : it->second.ptr()[0];
+    MPI_Allreduce(MPI_IN_PLACE,&value,1,MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+    if (value != 1.) throw std::runtime_error("Periodic screening changed contributor order");
+}
+
 template<class T>
 Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
     Input<T> result;
@@ -236,6 +258,7 @@ int main(int argc,char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&ranks);
     try {
         if (level<MPI_THREAD_MULTIPLE) throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
+        check_screening_order(rank,ranks);
         bool resident=argc>1 && std::string(argv[1])=="--resident";
         bool gpu=resident || (argc>1 && std::string(argv[1])=="--gpu");
         verify<double>(rank,ranks,{2,3,1},gpu,resident); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu,resident);
