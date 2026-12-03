@@ -300,7 +300,7 @@ struct Engine {
         check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total_bytes));
         // The single shared scratch slab is reused across all center and partner
         // batches. Keep headroom for persistent fields and MPI panel buffers.
-        scratch_words = std::min<size_t>(256u << 20, free_bytes / 32) / sizeof(double);
+        scratch_words = std::max<size_t>(1, std::min<size_t>(256u << 20, free_bytes / 32) / sizeof(double));
         blas(GPU_BLAS(Create)(&handle));
     }
     ~Engine() { (void)GPU_BLAS(Destroy)(handle); }
@@ -352,13 +352,16 @@ struct Engine {
     void swap(const std::vector<Perm> &list) {
         if (list.empty())
             return;
-        size_t largest = 0;
-        for (const auto &t : list)
-            largest = std::max(largest, size_t(t.x) * t.y * t.z);
         perms.upload(list);
-        dim3 blocks(std::min<size_t>(65535, (largest + 255) / 256), list.size());
-        GPU_LAUNCH(permute, blocks, dim3(256), 0, 0, perms.ptr());
-        check(GPU_RUNTIME(GetLastError)());
+        for (size_t start = 0; start < list.size(); start += 65535) {
+            const size_t chunk = std::min<size_t>(65535, list.size() - start);
+            size_t largest = 0;
+            for (size_t i = start; i < start + chunk; ++i)
+                largest = std::max(largest, size_t(list[i].x) * list[i].y * list[i].z);
+            dim3 blocks(std::max<size_t>(1, std::min<size_t>(65535, (largest + 255) / 256)), chunk);
+            GPU_LAUNCH(permute, blocks, dim3(256), 0, 0, perms.ptr() + start);
+            check(GPU_RUNTIME(GetLastError)());
+        }
     }
 };
 struct BasisPair {
