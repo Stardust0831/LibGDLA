@@ -3,6 +3,7 @@
 #include <gdla/contractions/detail/AtomPair_Device.h>
 #include "detail/atom_pair_gpu_api.hpp"
 #include <RI/global/Tensor.hpp>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <string_view>
 namespace gdla::contractions::detail::Pair2D {
 namespace {
 void check(gpu::Status status) {
@@ -383,15 +385,59 @@ Map reversed_coefficients(const Grid &grid, const Map &c) {
 }
 
 enum class Product { X, Y, HC, CT };
+
+// The C256 replay validated this CT layout on gfx906. Preserve the prior
+// dispatch for other shapes, devices, and panels with fewer products.
+constexpr int ct_orbitals = 13, ct_auxiliaries = 61;
+constexpr std::size_t ct_min_partners = 64, ct_min_products = 8192;
+
+bool supports_ct_pretranspose() {
+#if defined(__HIP_PLATFORM_AMD__)
+    int device;
+    hipDeviceProp_t properties{};
+    check(hipGetDevice(&device));
+    check(hipGetDeviceProperties(&properties, device));
+    const std::string_view arch(properties.gcnArchName);
+    return arch.substr(0, arch.find(':')) == "gfx906";
+#else
+    return false;
+#endif
+}
+
+bool pretranspose_ct_panel(Panel &left, const Panel &right, std::vector<Perm> &transposes, Engine &engine) {
+    constexpr int inner = ct_orbitals * ct_auxiliaries;
+    constexpr std::size_t tile_words = ct_orbitals * inner;
+    const auto words = left.packed.offsets.back();
+    const auto partners = right.packed.offsets.back() / tile_words;
+    // Each live left tile is reused across all live column partners.
+    if (partners < ct_min_partners || words / tile_words <= (ct_min_products - 1) / partners ||
+        words > engine.scratch_words)
+        return false;
+    engine.tmp1.reserve(words);
+    transposes.clear();
+    for (std::size_t row = 0; row + 1 < left.packed.offsets.size(); ++row)
+        if (const auto *src = left.at(row))
+            transposes.push_back({src, engine.tmp1.ptr() + left.packed.offsets[row], 1, inner, ct_orbitals, true});
+    engine.swap(transposes);
+    left.base = engine.tmp1.ptr();
+    return true;
+}
 template <class Left, class Right>
 void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &first, const Right &second,
               Product kind, Field &result, Engine &engine) {
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
     Panel left, right;
+    std::vector<Perm> transposes;
+    const auto matches = [](const BasisPair &basis) { return basis.orbitals == ct_orbitals; };
+    const bool can_pretranspose = kind == Product::CT && cols.size() >= ct_min_partners &&
+        std::all_of(rows.begin(), rows.end(), matches) && std::all_of(cols.begin(), cols.end(), matches) &&
+        supports_ct_pretranspose();
     for (int k : grid.atoms()) {
         left.share(grid, first, k, Scope::Row);
         right.share(grid, second, k, Scope::Column);
         const int k_ao = ao.at(k), k_aux = aux.at(k);
+        const bool pretransposed = can_pretranspose && k_ao == ct_orbitals && k_aux == ct_auxiliaries &&
+            pretranspose_ct_panel(left, right, transposes, engine);
         Batch batch;
         cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
             const auto *l = left.at(x), *r = right.at(y);
@@ -406,7 +452,7 @@ void multiply(const Grid &grid, const Sizes &ao, const Sizes &aux, const Left &f
                 m *= rows[x].auxiliaries;
             else
                 inner *= k_aux;
-            batch.add(kind == Product::CT, false, m, n, inner, l, r, result.output(id));
+            batch.add(kind == Product::CT && !pretransposed, false, m, n, inner, l, r, result.output(id));
         });
         engine.run(batch, 1.0);
     }
