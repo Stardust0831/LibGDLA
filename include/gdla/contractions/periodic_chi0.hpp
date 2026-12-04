@@ -69,38 +69,47 @@ public:
         const auto& pos=positive_.at(names[1]);
         const auto& neg=negative_.at(names[2]);
         Native result;
-        if (pos.empty() || neg.empty() || cs.empty()) { chi0s.swap(result); return; }
-        // A direct term needs G_AB(R). A crossed term needs a C_AI G_IB path.
-        std::set<Key> outputs;
-        for (const auto* gs:{&pos,&neg}) {
-            std::map<int,std::vector<Key>> from;
-            for (const auto& [g,t]:*gs) {
-                if (cs.count(g[0]) && cs.count(g[1])) outputs.insert(g);
-                if (cs.count(g[1])) from[g[0]].push_back(g);
+        Verdict verdict(comm_->value);
+        verdict.run([&] {
+            if (pos.empty() || neg.empty() || cs.empty()) return;
+            // A direct term needs G_AB(R). A crossed term needs a C_AI G_IB path.
+            std::set<Key> outputs;
+            for (const auto* gs:{&pos,&neg}) {
+                std::map<int,std::vector<Key>> from;
+                for (const auto& [g,t]:*gs) {
+                    if (cs.count(g[0]) && cs.count(g[1])) outputs.insert(g);
+                    if (cs.count(g[1])) from[g[0]].push_back(g);
+                }
+                for (const auto& [a,site]:cs) for (const auto& e:site.neighbors)
+                    for (const auto& g:from[e.key[1]])
+                        outputs.insert(key(a,g[1],displacement(cell(e.key),cell(g),{},period_)));
             }
-            for (const auto& [a,site]:cs) for (const auto& e:site.neighbors)
-                for (const auto& g:from[e.key[1]])
-                    outputs.insert(key(a,g[1],displacement(cell(e.key),cell(g),{},period_)));
-        }
-        auto owners=place(outputs,ranks_,[&](const Key& k){return aux_.at(k[0])*aux_.at(k[1]);});
-        std::vector<Key> local;
-        std::set<int> left,right;
-        for (const auto& [k,owner]:owners) if (owner==rank_) {
-            local.push_back(k); left.insert(k[0]); right.insert(k[1]);
-        }
-        Tiles sums;
-        for (bool swapped:{false,true}) {
-            const auto& outer=swapped?neg:pos;
-            const auto& inner=swapped?pos:neg;
-            auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
-            auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
-            for (const auto& k:local) {
-                auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
-                if (!chi_close(*blas_,k,cs.at(k[0]),cs.at(k[1]),period_,x,y,outer,it->second,!fresh))
-                    sums.erase(it);
+            auto owners=place(outputs,ranks_,[&](const Key& k){return aux_.at(k[0])*aux_.at(k[1]);});
+            std::vector<Key> local;
+            std::set<int> left,right;
+            for (const auto& [k,owner]:owners) if (owner==rank_) {
+                local.push_back(k); left.insert(k[0]); right.insert(k[1]);
             }
+            Tiles sums;
+            for (bool swapped:{false,true}) {
+                const auto& outer=swapped?neg:pos;
+                const auto& inner=swapped?pos:neg;
+                auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
+                auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
+                for (const auto& k:local) {
+                    auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
+                    if (!chi_close(*blas_,k,cs.at(k[0]),cs.at(k[1]),period_,x,y,outer,it->second,!fresh))
+                        sums.erase(it);
+                }
+            }
+            for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
+        });
+        try {
+            verdict.agree();
+        } catch (...) {
+            blas_->invalidate_coefficients();
+            throw;
         }
-        for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
         chi0s.swap(result);
     }
 private:
@@ -109,6 +118,9 @@ private:
     Tiles inputs(periodic_detail::Field field,const Native& input,double threshold) const {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
+        double root_threshold=threshold;
+        MPI_Bcast(&root_threshold,1,MPI_DOUBLE,0,comm_->value);
+        require(comm_->value,threshold==root_threshold,"Inconsistent or NaN periodic chi0 threshold");
         auto store=distribute(comm_->value,rank_,ranks_,period_,ao_,aux_,field,input,threshold);
         if (ranks_>1) {
             std::vector<std::vector<Key>> by_owner(ranks_);
