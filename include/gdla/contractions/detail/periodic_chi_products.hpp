@@ -6,7 +6,7 @@
 #include <ddla/ddla_config.h>
 #endif
 #if DDLA_HAS_GPU
-#include "GPU_Backend.h"
+#include "periodic_gpu_context.hpp"
 #include <ddla/ddla_vector.h>
 #endif
 
@@ -16,41 +16,28 @@ template<class T> using ChiTiles = std::map<Key,RI::Tensor<T>>;
 // The same queue and growable work buffers serve every atom, image and time point.
 template<class T> class ChiProducts {
 #if DDLA_HAS_GPU
-    struct Queue {
-        ddla::DdlaHandle_t value=nullptr;
-        explicit Queue(MPI_Comm comm) {
-            ddla::DDLA_CHECK(ddla::ddlaInit(value,ddla::DdlaBackend::GPU));
-            try {
-                int devices=0;
-                auto status=ddla::ddlaGetDeviceCount(value,&devices);
-                require(comm,status==ddla::ddlaStatus_t::DDLA_STATUS_SUCCESS && devices>0,
-                        "Each periodic chi0 rank needs a visible GPU");
-                // Only the host exchanges data across ranks. An MPI-configured DDLA
-                // queue still runs local GPU BLAS and needs no RCCL process groups.
-                ddla::DDLA_CHECK(ddla::ddlaSetCommunication(value,ddla::DdlaCommunication::MPI));
-                ddla::DDLA_CHECK(ddla::ddlaSet(value,comm));
-            } catch (...) { ddla::ddlaDestroy(value); throw; }
-        }
-        Queue(const Queue&)=delete;
-        ~Queue() { ddla::ddlaDestroy(value); }
-    };
     struct Device {
-        Queue context;
+        detail::GPU_Backend::Queue queue;
         ddla::vector<T> left,right,result,intermediate;
         std::map<const T*,ddla::vector<T>> coefficients;
-        explicit Device(MPI_Comm comm):context(comm),left(context.value),right(context.value),
-            result(context.value),intermediate(context.value) {}
+        explicit Device(detail::GPU_Backend::Queue handle)
+            : queue(handle),left(handle),right(handle),result(handle),intermediate(handle) {}
     };
+    // Retire the device buffers before releasing the queue.
+    std::shared_ptr<detail::GPU_Backend::Context> context_;
     std::unique_ptr<Device> device_;
 #endif
 public:
-    ChiProducts(MPI_Comm comm,bool gpu) {
 #if DDLA_HAS_GPU
-        if (gpu) device_=std::make_unique<Device>(comm);
-#else
-        if (gpu) throw std::invalid_argument("Periodic chi0 needs a GPU build of LibDDLA");
-#endif
+    explicit ChiProducts(std::shared_ptr<detail::GPU_Backend::Context> context)
+        : context_(std::move(context)) {
+        if (context_) device_=std::make_unique<Device>(context_->queue());
     }
+#else
+    explicit ChiProducts(bool gpu) {
+        if (gpu) throw std::invalid_argument("Periodic chi0 needs a GPU build of LibDDLA");
+    }
+#endif
     // C may be replaced or freed between time points.
     void invalidate_coefficients() {
 #if DDLA_HAS_GPU
@@ -65,7 +52,7 @@ public:
         if (device_) {
             namespace gpu=detail::GPU_Backend;
             auto& d=*device_;
-            auto q=d.context.value;
+            auto q=d.queue;
             const auto nx=std::size_t(rows)*p,nf=std::size_t(rows)*s,no=std::size_t(u)*v;
             d.left.resize(nx); d.right.resize(std::size_t(p)*s);
             d.intermediate.resize(nf); d.result.resize(no);
@@ -95,7 +82,7 @@ public:
         if (device_) {
             namespace g=detail::GPU_Backend;
             auto& d=*device_;
-            auto q=d.context.value;
+            auto q=d.queue;
             auto na=std::size_t(m)*k,nb=std::size_t(k)*n,nc=std::size_t(m)*n;
             d.left.resize(na); d.right.resize(nb); d.result.resize(nc);
             g::upload(na,a,d.left.data(),q); g::upload(nb,b,d.right.data(),q);

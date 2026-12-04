@@ -3,6 +3,7 @@
 #include "detail/periodic_products.hpp"
 #include <memory>
 #include <cstdlib>
+#include <string_view>
 #include <ddla/ddla_config.h>
 #if DDLA_HAS_GPU
 #include "detail/periodic_resident.hpp"
@@ -12,14 +13,23 @@ namespace gdla::contractions {
 namespace periodic_detail {
 struct Comm {
     MPI_Comm value = MPI_COMM_NULL;
-    explicit Comm(MPI_Comm c) { MPI_Comm_dup(c,&value); }
+    Comm() = default;
     Comm(const Comm&) = delete;
     ~Comm() {
+        if (value==MPI_COMM_NULL) return;
         int finished;
         MPI_Finalized(&finished);
         if (!finished) MPI_Comm_free(&value);
     }
 };
+
+inline std::unique_ptr<Comm> duplicate_comm(MPI_Comm comm,Verdict& verdict) {
+    std::unique_ptr<Comm> next;
+    verdict.run([&] { next=std::make_unique<Comm>(); });
+    verdict.agree();
+    MPI_Comm_dup(comm,&next->value);
+    return next;
+}
 } // namespace periodic_detail
 
 template<class T=double>
@@ -66,24 +76,28 @@ public:
         bool ok = !ao_.empty() && ao_.size()==aux_.size() && positions.size()==ao_.size()
                   && limit_>0 && limit_<=INT_MAX/8 && ao_.size()<=INT_MAX/3;
         for (int extent : period) ok = ok && extent>0;
-        std::vector<int> spec;
-        for (auto [a,n] : ao_) {
-            ok = ok && positions.count(a) && aux_.count(a) && n && n<=INT_MAX;
-            auto m = aux_.count(a) ? aux_.at(a) : 0;
-            ok = ok && m && m<=INT_MAX;
-            spec.insert(spec.end(),{a,int(n),int(m)});
-        }
+        Verdict verdict(comm);
+        std::vector<int> spec,reference;
+        verdict.run([&] {
+            for (auto [a,n] : ao_) {
+                ok = ok && positions.count(a) && aux_.count(a) && n && n<=INT_MAX;
+                auto m = aux_.count(a) ? aux_.at(a) : 0;
+                ok = ok && m && m<=INT_MAX;
+                spec.insert(spec.end(),{a,int(n),int(m)});
+            }
+            reference=spec;
+        });
+        verdict.agree();
         require(comm,ok,"Invalid periodic GW basis, period or panel size");
         int size=int(spec.size());
         MPI_Bcast(&size,1,MPI_INT,0,comm);
         require(comm,std::size_t(size)==spec.size(),"Inconsistent periodic GW atom count");
-        auto reference=spec;
         MPI_Bcast(reference.data(),size,MPI_INT,0,comm);
         bool resident=gpu_requested_ && (!resident_explicit_ || resident_requested_);
         if (gpu_requested_ && !resident_explicit_) {
             const char* setting=std::getenv("LIBGDLA_PERIODIC_DEVICE_RESIDENCY");
             if (setting) {
-                std::string value(setting);
+                const std::string_view value(setting);
                 ok=value=="0" || value=="1";
                 resident=value=="1";
             }
@@ -104,11 +118,17 @@ public:
         std::array<int,6> config{period[0],period[1],period[2],int(panel_terms),int(gpu_requested_),int(resident)}, root=config;
         MPI_Bcast(root.data(),6,MPI_INT,0,comm);
         require(comm,root==config && reference==spec,"Inconsistent periodic GW setup across ranks");
-        auto next=std::make_unique<Comm>(comm);
+        auto next=duplicate_comm(comm,verdict);
 #if DDLA_HAS_GPU
-        auto next_device=gpu_requested_ ? std::make_unique<PeriodicDevice<T>>(next->value) : nullptr;
-        auto next_resident=resident ? std::make_unique<ResidentGW<T>>(
-            *next_device,next->value,rank,period,ao_,aux_,panel_terms) : nullptr;
+        auto context=gpu_requested_ ? make_gpu_context(next->value, false) : nullptr;
+        std::unique_ptr<PeriodicDevice<T>> next_device;
+        std::unique_ptr<ResidentGW<T>> next_resident;
+        verdict.run([&] {
+            if (context) next_device=std::make_unique<PeriodicDevice<T>>(context);
+            if (resident) next_resident=std::make_unique<ResidentGW<T>>(
+                *next_device,next->value,rank,period,ao_,aux_,panel_terms);
+        });
+        verdict.agree();
         resident_=std::move(next_resident);
         resident_selected_=resident;
         device_=std::move(next_device);

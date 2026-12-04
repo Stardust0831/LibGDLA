@@ -1,6 +1,6 @@
 // A rank-local allocation failure during periodic GW must throw on every rank,
 // rather than leave peers waiting in an exchange, and a later call must succeed.
-#include <gdla/contractions/periodic_gw.hpp>
+#include <gdla/contractions/periodic_chi0.hpp>
 
 #include <atomic>
 #include <cstdio>
@@ -47,6 +47,17 @@ void require_all(bool condition, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+template<class Solver>
+void check_setup_failure(Solver& solver, std::size_t bytes, int rank) {
+    failed = false;
+    if (rank == 0) fail_bytes = bytes;
+    bool caught = false;
+    try { solver.set_parallel(MPI_COMM_WORLD, positions, lattice, period); }
+    catch (const std::exception&) { caught = true; }
+    fail_bytes = 0;
+    require_all(caught && failed == (rank == 0), "A setup allocation failure did not reach every rank");
+}
+
 std::vector<double> flatten(const Input& sigma) {
     std::vector<double> out;
     for (const auto& row : sigma)
@@ -83,12 +94,19 @@ int main(int argc, char** argv) {
             PeriodicGW<double> gw(ao, aux, 2);
             gw.use_gpu(!mode.empty());
             gw.use_device_residency(mode == "--resident");
+            check_setup_failure(gw, 3 * sizeof(int), rank);
+            check_setup_failure(gw, sizeof(periodic_detail::Comm), rank);
             gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
             gw.set_Cs(fixture(0, rank, ranks), 0, "c");
             gw.set_Ws(fixture(1, rank, ranks), 0, "w");
             gw.set_Gs(fixture(2, rank, ranks), 0, "g");
             gw.cal_Sigmas({"c", "w", "g"});
             const auto expected = flatten(gw.Sigmas);
+#if DDLA_HAS_GPU
+            if (!mode.empty())
+                check_setup_failure(gw, sizeof(periodic_detail::PeriodicDevice<double>), rank);
+#endif
+            require_all(flatten(gw.Sigmas) == expected, "Failed setup changed the previous Sigma");
             // Tile payload sizes of the inputs, intermediates and Sigma.
             std::set<std::size_t> sizes;
             for (auto [a, p] : ao)
@@ -118,6 +136,23 @@ int main(int argc, char** argv) {
             if (!rank)
                 std::printf("Periodic GW failure agreement passed (%s, %d failures)\n",
                             mode.empty() ? "CPU" : mode.c_str() + 2, fired);
+        }
+        {
+            PeriodicPolarizability<double> chi(ao, aux);
+            chi.use_gpu(!mode.empty());
+            check_setup_failure(chi, 4 * sizeof(int), rank);
+            check_setup_failure(chi, sizeof(periodic_detail::Comm), rank);
+            chi.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+            chi.set_Cs(fixture(0, rank, ranks), 0);
+            chi.set_Gs_pos(fixture(2, rank, ranks), 0);
+            chi.set_Gs_neg(fixture(2, rank, ranks), 0);
+            chi.cal_chi0s();
+            const auto expected = flatten(chi.chi0s);
+            check_setup_failure(chi, sizeof(periodic_detail::Comm), rank);
+            require_all(flatten(chi.chi0s) == expected, "Failed setup changed the previous chi0");
+            chi.cal_chi0s();
+            require_all(flatten(chi.chi0s) == expected, "Recomputed chi0 differs after a setup failure");
+            if (!rank) std::printf("Periodic chi0 setup failure and retry passed\n");
         }
         MPI_Finalize();
         return 0;

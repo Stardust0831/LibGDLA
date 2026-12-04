@@ -1,7 +1,7 @@
 // Batched, image-resolved GW products on a DDLA GPU queue.
 #pragma once
 #include "periodic_products.hpp"
-#include "GPU_Backend.h"
+#include "periodic_gpu_context.hpp"
 #include <ddla/ddla_vector.h>
 
 namespace gdla::contractions::periodic_detail {
@@ -62,7 +62,7 @@ class PeriodicDevice {
     using Tile=RI::Tensor<T>;
     using Ref=std::pair<Field,Key>;
     using Stores=std::array<const Store<T>*,5>;
-    gpu::Context context_;
+    std::shared_ptr<gpu::Context> context_;
     gpu::Queue queue_;
     ddla::vector<T> local_,remote_,target_,tmp_,partials_,ones_;
     BatchGemm<T> first_,second_,reduce_;
@@ -100,8 +100,8 @@ public:
         gpu::upload(host.size(),host.data(),device.data(),queue_);
     }
 public:
-    explicit PeriodicDevice(MPI_Comm comm)
-        : context_(comm),queue_(context_.queue()),local_(queue_),remote_(queue_),
+    explicit PeriodicDevice(std::shared_ptr<gpu::Context> context)
+        : context_(std::move(context)),queue_(context_->queue()),local_(queue_),remote_(queue_),
           target_(queue_),tmp_(queue_),partials_(queue_),ones_(queue_),
           first_(queue_),second_(queue_),reduce_(queue_) {}
 

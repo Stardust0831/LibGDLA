@@ -22,22 +22,34 @@ public:
     void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>&,Cell period) {
         using namespace periodic_detail;
         bool ok=!ao_.empty() && ao_.size()==aux_.size() && atoms.size()==ao_.size() && ao_.size()<=INT_MAX/3;
-        std::vector<int> spec{period[0],period[1],period[2],int(gpu_)};
-        for (auto n:period) ok=ok && n>0;
-        for (auto [a,n]:ao_) {
-            auto u=aux_.count(a)?aux_.at(a):0;
-            ok=ok && atoms.count(a) && n && u && n<=INT_MAX && u<=INT_MAX;
-            spec.insert(spec.end(),{a,int(n),int(u)});
-        }
+        Verdict verdict(comm);
+        std::vector<int> spec,ref;
+        verdict.run([&] {
+            spec={period[0],period[1],period[2],int(gpu_)};
+            for (auto n:period) ok=ok && n>0;
+            for (auto [a,n]:ao_) {
+                auto u=aux_.count(a)?aux_.at(a):0;
+                ok=ok && atoms.count(a) && n && u && n<=INT_MAX && u<=INT_MAX;
+                spec.insert(spec.end(),{a,int(n),int(u)});
+            }
+            ref=spec;
+        });
+        verdict.agree();
         require(comm,ok && spec.size()<=INT_MAX,"Invalid periodic chi0 basis or cell");
         int len=int(spec.size());
         MPI_Bcast(&len,1,MPI_INT,0,comm);
         require(comm,len==int(spec.size()),"Inconsistent periodic chi0 atom count");
-        auto ref=spec;
         MPI_Bcast(ref.data(),len,MPI_INT,0,comm);
         require(comm,spec==ref,"Inconsistent periodic chi0 configuration");
-        auto next=std::make_unique<Comm>(comm);
-        auto blas=std::make_unique<ChiProducts<T>>(next->value,gpu_);
+        auto next=duplicate_comm(comm,verdict);
+        std::unique_ptr<ChiProducts<T>> blas;
+#if DDLA_HAS_GPU
+        auto context=gpu_ ? make_gpu_context(next->value, true) : nullptr;
+        verdict.run([&] { blas=std::make_unique<ChiProducts<T>>(context); });
+#else
+        verdict.run([&] { blas=std::make_unique<ChiProducts<T>>(gpu_); });
+#endif
+        verdict.agree();
         blas_=std::move(blas); comm_=std::move(next); period_=period;
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
         sites_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();

@@ -11,9 +11,10 @@ using Queue = ddla::DdlaHandle_t;
 
 class Context {
 public:
+    Context() = default;
     explicit Context(MPI_Comm comm) {
-        ddla::DDLA_CHECK(ddla::ddlaInit(queue_, ddla::DdlaBackend::GPU));
         try {
+            prepare();
             // A launcher can expose just this rank's assigned device. Device
             // counts are process-local, even on a multi-GPU node.
             int devices = 0;
@@ -22,7 +23,7 @@ public:
             MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, comm);
             if (!available)
                 throw std::runtime_error("Each MPI rank running GPU contractions needs a visible device");
-            ddla::DDLA_CHECK(ddla::ddlaSet(queue_, comm));
+            connect(comm);
         } catch (...) {
             ddla::ddlaDestroy(queue_);
             throw;
@@ -32,6 +33,14 @@ public:
     Context& operator=(const Context&) = delete;
     ~Context() { ddla::ddlaDestroy(queue_); }
     Queue queue() const { return queue_; }
+
+    // Keep handle creation local so callers can agree before collective setup.
+    void prepare(bool host_mpi = false) {
+        ddla::DDLA_CHECK(ddla::ddlaInit(queue_, ddla::DdlaBackend::GPU));
+        if (host_mpi)
+            ddla::DDLA_CHECK(ddla::ddlaSetCommunication(queue_, ddla::DdlaCommunication::MPI));
+    }
+    void connect(MPI_Comm comm) { ddla::DDLA_CHECK(ddla::ddlaSet(queue_, comm)); }
 
 private:
     Queue queue_ = nullptr;
