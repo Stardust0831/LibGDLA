@@ -2,6 +2,9 @@
 // Device implementation for the real, period-one atom-pair CWCG path.
 #include <gdla/contractions/detail/AtomPair_Device.h>
 #include "detail/atom_pair_gpu_api.hpp"
+#ifdef GDLA_ENABLE_RCCL
+#include "detail/rccl_panels.hpp"
+#endif
 #include <RI/global/Tensor.hpp>
 #include <algorithm>
 #include <array>
@@ -11,6 +14,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <string_view>
 namespace gdla::contractions::detail::Pair2D {
 namespace {
@@ -31,6 +35,9 @@ template <class T> class Buffer {
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
     ~Buffer() {
+#ifdef GDLA_ENABLE_RCCL
+        rccl_panels::Communicators::abort_if_unwinding();
+#endif
         if (p_)
             (void)GPU_RUNTIME(Free)(p_);
     }
@@ -61,6 +68,25 @@ struct Panel {
     Grid::PackedPanel packed;
     std::vector<double> &host = packed.values;
     const double *base = nullptr;
+#ifdef GDLA_ENABLE_RCCL
+    Buffer<rccl_panels::Segment> segments;
+    std::vector<rccl_panels::Segment> host_segments;
+    rccl_panels::OffsetWindow window;
+    const Panel *resident_weights = nullptr;
+
+    double *weight_row(const Grid &grid, int atom) {
+        const auto &rows = grid.row_atoms();
+        const auto found = std::find(rows.begin(), rows.end(), atom);
+        if (found == rows.end()) throw std::logic_error("incorrect weight row owner");
+        const size_t cols = grid.col_atoms().size();
+        const size_t first = size_t(found - rows.begin()) * cols;
+        const auto &src = resident_weights->packed.offsets;
+        packed.offsets.resize(cols + 1);
+        for (size_t j = 0; j <= cols; ++j)
+            packed.offsets[j] = src[first + j] - src[first];
+        return packed.offsets.back() ? resident_weights->data.ptr() + src[first] : nullptr;
+    }
+#endif
     template <class Source> void share(const Grid &, const Source &, int, Scope, bool aux_last = false);
     void set(const Pointers &tiles) {
         size_t count = 0;
@@ -117,6 +143,37 @@ class Field {
     }
     const double *at(size_t id) const { return live_[id] ? data_.ptr() + offsets_[id] : nullptr; }
 
+#ifdef GDLA_ENABLE_RCCL
+    size_t tile_words(size_t index) const {
+        return live_[index] ? offsets_[index + 1] - offsets_[index] : 0;
+    }
+
+    void pack_root(const Grid &grid, int atom, bool row, Panel &panel) const {
+        const auto &fixed = row ? grid.col_atoms() : grid.row_atoms();
+        const auto &axis = row ? grid.row_atoms() : grid.col_atoms();
+        auto found = std::find(fixed.begin(), fixed.end(), atom);
+        if (found == fixed.end()) throw std::logic_error("incorrect field panel owner");
+        const size_t local = found - fixed.begin(), cols = grid.col_atoms().size();
+        auto &offsets = panel.packed.offsets;
+        offsets.resize(axis.size() + 1);
+        offsets[0] = 0;
+        auto &segments = panel.host_segments;
+        segments.clear();
+        for (size_t j = 0; j < axis.size(); ++j) {
+            const size_t tile = row ? j * cols + local : local * cols + j;
+            const size_t words = tile_words(tile);
+            if (words) segments.push_back({at(tile), offsets[j], words});
+            offsets[j + 1] = offsets[j] + words;
+        }
+        if (segments.empty()) return;
+        panel.data.reserve(offsets.back());
+        panel.segments.upload(segments);
+        const dim3 blocks(16, std::min<size_t>(65535, segments.size()));
+        GPU_LAUNCH(rccl_panels::gather_field, blocks, dim3(256), 0, 0,
+                   panel.data.ptr(), panel.segments.ptr(), segments.size());
+        check(GPU_RUNTIME(GetLastError)());
+    }
+#endif
     void prepare_mirror() const {
         if (mirror_.empty() && offsets_.back()) {
             mirror_.resize(offsets_.back());
@@ -176,8 +233,67 @@ void fill(const Map &field, const Grid &grid, int atom, Scope scope, bool aux_la
 void fill(const Field &field, const Grid &grid, int atom, Scope scope, bool, Grid::PackedPanel &packed) {
     field.pack(grid, atom, scope, packed);
 }
+#ifdef GDLA_ENABLE_RCCL
+void panel_offsets(const Grid &grid, const Map &field, size_t ordinal, bool row,
+                   unsigned long long *offsets) {
+    const int atom = grid.atoms()[ordinal];
+    const auto &axis = row ? grid.row_atoms() : grid.col_atoms();
+    for (size_t j = 0; j < axis.size(); ++j) {
+        const auto key = row ? std::make_pair(axis[j], atom) : std::make_pair(atom, axis[j]);
+        const auto tile = field.find(key);
+        const size_t words = tile == field.end() ? 0 : tile->second.shape.get_shape_all();
+        offsets[j + 1] = offsets[j] + words;
+    }
+}
+
+void panel_offsets(const Grid &grid, const Field &field, size_t ordinal, bool row,
+                   unsigned long long *offsets) {
+    const auto &axis = row ? grid.row_atoms() : grid.col_atoms();
+    const size_t local = ordinal / static_cast<size_t>(row ? grid.ncols() : grid.nrows());
+    const size_t cols = grid.col_atoms().size();
+    for (size_t j = 0; j < axis.size(); ++j) {
+        const size_t tile = row ? j * cols + local : local * cols + j;
+        offsets[j + 1] = offsets[j] + field.tile_words(tile);
+    }
+}
+#endif
 template <class Source>
 void Panel::share(const Grid &grid, const Source &field, int atom, Scope scope, bool aux_last) {
+#ifdef GDLA_ENABLE_RCCL
+    if (const auto *transport = rccl_panels::Communicators::active()) {
+        const bool row = scope == Scope::Row;
+        if (!row && scope != Scope::Column) throw std::logic_error("unsupported RCCL panel scope");
+        const int root = grid.panel_root(atom, row);
+        const bool owner = root == (row ? grid.mycol() : grid.myrow());
+        double *payload = nullptr;
+        if (owner) {
+            if constexpr (std::is_same_v<Source, Field>) {
+                field.pack_root(grid, atom, row, *this);
+            } else if (resident_weights) {
+                payload = weight_row(grid, atom);
+            } else {
+                grid.pack_local_map(field, atom, row, aux_last, packed);
+                data.upload(host);
+            }
+        } else {
+            packed.offsets.resize((row ? grid.row_atoms() : grid.col_atoms()).size() + 1);
+        }
+        if ((row ? grid.ncols() : grid.nrows()) > 1)
+            window.receive(grid, row, atom, packed.offsets, [&](size_t k, auto *out) {
+                panel_offsets(grid, field, k, row, out);
+            });
+        const size_t words = packed.offsets.back();
+        if (words) {
+            if (!payload) {
+                data.reserve(words);
+                payload = data.ptr();
+            }
+            transport->broadcast(payload, words, root, row);
+        }
+        base = payload;
+        return;
+    }
+#endif
     fill(field, grid, atom, scope, aux_last, packed);
     data.upload(host);
     base = data.ptr();
@@ -550,6 +666,9 @@ void weighted_x(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &
     }
     {
         Panel cp, wp, gp;
+#ifdef GDLA_ENABLE_RCCL
+        wp.resident_weights = &weight;
+#endif
         for (int a : grid.atoms()) {
             cp.share(grid, reversed_c, a, Scope::Row);
             wp.share(grid, w, a, Scope::Column);
@@ -606,6 +725,9 @@ template <class Work> auto run_sweep(const Grid &grid, const char *stage, Work w
 
 void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                    const Map &g, Map &sigma) {
+#ifdef GDLA_ENABLE_RCCL
+    rccl_panels::Communicators collectives(grid);
+#endif
     Engine engine;
     const auto reversed_c = reversed_coefficients(grid, c);
     Field out(grid, [&](int a, int b) { return Shape_Vector{ao.at(a), ao.at(b)}; });

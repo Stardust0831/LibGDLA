@@ -139,6 +139,13 @@ public:
         std::vector<double> values;
     };
 
+    MPI_Comm panel_group(bool row) const { return row ? row_ : col_; }
+    int panel_root(int atom, bool row) const { return static_cast<int>(index_.at(atom) % (row ? nc_ : nr_)); }
+
+    void pack_local_map(const Map &field, int atom, bool row, bool aux_last, PackedPanel &out) const {
+        pack_strip(field, row ? rows_ : cols_, atom, !row, false, aux_last, out);
+    }
+
     // Natural strips have one owner on their process row or column. Allow the
     // owner to pack directly from either a sparse Map or a contiguous mirror.
     template<class Pack>
