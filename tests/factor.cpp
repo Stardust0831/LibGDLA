@@ -194,6 +194,28 @@ template<class T> void lu(const Grid& grid, int m, int n, bool aligned = false) 
         compare(a,[&](int i,int j){return ref[i*n+j];},"pgetrf_nopiv");
     }
 }
+void dense_atom_factor(const Grid& grid) {
+    auto axis = Axis::atom({2,1,4},{15,-8,3});
+    auto cols = Axis::atom({2,1},{22,9});
+    Matrix<double> a(grid,Storage::Dense,Partition::AtomPair,axis,axis);
+    Matrix<double> b(grid,Storage::Dense,Partition::AtomPair,axis,cols);
+    fill(a,spd<double>);
+    auto solution = [](int i,int j){ return 1.0+i-2*j; };
+    fill(b,[&](int i,int j) {
+        double v = 0.;
+        for (int k=0;k<axis.size();++k) v += spd<double>(i,k)*solution(k,j);
+        return v;
+    });
+    auto original = addresses(a);
+    check(potrf(Uplo::Lower,a)==0 && potrs(Uplo::Lower,a,b)==0,"dense atom-pair Cholesky solve");
+    check_addresses(a,original,"dense atom-pair Cholesky moved storage");
+    compare(b,solution,"dense atom-pair solution");
+    Matrix<double> lu_matrix(grid,Storage::Dense,Partition::AtomPair,axis,axis);
+    fill(lu_matrix,[](int i,int j) { return i == j ? 5.+i : (i>j ? 0.25*j : 0.); });
+    check(pgetrf_nopiv(lu_matrix)==0,"dense atom-pair LU");
+    compare(lu_matrix,[](int i,int j){ return i==j ? 5.+i : (i>j ? 0.25*j/(5.+j) : 0.); },
+            "dense atom-pair LU");
+}
 void failures(const Grid& grid) {
     for (auto fmt : {Format::Dense,Format::Tiled,Format::AtomPair}) {
         auto rows=fmt==Format::AtomPair ? Axis::atom({2,1,4}) : Axis::fixed(7,3);
@@ -269,6 +291,7 @@ int main(int argc,char** argv) {
         suite<double>(g);
         suite<std::complex<float>>(g);
         suite<std::complex<double>>(g);
+        dense_atom_factor(g);
         failures(g);
         if (!rank) std::cout<<"Factorization and solve checks passed on "<<ranks<<" ranks\n";
     } catch(const std::exception& e) {

@@ -17,7 +17,7 @@ template <class T>
 void validate_product(const Matrix<T>& a, const Matrix<T>& b, const Matrix<T>& c, const Axis& left,
                       const Axis& right, const Axis& rows, const Axis& cols,
                       std::optional<Uplo> selection) {
-    const bool fixed_a = a.format() != Format::AtomPair, fixed_b = b.format() != Format::AtomPair;
+    const bool fixed_a = a.partition() == Partition::Fixed, fixed_b = b.partition() == Partition::Fixed;
     const auto structure = c.structure();
     if (a.grid().handle() != b.grid().handle() || a.grid().handle() != c.grid().handle())
         throw std::invalid_argument("pgemm matrices must share a configured handle");
@@ -47,11 +47,11 @@ void update(char oa, char ob, T alpha, const Matrix<T>& a, const Matrix<T>& b, T
     const auto& left = normal_a ? a.cols() : a.rows();
     const auto& right = normal_b ? b.rows() : b.cols();
     const auto& cols = normal_b ? b.cols() : b.rows();
-    const bool dense = a.format() == Format::Dense && b.format() == Format::Dense;
+    const bool dense = a.has_descriptor() && b.has_descriptor();
     const bool active = alpha != T{} && rows.size() && cols.size() && left.size();
     const int block = c.rows().fixed_size();
     const bool native =
-        dense && c.format() == Format::Dense && active &&
+        dense && c.has_descriptor() && left.fixed_size() == right.fixed_size() && active &&
         (!selection || (block == c.cols().fixed_size() && block == a.rows().fixed_size() &&
                         block == a.cols().fixed_size() && block == b.rows().fixed_size() &&
                         block == b.cols().fixed_size()));
@@ -106,12 +106,14 @@ Matrix<T> multiply(char op_a, char op_b, T alpha, const Matrix<T>& a, const Matr
     const bool normal_a = op_a == 'N' || op_a == 'n', normal_b = op_b == 'N' || op_b == 'n';
     const auto& rows = normal_a ? a.rows() : a.cols();
     const auto& cols = normal_b ? b.cols() : b.rows();
-    const auto format =
-        a.format() == Format::Dense && b.format() == Format::Dense
-            ? Format::Dense
-            : (rows.fixed_size() && cols.fixed_size() ? Format::Tiled : Format::AtomPair);
+    const bool dense = a.storage() == Storage::Dense && b.storage() == Storage::Dense;
+    const bool fixed = dense ? a.partition() == Partition::Fixed && b.partition() == Partition::Fixed
+                             : rows.fixed_size() && cols.fixed_size();
     std::optional<Matrix<T>> result;
-    detail::collective_try(a.grid(), [&] { result.emplace(a.grid(), format, rows, cols); });
+    detail::collective_try(a.grid(), [&] {
+        result.emplace(a.grid(), dense ? Storage::Dense : Storage::Tiled,
+                       fixed ? Partition::Fixed : Partition::AtomPair, rows, cols);
+    });
     detail::update(op_a, op_b, alpha, a, b, T{}, *result);
     return std::move(*result);
 }

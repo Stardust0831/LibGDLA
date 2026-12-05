@@ -38,7 +38,7 @@ inline bool aligned_lu_pivots(const Axis& rows, const Axis& cols) {
 // row and column cuts that agree up to the last pivot.
 template<class T>
 bool square_pivot_blocks(const Matrix<T>& a) {
-    if (a.format() == Format::Dense) return a.rows().fixed_size() == a.cols().fixed_size();
+    if (a.has_descriptor()) return a.rows().fixed_size() == a.cols().fixed_size();
     return aligned_lu_pivots(a.rows(), a.cols());
 }
 
@@ -62,7 +62,7 @@ template<class T>
 int potrf(Uplo uplo, Matrix<T>& a) {
     detail::collective_try(a.grid(), [&] { detail::validate_factor_triangle(a,uplo); });
     const char side = detail::factor_uplo(uplo);
-    if (a.format() == Format::Dense)
+    if (a.has_descriptor())
         return detail::factor_dense_potrf(side,a);
     if (a.on_device()) {
         using Access = detail::MatrixAccess<T>;
@@ -84,7 +84,7 @@ int pgetrf_nopiv(Matrix<T>& a) {
         if (!detail::square_pivot_blocks(a))
             throw std::invalid_argument("Pivot-free LU requires square pivot blocks: matching row and column partitions");
     });
-    if (a.format() == Format::Dense)
+    if (a.has_descriptor())
         return detail::factor_dense_lu(a);
     if (a.on_device()) {
         using Access = detail::MatrixAccess<T>;
@@ -106,13 +106,13 @@ int potrs(Uplo uplo, const Matrix<T>& a, Matrix<T>& b) {
             throw std::invalid_argument("Cholesky solve needs a shared grid and matching system size");
         if (&a == &b || b.structure() != Structure::General || a.structure() == Structure::Hermitian)
             throw std::invalid_argument("Cholesky solve needs a triangular factor and a separate general RHS");
-        if (!a.rows().aligned(b.rows()) || (a.format() == Format::Dense && b.format() == Format::Dense &&
+        if (!a.rows().aligned(b.rows()) || (a.has_descriptor() && b.has_descriptor() &&
                                             a.rows().fixed_size() != b.rows().fixed_size()))
             throw std::invalid_argument("Cholesky solve needs RHS rows partitioned like the factor");
     });
     if (a.rows().size() == 0 || b.cols().size() == 0) return 0;
     const char side = detail::factor_uplo(uplo);
-    if (a.format() == Format::Dense && b.format() == Format::Dense)
+    if (a.has_descriptor() && b.has_descriptor())
         return detail::factor_dense_potrs(side,a,b);
     if (b.on_device()) {
         using Access = detail::MatrixAccess<T>;
@@ -123,6 +123,10 @@ int potrs(Uplo uplo, const Matrix<T>& a, Matrix<T>& b) {
         if (!info)
             detail::factor_publish(b, rhs);
         return info;
+    }
+    if (a.storage() == Storage::Dense) {
+        auto tiles = detail::factor_storage(a.grid(), [&] { return detail::factor_work(a, a.structure()); });
+        return detail::tile_cholesky_solve(tiles,b,side);
     }
     return detail::tile_cholesky_solve(a,b,side);
 }

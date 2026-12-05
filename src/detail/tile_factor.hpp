@@ -51,9 +51,8 @@ public:
 
 template<class T>
 Matrix<T> factor_work(const Matrix<T>& a, Structure structure) {
-    const auto format = a.format() == Format::Dense ? Format::Tiled : a.format();
-    if (format == a.format() && structure == a.structure()) return Matrix<T>(a);
-    Matrix<T> out(a.grid(), format, a.rows(), a.cols(), structure, a.uplo());
+    if (a.storage() == Storage::Tiled && structure == a.structure()) return Matrix<T>(a);
+    Matrix<T> out(a.grid(), Storage::Tiled, a.partition(), a.rows(), a.cols(), structure, a.uplo());
     if (a.format() == Format::Dense) {
         for (int i = a.grid().myrow(); i < a.rows().blocks(); i += a.grid().nrows())
             for (int j = a.grid().mycol(); j < a.cols().blocks(); j += a.grid().ncols())
@@ -183,7 +182,12 @@ int tile_factor(Matrix<T>& a, char uplo, bool lu) {
                           work,index,lu ? 'A' : uplo);
     }
     if (work.format() == Format::Tiled) zero_sparse_padding(work);
-    factor_publish(a, work);
+    if (a.storage() == Storage::Dense) {
+        for (const auto& item : work.local_tiles())
+            a.set_tile_by_id(item.first.first, item.first.second, item.second);
+    } else {
+        factor_publish(a, work);
+    }
     return 0;
 }
 

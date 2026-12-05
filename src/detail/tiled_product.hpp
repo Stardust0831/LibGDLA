@@ -12,7 +12,7 @@ template <class T, class F>
 void selected_spans(Matrix<T> &c, int i, int j, OutputTriangle tri, F visit) {
     const bool dense = c.format() == Format::Dense;
     const int m = c.rows().width(i), n = c.cols().width(j);
-    const int ld = dense ? c.descriptor()[ddla::DDLA_LLD_] : c.physical_cols(j);
+    const int ld = dense ? c.leading_dimension() : c.physical_cols(j);
     T *base = dense ? c.dense_data() + c.local_dense_offset(i, j) : c.tile_data(i, j);
     for (int line = 0; line < (dense ? n : m); ++line) {
         int first = 0, end = dense ? m : n;
@@ -47,7 +47,7 @@ template <class T> void scale_output(Matrix<T> &c, int i, int j, OutputTriangle 
         }
         if (c.on_device() && beta != T{}) {
             ddla::scal<T>(h, c.rows().width(i), c.cols().width(j), beta,
-                          c.dense_data() + c.local_dense_offset(i, j), c.descriptor()[ddla::DDLA_LLD_]);
+                          c.dense_data() + c.local_dense_offset(i, j), c.leading_dimension());
             return;
         }
     }
@@ -66,12 +66,12 @@ template <class T> void scale_local(Matrix<T> &c, OutputTriangle tri, T beta) {
     if (c.format() != Format::Dense) {
         c.for_each_local_tile([&](int i, int j) { scale_output(c, i, j, tri, beta); });
     } else if (!tri.selected()) {
-        const int lr = ddla::num_loc(c.rows().size(), c.rows().fixed_size(), g.myrow(), 0, g.nrows());
-        const int lc = ddla::num_loc(c.cols().size(), c.cols().fixed_size(), g.mycol(), 0, g.ncols());
+        const int lr = c.local_dense_rows();
+        const int lc = c.local_dense_cols();
         if (lr && lc && beta == T{})
             ddla::DDLA_CHECK(ddla::ddlaMemset(g.handle(), c.dense_data(), 0, c.dense_size() * sizeof(T)));
         else if (lr && lc)
-            ddla::scal<T>(g.handle(), lr, lc, beta, c.dense_data(), c.descriptor()[ddla::DDLA_LLD_]);
+            ddla::scal<T>(g.handle(), lr, lc, beta, c.dense_data(), c.leading_dimension());
     } else {
         for (int i = g.myrow(); i < c.rows().blocks(); i += g.nrows())
             for (int j = g.mycol(); j < c.cols().blocks(); j += g.ncols())
@@ -87,7 +87,7 @@ void panel_products(Matrix<T> &c, OutputTriangle tri, int width, const Lhs &lhs,
                     std::vector<Product<T>> &tiles, std::vector<Product<T>> &blocks, Tile tile,
                     Partial partial) {
     const bool dense = c.format() == Format::Dense;
-    const int ld = dense ? c.descriptor()[ddla::DDLA_LLD_] : 0;
+    const int ld = dense ? c.leading_dimension() : 0;
     for (const auto &[i, l] : lhs)
         for (const auto &[j, r] : rhs) {
             if (!tri.touches(c.rows(), c.cols(), i, j))
@@ -148,9 +148,9 @@ template <class T> void finish_output(Matrix<T> &c, const std::vector<std::pair<
 
 template <class T> int panel_width(const Matrix<T> &a, char oa, const Matrix<T> &b, char ob, int k) {
     const auto &inner = oa == 'N' ? a.cols() : a.rows();
-    if (a.format() != Format::AtomPair)
+    if (a.partition() == Partition::Fixed)
         return inner.fixed_size();
-    if (b.format() != Format::AtomPair)
+    if (b.partition() == Partition::Fixed)
         return (ob == 'N' ? b.rows() : b.cols()).fixed_size();
     return inner.width(k);
 }

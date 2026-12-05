@@ -18,6 +18,9 @@
 
 namespace gdla {
 
+enum class Storage { Dense, Tiled };
+enum class Partition { Fixed, AtomPair };
+// Compatibility selector for the original three constructors.
 enum class Format { Dense, Tiled, AtomPair };
 enum class Structure { General, Triangular, Hermitian };
 enum class Uplo { Upper, Lower };
@@ -166,31 +169,48 @@ public:
 
     Matrix(const Grid& grid, Format format, Axis rows, Axis cols,
            Structure structure = Structure::General, Uplo uplo = Uplo::Lower)
-        : grid_(grid), format_(format), rows_(std::move(rows)), cols_(std::move(cols)),
+        : Matrix(grid, format == Format::Dense ? Storage::Dense : Storage::Tiled,
+                 format == Format::AtomPair ? Partition::AtomPair : Partition::Fixed,
+                 std::move(rows), std::move(cols), structure, uplo) {}
+
+    Matrix(ddla::DdlaHandle_t handle, Storage storage, Partition partition, Axis rows, Axis cols,
+           Structure structure = Structure::General, Uplo uplo = Uplo::Lower)
+        : Matrix(Grid(handle), storage, partition, std::move(rows), std::move(cols), structure, uplo) {}
+
+    Matrix(const Grid& grid, Storage storage, Partition partition, Axis rows, Axis cols,
+           Structure structure = Structure::General, Uplo uplo = Uplo::Lower)
+        : grid_(grid), storage_(storage), partition_(partition), rows_(std::move(rows)), cols_(std::move(cols)),
           structure_(structure), uplo_(uplo), device_dense_(grid.handle()) {
-        if (format_ != Format::AtomPair && (!rows_.fixed_size() || !cols_.fixed_size()))
-            throw std::invalid_argument("Dense and Tiled matrices need fixed block sizes");
+        if (partition_ == Partition::Fixed && (!rows_.fixed_size() || !cols_.fixed_size()))
+            throw std::invalid_argument("Fixed partitions require regular axes");
         if (structure_ != Structure::General) {
-            if (format_ == Format::Dense)
+            if (storage_ == Storage::Dense)
                 throw std::invalid_argument("Half storage requires Tiled or AtomPair format");
             if (!rows_.aligned(cols_) ||
-                (format_ == Format::Tiled && rows_.fixed_size() != cols_.fixed_size()))
+                (partition_ == Partition::Fixed && rows_.fixed_size() != cols_.fixed_size()))
                 throw std::invalid_argument("Structured matrices need matching tile partitions");
         }
-        if (format_ == Format::Dense) {
+        if (storage_ == Storage::Dense) {
             const int mb = rows_.fixed_size(), nb = cols_.fixed_size();
-            // LibDDLA's LP64 num_loc and index helpers form block * nprocesses.
-            if (mb > std::numeric_limits<int>::max() / grid_.nrows() ||
-                nb > std::numeric_limits<int>::max() / grid_.ncols())
-                throw std::length_error("Dense block span exceeds the descriptor integer range");
-            ddla::DDLA_CHECK(ddla::ddlaDescInit(desc_.data(), grid_.handle(), rows_.size(),
-                                                cols_.size(), mb, nb, 0, 0));
-            const int local_cols = ddla::num_loc(cols_.size(), nb, grid_.mycol(), 0, grid_.ncols());
-            const auto lld = static_cast<std::size_t>(desc_[ddla::DDLA_LLD_]);
-            if (local_cols && lld > dense_.max_size() / local_cols)
+            if (has_descriptor()) {
+                if (mb > std::numeric_limits<int>::max() / grid_.nrows() ||
+                    nb > std::numeric_limits<int>::max() / grid_.ncols())
+                    throw std::length_error("Dense block span exceeds the descriptor integer range");
+                ddla::DDLA_CHECK(ddla::ddlaDescInit(desc_.data(), grid_.handle(), rows_.size(),
+                                                    cols_.size(), mb, nb, 0, 0));
+                local_rows_ = ddla::num_loc(rows_.size(), mb, grid_.myrow(), 0, grid_.nrows());
+                local_cols_ = ddla::num_loc(cols_.size(), nb, grid_.mycol(), 0, grid_.ncols());
+            } else {
+                row_starts_ = local_starts(rows_, grid_.myrow(), grid_.nrows());
+                col_starts_ = local_starts(cols_, grid_.mycol(), grid_.ncols());
+                local_rows_ = row_starts_.back();
+                local_cols_ = col_starts_.back();
+            }
+            const auto lld = static_cast<std::size_t>(leading_dimension());
+            if (local_cols_ && lld > dense_.max_size() / local_cols_)
                 throw std::length_error("Local dense matrix exceeds addressable memory");
             // Some BLAS libraries require a valid pointer even on empty ranks.
-            const auto count = std::max<std::size_t>(1, lld * local_cols);
+            const auto count = std::max<std::size_t>(1, lld * local_cols_);
             if (on_device()) {
                 device_dense_.resize(count);
                 ddla::DDLA_CHECK(
@@ -202,8 +222,9 @@ public:
 
     // RI::Tensor copies normally share storage. Matrix has value semantics.
     Matrix(const Matrix& x)
-        : grid_(x.grid_), format_(x.format_), rows_(x.rows_), cols_(x.cols_), structure_(x.structure_),
-          uplo_(x.uplo_), desc_(x.desc_), dense_(x.dense_), device_dense_(x.grid_.handle()) {
+        : grid_(x.grid_), storage_(x.storage_), partition_(x.partition_), rows_(x.rows_), cols_(x.cols_), structure_(x.structure_),
+          uplo_(x.uplo_), desc_(x.desc_), local_rows_(x.local_rows_), local_cols_(x.local_cols_),
+          row_starts_(x.row_starts_), col_starts_(x.col_starts_), dense_(x.dense_), device_dense_(x.grid_.handle()) {
         if (!x.device_dense_.empty())
             copy_buffer(device_dense_, x.device_dense_);
         for (const auto& [key, tile] : x.device_tiles_)
@@ -219,7 +240,12 @@ public:
     }
 
     const Grid& grid() const { return grid_; }
-    Format format() const { return format_; }
+    Storage storage() const { return storage_; }
+    Partition partition() const { return partition_; }
+    Format format() const {
+        if (storage_ == Storage::Dense) return Format::Dense;
+        return partition_ == Partition::Fixed ? Format::Tiled : Format::AtomPair;
+    }
     Structure structure() const { return structure_; }
     Uplo uplo() const { return uplo_; }
     const Axis& rows() const { return rows_; }
@@ -232,7 +258,7 @@ public:
         const int col_start = cols_.offset(col);
         if (row == rows_.blocks() || col == cols_.blocks())
             throw std::out_of_range("Block index outside matrix");
-        if (format_ == Format::AtomPair)
+        if (partition_ == Partition::AtomPair)
             return grid_.rank_at(row % grid_.nrows(), col % grid_.ncols());
         return grid_.rank_at(ddla::indxg2p(row_start, rows_.fixed_size(), 0, grid_.nrows()),
                              ddla::indxg2p(col_start, cols_.fixed_size(), 0, grid_.ncols()));
@@ -241,15 +267,15 @@ public:
         return structure_ == Structure::General || (uplo_ == Uplo::Lower ? row >= col : row <= col);
     }
     int physical_rows(int row) const {
-        return format_ == Format::AtomPair ? rows_.width(row) : rows_.fixed_size();
+        return partition_ == Partition::AtomPair ? rows_.width(row) : rows_.fixed_size();
     }
     int physical_cols(int col) const {
-        return format_ == Format::AtomPair ? cols_.width(col) : cols_.fixed_size();
+        return partition_ == Partition::AtomPair ? cols_.width(col) : cols_.fixed_size();
     }
 
     bool has_local(int row, int col) const {
         if (owner(row, col) != grid_.rank() || !stored_side(row, col)) return false;
-        return format_ == Format::Dense ||
+        return storage_ == Storage::Dense ||
                (on_device() ? device_tiles_.count(key(row, col)) : tiles_.count(key(row, col)));
     }
 
@@ -289,7 +315,7 @@ public:
     T* dense_data() { return const_cast<T*>(std::as_const(*this).dense_data()); }
     const T* tile_data(int row, int col) const {
         require_owner(row, col);
-        if (format_ == Format::Dense)
+        if (storage_ == Storage::Dense)
             throw std::logic_error("Use dense_data for Dense");
         if (!has_local(row, col))
             return nullptr;
@@ -298,7 +324,7 @@ public:
     T* tile_data(int row, int col) { return const_cast<T*>(std::as_const(*this).tile_data(row, col)); }
     T* allocate_tile(int row, int col) {
         require_owner(row, col);
-        if (format_ == Format::Dense || !stored_side(row, col))
+        if (storage_ == Storage::Dense || !stored_side(row, col))
             throw std::invalid_argument("Expected a stored sparse tile");
         if (!on_device())
             return detail::MatrixAccess<T>::ensure(*this, row, col).ptr();
@@ -312,7 +338,7 @@ public:
         return it->second.data();
     }
     template <class F> void for_each_local_tile(F visit) const {
-        if (format_ == Format::Dense)
+        if (storage_ == Storage::Dense)
             throw std::logic_error("Sparse tile enumeration requires sparse storage");
         auto each = [&](const auto& tiles) {
             for (const auto& item : tiles)
@@ -323,13 +349,25 @@ public:
         else
             each(tiles_);
     }
-    const int* descriptor() const { require_dense(); return desc_.data(); }
+    bool has_descriptor() const {
+        return storage_ == Storage::Dense && rows_.fixed_size() && cols_.fixed_size();
+    }
+    const int* descriptor() const {
+        if (!has_descriptor()) throw std::logic_error("DDLA descriptor requires regular dense axes");
+        return desc_.data();
+    }
+    int local_dense_rows() const { require_dense(); return local_rows_; }
+    int local_dense_cols() const { require_dense(); return local_cols_; }
+    int leading_dimension() const {
+        require_dense();
+        return has_descriptor() ? desc_[ddla::DDLA_LLD_] : std::max(1, local_rows_);
+    }
 
     // Return an independent, row-major physical tile. Dense edge tiles are
     // padded on extraction. An absent local sparse block has an empty shape.
     Tile local_tile(int row, int col) const {
         require_owner(row, col);
-        if (format_ != Format::Dense) {
+        if (storage_ != Storage::Dense) {
             if (on_device()) {
                 const T* src = tile_data(row, col);
                 if (!src)
@@ -354,7 +392,7 @@ public:
         }
         for (int j = 0; j < cols_.width(col); ++j)
             for (int i = 0; i < rows_.width(row); ++i)
-                out(i,j) = dense_[start + i + std::size_t(j) * desc_[ddla::DDLA_LLD_]];
+                out(i,j) = dense_[start + i + std::size_t(j) * leading_dimension()];
         return out;
     }
 
@@ -371,7 +409,7 @@ public:
             (value.shape[1] != std::size_t(nc) && value.shape[1] != std::size_t(pc)) ||
             value.data->size() != value.shape[0] * value.shape[1])
             throw std::invalid_argument("Tile shape does not match matrix partition");
-        if (format_ == Format::Dense) {
+        if (storage_ == Storage::Dense) {
             if (on_device()) {
                 std::vector<T> host(std::size_t(nr) * nc);
                 for (int j = 0; j < nc; ++j)
@@ -383,7 +421,7 @@ public:
             const auto start = dense_start(row, col);
             for (int j = 0; j < nc; ++j)
                 for (int i = 0; i < nr; ++i)
-                    dense_[start + i + std::size_t(j) * desc_[ddla::DDLA_LLD_]] = value(i,j);
+                    dense_[start + i + std::size_t(j) * leading_dimension()] = value(i,j);
             return;
         }
         Tile tile = make_tile<T>(pr, pc);
@@ -433,7 +471,7 @@ private:
     }
     void copy_dense_tile(T* host, int row, int col, bool upload) const {
         const std::size_t width = std::size_t(rows_.width(row)) * sizeof(T);
-        const std::size_t pitch = std::size_t(desc_[ddla::DDLA_LLD_]) * sizeof(T);
+        const std::size_t pitch = std::size_t(leading_dimension()) * sizeof(T);
         T* device = const_cast<T*>(device_dense_.data()) + dense_start(row, col);
         ddla::DDLA_CHECK(ddla::ddlaMemcpy2D(grid_.handle(), upload ? device : host,
                                             upload ? pitch : width, upload ? host : device,
@@ -451,21 +489,33 @@ private:
             throw std::invalid_argument("Tile belongs to another MPI rank");
     }
     void require_dense() const {
-        if (format_ != Format::Dense)
+        if (storage_ != Storage::Dense)
             throw std::logic_error("Dense buffer and descriptor require Dense format");
     }
+    static std::vector<int> local_starts(const Axis& axis, int coordinate, int processes) {
+        std::vector<int> starts{0};
+        for (std::size_t i = coordinate; i < static_cast<std::size_t>(axis.blocks()); i += processes)
+            starts.push_back(starts.back() + axis.width(static_cast<int>(i)));
+        return starts;
+    }
     std::size_t dense_start(int row, int col) const {
+        if (!has_descriptor())
+            return row_starts_[row / grid_.nrows()] +
+                   std::size_t(col_starts_[col / grid_.ncols()]) * leading_dimension();
         const int lr = ddla::indxg2l(rows_.offset(row), rows_.fixed_size(), grid_.nrows());
         const int lc = ddla::indxg2l(cols_.offset(col), cols_.fixed_size(), grid_.ncols());
-        return lr + std::size_t(lc) * desc_[ddla::DDLA_LLD_];
+        return lr + std::size_t(lc) * leading_dimension();
     }
 
     Grid grid_;
-    Format format_;
+    Storage storage_;
+    Partition partition_;
     Axis rows_, cols_;
     Structure structure_;
     Uplo uplo_;
     std::array<int, ddla::DDLA_DLEN_> desc_{};
+    int local_rows_ = 0, local_cols_ = 0;
+    std::vector<int> row_starts_, col_starts_;
     std::vector<T> dense_;
     TileMap tiles_;
     ddla::vector<T> device_dense_;
@@ -500,7 +550,7 @@ struct MatrixAccess {
         m.uplo_ = uplo;
     }
     static Matrix<T> copy_to(const Matrix<T>& src, Grid grid) {
-        Matrix<T> dst(grid, src.format(), src.rows(), src.cols(), src.structure(), src.uplo());
+        Matrix<T> dst(grid, src.storage(), src.partition(), src.rows(), src.cols(), src.structure(), src.uplo());
         if (src.format() == Format::Dense)
             dst.transfer(dst.dense_data(), src.dense_data(), src.dense_size());
         else
@@ -517,7 +567,7 @@ struct MatrixAccess {
             m.tiles_.erase(m.key(i, j));
     }
     static RI::Tensor<T>& ensure(Matrix<T>& matrix, int row, int col) {
-        if (matrix.format_ == Format::Dense || !matrix.stored_side(row, col))
+        if (matrix.storage_ == Storage::Dense || !matrix.stored_side(row, col))
             throw std::logic_error("Tile accumulation requires a stored sparse output block");
         matrix.require_owner(row, col);
         const auto key = matrix.key(row, col);

@@ -71,8 +71,8 @@ void verify(const Matrix<T>& a, Value expected, Pattern present, const std::stri
             if (!a.has_local(row,col)) continue;
             owners[row*ncols + col] = 1;
             auto tile = a.local_tile(row,col);
-            const int pr = a.format() == Format::AtomPair ? a.rows().width(row) : a.rows().fixed_size();
-            const int pc = a.format() == Format::AtomPair ? a.cols().width(col) : a.cols().fixed_size();
+            const int pr = a.partition() == gdla::Partition::AtomPair ? a.rows().width(row) : a.rows().fixed_size();
+            const int pc = a.partition() == gdla::Partition::AtomPair ? a.cols().width(col) : a.cols().fixed_size();
             require(tile.shape.size() == 2 && tile.shape[0] == std::size_t(pr) &&
                     tile.shape[1] == std::size_t(pc) && tile.data->size() == std::size_t(pr)*pc,
                     name + " physical allocation");
@@ -228,6 +228,43 @@ void structured(const Grid& grid) {
     }
 }
 
+void dense_pairs(const Grid& grid) {
+    using gdla::Storage;
+    using gdla::Partition;
+    using T = std::complex<double>;
+    const auto x = Axis::atom({2,1,3}, {-8,7,4});
+    const auto y = Axis::atom({1,3,2}, {9,-4,5});
+    const auto f = [](int i, int j){ return sample<T>(2,i,j); };
+    const auto g = [](int i, int j){ return sample<T>(4,i,j); };
+    for (auto right : {Storage::Dense, Storage::Tiled}) {
+        Matrix<T> a(grid, Storage::Dense, Partition::AtomPair, x, y);
+        Matrix<T> b(grid, right, Partition::AtomPair, x, y);
+        require(!a.has_descriptor(), "irregular dense descriptor");
+        bool rejected = false;
+        try { (void)a.descriptor(); } catch (const std::logic_error&) { rejected = true; }
+        require(rejected, "irregular descriptor access");
+        fill(a,f,all_tiles); fill(b,g,all_tiles);
+        auto c = gdla::multiply('C','N',T(1),a,b);
+        require(c.storage() == right && c.partition() == Partition::AtomPair, "dense pair result layout");
+        auto ref = [&](int i,int j){ return dot<T>('C','N',i,j,x.size(),f,g); };
+        verify(c,ref,all_tiles,"irregular dense atom pairs");
+        Matrix<T> out(grid, Storage::Dense, Partition::AtomPair, y, y);
+        fill(out,g,all_tiles);
+        gdla::pgemmt(Uplo::Upper,'C','N',T(1),a,b,T(2),out);
+        verify(out,[&](int i,int j){ return i <= j ? ref(i,j) + T(2)*g(i,j) : g(i,j); },
+               all_tiles,"dense atom-pair triangle");
+    }
+    auto regular = Axis::atom({3,3,2}, {-7,11,3});
+    for (auto partition : {Partition::Fixed,Partition::AtomPair}) {
+        Matrix<T> a(grid,Storage::Dense,partition,regular,regular);
+        require(a.has_descriptor() && a.partition() == partition, "regular dense dispatch");
+        fill(a,f,all_tiles);
+        auto c = gdla::multiply('N','N',T(1),a,a);
+        verify(c,[&](int i,int j){ return dot<T>('N','N',i,j,regular.size(),f,f); },
+               all_tiles,"regular dense pair product");
+    }
+}
+
 void caller_storage(const Grid& grid) {
     const auto axis = Axis::fixed(2, 2);
     const bool owner = grid.rank() == grid.rank_at(0, 0);
@@ -307,6 +344,7 @@ int main(int argc, char** argv) {
             formats<double>(grid);
             formats<std::complex<float>>(grid);
             formats<std::complex<double>>(grid);
+            dense_pairs(grid);
             caller_storage(grid);
             variable_axes(grid);
             sparse_fill(grid);

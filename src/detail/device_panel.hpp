@@ -50,7 +50,7 @@ template <class T> void pack_device_tile(const Matrix<T> &a, const PanelTile &ti
     const int i = tile.row, j = tile.col;
     const int nr = a.rows().width(i), nc = a.cols().width(j);
     const int rows = tile.transpose ? nc : nr, cols = tile.transpose ? nr : nc;
-    const int ld = dense ? a.descriptor()[ddla::DDLA_LLD_] : a.physical_cols(j);
+    const int ld = dense ? a.leading_dimension() : a.physical_cols(j);
     const T *src = dense ? a.dense_data() + a.local_dense_offset(i, j) : a.tile_data(i, j);
     const auto h = a.grid().handle();
     if (tile.rows != rows || tile.cols != cols)
