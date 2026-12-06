@@ -2,14 +2,21 @@
 #pragma once
 #include "Pair2D_Contraction.h"
 #include <ddla/ddla.h>
+#include <memory>
 
 namespace gdla::contractions::detail::Pair2D {
 Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &positive,
                      const Map &negative);
 void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                      const Map &g, Map &sigma);
+struct DenseFixedCoefficients;
+using DenseFixedCache = std::shared_ptr<DenseFixedCoefficients>;
+
 // Returns false before touching sigma if the data require the general block-cyclic route.
 bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                      const Map &c, const Map &w, const Map &g, Map &sigma,
                                      ddla::DdlaHandle_t queue);
+bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                     const Map &c, const Map &w, const Map &g, Map &sigma,
+                                     ddla::DdlaHandle_t queue, DenseFixedCache *cache);
 } // namespace gdla::contractions::detail::Pair2D

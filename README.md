@@ -89,6 +89,11 @@ atom-pair tables, the dense route uses fixed-size `gdla::Matrix` operands
 for the C·G product. For each contracted partner atom it batches the W
 product over left centers, repacks its intermediate on the device, and
 batches the final C product over right centers in groups of up to 16.
+The first eligible call after `set_Cs` uploads the selected C field. Later
+calls with the same C suffix reuse its device tiles for CG, the fixed-partner
+contraction and the H11, HC, Y and CT panels. Replacing or freeing that C
+suffix releases its device copy. Resetting the process grid releases all
+copies. Changes to W or G preserve the C cache.
 Other bases, incomplete pair tables and distributed runs use the general
 block-cyclic contraction at the requested block size.
 

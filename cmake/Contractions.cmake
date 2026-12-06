@@ -12,6 +12,22 @@ if(BUILD_TESTING)
             gdla_add_la_test(public_dense_fixed gpu ${np})
         endif()
     endforeach()
+    set(cache_test_backends cpu)
+    if(GDLA_TEST_GPU)
+        list(APPEND cache_test_backends gpu)
+    endif()
+    foreach(backend IN LISTS cache_test_backends)
+        set(device_arg)
+        if(backend STREQUAL "gpu")
+            set(device_arg --gpu)
+        endif()
+        add_test(NAME dense_fixed_cache_${backend}_1
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 1
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_public_dense_fixed_test>
+                    ${MPIEXEC_POSTFLAGS} ${device_arg} --cache-lifecycle)
+        set_tests_properties(dense_fixed_cache_${backend}_1 PROPERTIES TIMEOUT 300
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+    endforeach()
     # The independent legacy GW and RPA reference needs LibComm, cereal and OpenMP.
     if(NOT LIBCOMM_INCLUDE_DIR OR NOT CEREAL_INCLUDE_DIR)
         message(FATAL_ERROR "Contraction tests require LIBCOMM_INCLUDE_DIR and CEREAL_INCLUDE_DIR")

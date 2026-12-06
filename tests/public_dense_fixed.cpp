@@ -12,6 +12,102 @@ using Positions = std::map<int,GW::Position>;
 const std::array<GW::Position,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
 const std::array<std::string,3> fields{"c","w","g"};
 
+void compare_output(const Basis& ao, const Native& actual, const Native& baseline,
+                    int rank, int ranks, bool zero = false) {
+    int dimensions[2]{};
+    MPI_Dims_create(ranks,2,dimensions);
+    size_t expected = 0, count = 0;
+    for (const auto& row : actual) count += row.second.size();
+    for (const auto& row : baseline) {
+        const auto i = std::distance(ao.begin(),ao.find(row.first));
+        for (const auto& [key,t] : row.second) {
+            const auto j = std::distance(ao.begin(),ao.find(key.first));
+            if ((i%dimensions[0])*dimensions[1]+j%dimensions[1] != rank) continue;
+            const auto words = t.shape.get_shape_all();
+            if (std::all_of(t.ptr(),t.ptr()+words,[](double v){return v==0;})) continue;
+            ++expected;
+            const auto& value = actual.at(row.first).at(key);
+            if (value.shape.size()!=2 || t.shape[0]!=value.shape[0] || t.shape[1]!=value.shape[1])
+                throw std::runtime_error("Wrong output shape");
+            for (size_t k=0; k<words; ++k) {
+                const double ref=t.ptr()[k], v=value.ptr()[k];
+                if (!std::isfinite(v) || std::abs(ref-v) > 1e-11 + 1e-10*std::abs(ref))
+                    throw std::runtime_error("Public dense Sigma differs from CPU atom pairs");
+            }
+        }
+    }
+    if (count != expected || (zero && count)) throw std::runtime_error("Wrong output keys");
+}
+
+Native scaled(const Native& source, double factor) {
+    Native result;
+    for (const auto& row : source) {
+        for (const auto& [key, tensor] : row.second) {
+            auto copy = tensor.copy();
+            *copy.data *= factor;
+            result[row.first][key] = std::move(copy);
+        }
+    }
+    return result;
+}
+
+void check_lifecycle(GW& actual, GW& baseline, const Basis& ao, const Positions& positions,
+                     const Native& c, const Native& w, const Native& g, int rank, int ranks) {
+    const Native empty;
+    auto calculate = [&](const char* step, const char* suffix) {
+        if (!rank) std::fprintf(stderr, "PUBLIC_FIXED_LIFECYCLE_CASE %s\n", step);
+        const std::array<std::string,3> keys{suffix, fields[1], fields[2]};
+        baseline.cal_Sigmas(keys);
+        actual.cal_Sigmas(keys);
+        compare_output(ao, actual.Sigmas, baseline.Sigmas, rank, ranks);
+        if (!rank) std::fprintf(stderr, "PUBLIC_FIXED_LIFECYCLE_OK %s\n", step);
+    };
+    auto set_c = [&](const char* suffix, double factor) {
+        const auto next = scaled(c, factor);
+        baseline.set_Cs(next, 0, suffix);
+        actual.set_Cs(rank == 0 ? next : empty, 0, suffix);
+    };
+    auto require_missing_c = [&](const char* suffix) {
+        try {
+            actual.cal_Sigmas({suffix, fields[1], fields[2]});
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("Freed or reset C remained available");
+    };
+
+    calculate("first", "c");
+    const auto next_g = scaled(g, -2.0);
+    baseline.set_Gs(next_g, 0, fields[2]);
+    actual.set_Gs(rank == 0 ? next_g : empty, 0, fields[2]);
+    calculate("changed_g", "c");
+    const auto next_w = scaled(w, 0.5);
+    baseline.set_Ws(next_w, 0, fields[1]);
+    actual.set_Ws(rank == 0 ? next_w : empty, 0, fields[1]);
+    calculate("changed_w", "c");
+
+    set_c("other", 2.0);
+    calculate("secondary", "other");
+    calculate("switch_back", "c");
+    set_c("c", 3.0);
+    calculate("replaced", "c");
+    actual.free_Cs("c");
+    baseline.free_Cs("c");
+    require_missing_c("c");
+    calculate("surviving_suffix", "other");
+    set_c("c", 4.0);
+    calculate("republished", "c");
+
+    actual.set_parallel(MPI_COMM_WORLD, positions, lattice, {1,1,1});
+    baseline.set_parallel(MPI_COMM_SELF, positions, lattice, {1,1,1});
+    baseline.set_Ws(w, 0, fields[1]); baseline.set_Gs(g, 0, fields[2]);
+    actual.set_Ws(rank == 0 ? w : empty, 0, fields[1]);
+    actual.set_Gs(rank == 0 ? g : empty, 0, fields[2]);
+    require_missing_c("other");
+    set_c("other", 5.0);
+    calculate("reset", "other");
+}
+
 void check_case(const std::string& name, bool gpu, int rank, int ranks) {
     const bool mixed = name == "mixed";
     const bool zero = name == "zero_result";
@@ -48,7 +144,6 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks) {
     baseline.use_atom_pairs(ao,aux);
     baseline.set_parallel(MPI_COMM_SELF,positions,lattice,{1,1,1});
     baseline.set_Cs(c,0,fields[0]); baseline.set_Ws(w,0,fields[1]); baseline.set_Gs(g,0,fields[2]);
-    baseline.cal_Sigmas(fields);
 
     actual.use_dense_blocks(ao,aux,64);
     actual.use_gpu(gpu);
@@ -58,35 +153,18 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks) {
     actual.set_Cs(rank==0 ? c : empty,0,fields[0]);
     actual.set_Ws(rank==0 ? w : empty,0,fields[1]);
     actual.set_Gs(rank==0 ? g : empty,0,fields[2]);
+    if (name == "lifecycle") {
+        check_lifecycle(actual, baseline, ao, positions, c, w, g, rank, ranks);
+        return;
+    }
+    baseline.cal_Sigmas(fields);
     // The dense setter takes a snapshot. Caller-side mutations after the
     // reference run must not affect the stored coefficients.
     c.begin()->second.begin()->second.ptr()[0] += 1;
     if (!rank) std::fprintf(stderr,"PUBLIC_FIXED_CASE %s\n",name.c_str());
     actual.cal_Sigmas(fields);
 
-    int dimensions[2]{};
-    MPI_Dims_create(ranks,2,dimensions);
-    size_t expected = 0, count = 0;
-    for (const auto& row : actual.Sigmas) count += row.second.size();
-    for (const auto& row : baseline.Sigmas) {
-        const auto i = std::distance(ao.begin(),ao.find(row.first));
-        for (const auto& [key,t] : row.second) {
-            const auto j = std::distance(ao.begin(),ao.find(key.first));
-            if ((i%dimensions[0])*dimensions[1]+j%dimensions[1] != rank) continue;
-            const auto words = t.shape.get_shape_all();
-            if (std::all_of(t.ptr(),t.ptr()+words,[](double v){return v==0;})) continue;
-            ++expected;
-            const auto& value = actual.Sigmas.at(row.first).at(key);
-            if (value.shape.size()!=2 || t.shape[0]!=value.shape[0] || t.shape[1]!=value.shape[1])
-                throw std::runtime_error("Wrong output shape");
-            for (size_t k=0; k<words; ++k) {
-                const double ref=t.ptr()[k], v=value.ptr()[k];
-                if (!std::isfinite(v) || std::abs(ref-v) > 1e-11 + 1e-10*std::abs(ref))
-                    throw std::runtime_error("Public dense Sigma differs from CPU atom pairs");
-            }
-        }
-    }
-    if (count != expected || (zero && count)) throw std::runtime_error("Wrong output keys");
+    compare_output(ao, actual.Sigmas, baseline.Sigmas, rank, ranks, zero);
     if (!rank) std::fprintf(stderr,"PUBLIC_FIXED_OK %s\n",name.c_str());
 }
 } // namespace
@@ -97,8 +175,15 @@ int main(int argc,char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD,&rank);
     MPI_Comm_size(MPI_COMM_WORLD,&ranks);
     try {
-        const bool gpu=argc==2 && std::string(argv[1])=="--gpu";
-        for (auto name : {"full","sparse","mixed","zero_result"}) check_case(name,gpu,rank,ranks);
+        bool gpu = false, lifecycle = false;
+        for (int arg = 1; arg < argc; ++arg) {
+            const std::string flag = argv[arg];
+            if (flag == "--gpu") gpu = true;
+            else if (flag == "--cache-lifecycle") lifecycle = true;
+            else throw std::invalid_argument("Unknown test argument " + flag);
+        }
+        if (lifecycle) check_case("lifecycle", gpu, rank, ranks);
+        else for (auto name : {"full","sparse","mixed","zero_result"}) check_case(name,gpu,rank,ranks);
     } catch (const std::exception& e) {
         std::fprintf(stderr,"rank %d: %s\n",rank,e.what());
         MPI_Abort(MPI_COMM_WORLD,1);

@@ -95,6 +95,9 @@ public:
         if (periodic_) return periodic_->set_Cs(in,threshold,suffix);
         if (!uses_dense_blocks()) return GW_AtomPair::set_Cs(in, threshold, suffix);
         set_field("Cs_", 'C', suffix, in, threshold);
+#if DDLA_HAS_GPU
+        if (block_gpu_) block_gpu_->coefficients.erase(suffix);
+#endif
     }
     void set_Ws(const Native &in, double threshold, const std::string &suffix = "") {
         if (periodic_) return periodic_->set_Ws(in,threshold,suffix);
@@ -116,6 +119,7 @@ public:
         inputs_.erase("Cs_" + suffix);
 #if DDLA_HAS_GPU
         if (block_gpu_) {
+            block_gpu_->coefficients.erase(suffix);
             block_gpu_->workspace.reset();
             block_gpu_->batches.reset();
         }
@@ -157,8 +161,13 @@ public:
             auto& workspace = block_gpu_->workspace;
             if (!workspace) workspace.emplace(block_gpu_->context.queue());
             if (!block_gpu_->batches) block_gpu_->batches.emplace(block_gpu_->context.queue());
+            Pair2D::DenseFixedCache* coefficients = nullptr;
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+            if (grid_->size() == 1)
+                coefficients = &block_gpu_->coefficients[suffix[0]];
+#endif
             Block2D::detail::contract_owned_gpu(*grid_, ao_, aux_, *axes_, *layout_,
-                                               c->second, w->second, g->second, out, *workspace, *block_gpu_->batches);
+                                               c->second, w->second, g->second, out, *workspace, *block_gpu_->batches, coefficients);
         }
 #endif
         else {
@@ -181,6 +190,8 @@ private:
         GPU_Backend::Context context;
         std::optional<BlockCyclic::detail::GPUSummaWorkspace> workspace;
         std::optional<Loop3::detail::GPUAtomPairBatches> batches;
+        // Entries belong to the current grid and are destroyed before its queue.
+        std::map<std::string,Pair2D::DenseFixedCache> coefficients;
     };
     std::unique_ptr<BlockGPU> block_gpu_;
 #endif
