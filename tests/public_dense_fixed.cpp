@@ -1,0 +1,108 @@
+// Public Gamma dense/fixed dispatch, including missing pairs and zero-output delivery.
+#include <gdla/contractions.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using namespace gdla::contractions;
+using Positions = std::map<int,GW::Position>;
+const std::array<GW::Position,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
+const std::array<std::string,3> fields{"c","w","g"};
+
+void check_case(const std::string& name, bool gpu, int rank, int ranks) {
+    const bool mixed = name == "mixed";
+    const bool zero = name == "zero_result";
+    const Basis ao{{2,13},{7,mixed ? 4u : 13u},{11,13}};
+    const Basis aux{{2,61},{7,mixed ? 3u : 61u},{11,61}};
+    Native c, w, g;
+    Positions positions;
+    auto tile = [&](RI::Shape_Vector shape, int seed) {
+        RI::Tensor<double> result(shape);
+        for (size_t k=0; k<shape.get_shape_all(); ++k)
+            result.ptr()[k] = zero ? 0.0 : (int((k * 17 + seed) % 53) - 26) * 0.001;
+        return result;
+    };
+    for (auto [a,m] : ao) {
+        positions[a] = {0.01*a,0,0};
+        for (auto [b,n] : ao) {
+            const std::pair<int,Cell> key{b,Cell{}};
+            auto cc = tile({aux.at(a),m,n}, 2*a+b);
+            auto ww = tile({aux.at(a),aux.at(b)}, 3*a+b);
+            auto gg = tile({m,n}, a+4*b);
+            if (zero) {
+                // Every key survives screening. Both coefficient orbitals are 1,
+                // but G acts only on orbital 0, giving an exactly zero Sigma.
+                cc.ptr()[n+1] = 1;
+                ww.ptr()[0] = 1;
+                gg.ptr()[0] = 1;
+            }
+            if (name != "sparse" || a != 7 || b != 2) c[a][key] = std::move(cc);
+            w[a][key] = std::move(ww);
+            g[a][key] = std::move(gg);
+        }
+    }
+    GW baseline, actual;
+    baseline.use_atom_pairs(ao,aux);
+    baseline.set_parallel(MPI_COMM_SELF,positions,lattice,{1,1,1});
+    baseline.set_Cs(c,0,fields[0]); baseline.set_Ws(w,0,fields[1]); baseline.set_Gs(g,0,fields[2]);
+    baseline.cal_Sigmas(fields);
+
+    actual.use_dense_blocks(ao,aux,64);
+    actual.use_gpu(gpu);
+    actual.set_parallel(MPI_COMM_WORLD,positions,lattice,{1,1,1});
+    if (!actual.uses_dense_blocks()) throw std::runtime_error("Missing public dense layout");
+    const Native empty;
+    actual.set_Cs(rank==0 ? c : empty,0,fields[0]);
+    actual.set_Ws(rank==0 ? w : empty,0,fields[1]);
+    actual.set_Gs(rank==0 ? g : empty,0,fields[2]);
+    // The dense setter takes a snapshot. Caller-side mutations after the
+    // reference run must not affect the stored coefficients.
+    c.begin()->second.begin()->second.ptr()[0] += 1;
+    if (!rank) std::fprintf(stderr,"PUBLIC_FIXED_CASE %s\n",name.c_str());
+    actual.cal_Sigmas(fields);
+
+    int dimensions[2]{};
+    MPI_Dims_create(ranks,2,dimensions);
+    size_t expected = 0, count = 0;
+    for (const auto& row : actual.Sigmas) count += row.second.size();
+    for (const auto& row : baseline.Sigmas) {
+        const auto i = std::distance(ao.begin(),ao.find(row.first));
+        for (const auto& [key,t] : row.second) {
+            const auto j = std::distance(ao.begin(),ao.find(key.first));
+            if ((i%dimensions[0])*dimensions[1]+j%dimensions[1] != rank) continue;
+            const auto words = t.shape.get_shape_all();
+            if (std::all_of(t.ptr(),t.ptr()+words,[](double v){return v==0;})) continue;
+            ++expected;
+            const auto& value = actual.Sigmas.at(row.first).at(key);
+            if (value.shape.size()!=2 || t.shape[0]!=value.shape[0] || t.shape[1]!=value.shape[1])
+                throw std::runtime_error("Wrong output shape");
+            for (size_t k=0; k<words; ++k) {
+                const double ref=t.ptr()[k], v=value.ptr()[k];
+                if (!std::isfinite(v) || std::abs(ref-v) > 1e-11 + 1e-10*std::abs(ref))
+                    throw std::runtime_error("Public dense Sigma differs from CPU atom pairs");
+            }
+        }
+    }
+    if (count != expected || (zero && count)) throw std::runtime_error("Wrong output keys");
+    if (!rank) std::fprintf(stderr,"PUBLIC_FIXED_OK %s\n",name.c_str());
+}
+} // namespace
+
+int main(int argc,char** argv) {
+    MPI_Init(&argc,&argv);
+    int rank,ranks;
+    MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+    MPI_Comm_size(MPI_COMM_WORLD,&ranks);
+    try {
+        const bool gpu=argc==2 && std::string(argv[1])=="--gpu";
+        for (auto name : {"full","sparse","mixed","zero_result"}) check_case(name,gpu,rank,ranks);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr,"rank %d: %s\n",rank,e.what());
+        MPI_Abort(MPI_COMM_WORLD,1);
+        return 1;
+    }
+    return MPI_Finalize();
+}

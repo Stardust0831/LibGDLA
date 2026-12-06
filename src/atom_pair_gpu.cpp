@@ -1,7 +1,9 @@
 // Adapted from LibRI. See licenses/LibRI-NOTICE.md.
 // Device implementation for the real, period-one atom-pair CWCG path.
 #include <gdla/contractions/detail/AtomPair_Device.h>
+#include <gdla/pgemm.hpp>
 #include "detail/atom_pair_gpu_api.hpp"
+#include "detail/dense22_cuda.cuh"
 #ifdef GDLA_ENABLE_RCCL
 #include "detail/rccl_panels.hpp"
 #endif
@@ -9,10 +11,13 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <string_view>
@@ -633,27 +638,30 @@ class WeightedBatch {
     }
 };
 
+void both_centers(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &reversed_c,
+                  const Panel &weight, const Field &x, Field &result, Engine &engine) {
+    const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
+    Panel left, right;
+    for (int j : grid.atoms()) {
+        left.share(grid, x, j, Scope::Row);
+        right.share(grid, reversed_c, j, Scope::Column, true);
+        WeightedBatch batch(engine, Weight::BothCenters);
+        const int q = ao.at(j);
+        cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
+            auto *l = left.at(x), *r = right.at(y), *wptr = weight.at(id);
+            if (!l || !r || !wptr)
+                return;
+            int u = rows[x].auxiliaries, v = cols[y].auxiliaries, p = rows[x].orbitals,
+                s = cols[y].orbitals;
+            batch.push({u, v, p, s, q, l, r, wptr, result.output(id), size_t(v) * p * q});
+        });
+        batch.flush();
+    }
+}
+
 void weighted_x(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &reversed_c, const Map &w, const Map &g,
                 const Panel &weight, const Field &x, Field &result, Field &h, Engine &engine) {
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
-    {
-        Panel left, right;
-        for (int j : grid.atoms()) {
-            left.share(grid, x, j, Scope::Row);
-            right.share(grid, reversed_c, j, Scope::Column, true);
-            WeightedBatch batch(engine, Weight::BothCenters);
-            const int q = ao.at(j);
-            cells(grid, [&](size_t id, size_t x, size_t y, int, int) {
-                auto *l = left.at(x), *r = right.at(y), *wptr = weight.at(id);
-                if (!l || !r || !wptr)
-                    return;
-                int u = rows[x].auxiliaries, v = cols[y].auxiliaries, p = rows[x].orbitals,
-                    s = cols[y].orbitals;
-                batch.push({u, v, p, s, q, l, r, wptr, result.output(id), size_t(v) * p * q});
-            });
-            batch.flush();
-        }
-    }
     {
         WeightedBatch batch(engine, Weight::RightPartner);
         cells(grid, [&](size_t id, size_t, size_t, int a, int b) {
@@ -697,6 +705,147 @@ void weighted_y(const Grid &grid, const Sizes &ao, const Sizes &aux, const Panel
     });
     batch.flush();
 }
+bool experiment_flag(const char *name) {
+    const char *value = std::getenv(name);
+    return value && std::string_view(value) == "1";
+}
+
+bool supports_dense_fixed(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                          const Map &c, const Map &w, const Map &g) {
+    const auto &atoms = grid.atoms();
+    const size_t n = atoms.size();
+    if (grid.nrows() != 1 || grid.ncols() != 1 || n == 0 || n > 128 ||
+        c.size() != n*n || w.size() != n*n || g.size() != n*n)
+        return false;
+    for (int a : atoms)
+        if (ao.at(a) != dense22::ao || aux.at(a) != dense22::aux)
+            return false;
+    // After check_field validates ownership and shapes, n*n entries guarantee
+    // that each pair is present, including explicitly stored zero tensors.
+    return true;
+}
+
+int dense22_panel(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                  const Map &c, const Map &w, const Map &g) {
+    const char *value = std::getenv("GDLA_DENSE22_PANEL");
+    if (!value || *value == '\0' || std::string_view(value) == "0") return 0;
+    char *end = nullptr;
+    const long width = std::strtol(value, &end, 10);
+    if (*end || width <= 0 || width > 128)
+        throw std::invalid_argument("GDLA_DENSE22_PANEL must be in [0,128]");
+    if (!supports_dense_fixed(grid, ao, aux, c, w, g)) return 0;
+    return std::min(static_cast<int>(grid.atoms().size()), static_cast<int>(width));
+}
+
+// Tile source/target offsets for [A,B,row,col] versus [(A,row),(B,col)].
+// The C128 guard keeps both products and linear indices within signed int.
+template<bool ToDense>
+__global__ void rearrange_atom_tiles(const double *src, double *dst, int n, int rows, int cols,
+                                     int leading_dimension) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= n*n*rows*cols) return;
+    const int col = index % cols;
+    const int row = index / cols % rows;
+    const int tile = index / (cols*rows);
+    const int dense = (tile / n * rows + row) * leading_dimension + (tile % n) * cols + col;
+    if constexpr (ToDense) dst[dense] = src[index];
+    else dst[index] = src[dense];
+}
+
+double *full_output(const Grid &grid, Field &field) {
+    const size_t count = grid.atoms().size() * grid.atoms().size();
+    for (size_t slot = 0; slot < count; ++slot) field.output(slot);
+    return field.output(0);
+}
+
+void dense_x(const Grid &grid, const Map &c, const Map &g, Panel &c_tiles, Field &x, Engine &engine,
+             ddla::DdlaHandle_t queue) {
+    const int n = static_cast<int>(grid.atoms().size()), ao = dense22::ao, compound = ao * dense22::aux;
+    const int orbitals = n*ao, fused = n*compound;
+    const int g_words = orbitals*orbitals, c_words = fused*orbitals;
+    c_tiles.set(local_weights(grid, c));
+    std::vector<double>().swap(c_tiles.host);
+    Panel g_tiles;
+    g_tiles.set(local_weights(grid, g));
+    auto pack = [&](double *ct, int ldc, double *gt, int ldg, dense22::Stream stream) {
+        rearrange_atom_tiles<true><<<(c_words+255)/256,256,0,stream>>>(c_tiles.base, ct, n, compound, ao, ldc);
+        check(GPU_RUNTIME(GetLastError)());
+        rearrange_atom_tiles<true><<<(g_words+255)/256,256,0,stream>>>(g_tiles.base, gt, n, ao, ao, ldg);
+        check(GPU_RUNTIME(GetLastError)());
+    };
+    auto unpack = [&](const double *xt, int ldx, dense22::Stream stream) {
+        rearrange_atom_tiles<false><<<(c_words+255)/256,256,0,stream>>>(xt, full_output(grid, x), n, compound, ao, ldx);
+        check(GPU_RUNTIME(GetLastError)());
+    };
+    // Row-major X = C G is column-major X^T = G^T C^T. The fixed axes
+    // preserve physical atom order while keeping q contiguous for the pack.
+    if (queue) {
+        const auto orbital_axis = gdla::Axis::fixed(orbitals, ao, grid.atoms());
+        const auto fused_axis = gdla::Axis::fixed(fused, compound, grid.atoms());
+        gdla::Matrix<double> ct(queue, Storage::Dense, Partition::Fixed, orbital_axis, fused_axis);
+        gdla::Matrix<double> gt(queue, Storage::Dense, Partition::Fixed, orbital_axis, orbital_axis);
+        gdla::Matrix<double> xt(queue, Storage::Dense, Partition::Fixed, orbital_axis, fused_axis);
+        const auto stream = static_cast<dense22::Stream>(ddla::ddlaGetStream(queue));
+        // Panel uploads and the destination Field use the runtime default stream.
+        if (stream) check(GPU_RUNTIME(StreamSynchronize)(nullptr));
+        pack(ct.dense_data(), ct.leading_dimension(), gt.dense_data(), gt.leading_dimension(), stream);
+        gdla::pgemm('N', 'N', 1.0, gt, ct, 0.0, xt);
+        unpack(xt.dense_data(), xt.leading_dimension(), stream);
+        if (stream) ddla::DDLA_CHECK(ddla::ddlaSynchronize(queue));
+        return;
+    }
+    Buffer<double> ct, gt, xt;
+    ct.reserve(c_words);
+    gt.reserve(g_words);
+    xt.reserve(c_words);
+    pack(ct.ptr(), orbitals, gt.ptr(), orbitals, nullptr);
+    const double one = 1.0, zero = 0.0;
+    blas(GPU_BLAS(Dgemm)(engine.handle, gpu::no_transpose, gpu::no_transpose, orbitals, fused, orbitals,
+                         &one, gt.ptr(), orbitals, ct.ptr(), orbitals, &zero, xt.ptr(), orbitals));
+    unpack(xt.ptr(), orbitals, nullptr);
+}
+
+void dense_both_centers(const Grid &grid, int width, const Map &reversed_c, const Panel &weight,
+                        const Panel &c_tiles, const Field &x, Field &out, Engine &engine,
+                        ddla::DdlaHandle_t queue) {
+    const auto &atoms = grid.atoms();
+    const int n = static_cast<int>(atoms.size());
+    // The packed W[B,v ; A,u] remains on this device across all J and B panels.
+    std::optional<gdla::Matrix<double>> wt;
+    const bool separate_stream = queue && ddla::ddlaGetStream(queue);
+    if (queue) {
+        const auto axis = gdla::Axis::fixed(n * dense22::aux, dense22::aux, atoms);
+        wt.emplace(queue, Storage::Dense, Partition::Fixed, axis, axis);
+        if (separate_stream) ddla::DDLA_CHECK(ddla::ddlaSynchronize(queue));
+    }
+    dense22::Plan plan(engine.handle, n, width, weight.base, wt ? wt->dense_data() : nullptr,
+                       wt ? wt->leading_dimension() : n * dense22::aux);
+    Panel right;
+    for (size_t j = 0; j < atoms.size(); ++j) {
+        if (c_tiles.base)
+            plan.add_raw_partner(static_cast<int>(j), x.at(0), c_tiles.base);
+        else {
+            right.share(grid, reversed_c, atoms[j], Scope::Column, true);
+            plan.add_partner(static_cast<int>(j), x.at(0), right.base);
+        }
+    }
+    plan.finish(full_output(grid, out));
+    if (separate_stream) check(GPU_RUNTIME(StreamSynchronize)(nullptr));
+}
+
+using StageClock = std::chrono::steady_clock;
+template<class Stage> double stage_ms(bool profile, Stage work) {
+    if (!profile) {
+        work();
+        return 0.0;
+    }
+    check(GPU_RUNTIME(DeviceSynchronize)());
+    const auto start = StageClock::now();
+    work();
+    check(GPU_RUNTIME(DeviceSynchronize)());
+    return std::chrono::duration<double, std::milli>(StageClock::now()-start).count();
+}
+
 // A rank-local device failure can occur between grid.panel collectives.
 // Peers may already be blocked inside the next panel, so a new allreduce here
 // cannot reliably propagate the error. Report the failing rank and terminate
@@ -724,7 +873,7 @@ template <class Work> auto run_sweep(const Grid &grid, const char *stage, Work w
 }
 
 void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
-                   const Map &g, Map &sigma) {
+                   const Map &g, Map &sigma, int width, bool use_dense_x, ddla::DdlaHandle_t queue) {
 #ifdef GDLA_ENABLE_RCCL
     rccl_panels::Communicators collectives(grid);
 #endif
@@ -738,7 +887,22 @@ void contract_impl(const Grid &grid, const Sizes &ao, const Sizes &aux, const Ma
         Field h(grid, [&](int a, int b) { return Shape_Vector{ao.at(a), aux.at(b), ao.at(b)}; });
         {
             Field x(grid, [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; });
-            multiply(grid, ao, aux, c, g, Product::X, x, engine);
+            const bool profile = experiment_flag("GDLA_DENSE22_PROFILE");
+            if (experiment_flag("GDLA_DENSE22_AUDIT"))
+                std::fprintf(stderr, "GDLA_DENSE22_ROUTE panel=%d dense_x=%d dense_fixed=%d\n",
+                             width, int(use_dense_x), int(queue != nullptr));
+            Panel c_tiles;
+            const double x_ms = stage_ms(profile, [&] {
+                if (use_dense_x) dense_x(grid, c, g, c_tiles, x, engine, queue);
+                else multiply(grid, ao, aux, c, g, Product::X, x, engine);
+            });
+            const double term22_ms = stage_ms(profile, [&] {
+                if (width) dense_both_centers(grid, width, reversed_c, weight, c_tiles, x, out, engine, queue);
+                else both_centers(grid, ao, aux, reversed_c, weight, x, out, engine);
+            });
+            if (profile)
+                std::fprintf(stderr, "GDLA_DENSE22_STAGE panel=%d dense_x=%d x_ms=%.3f term22_ms=%.3f\n",
+                             width, int(use_dense_x), x_ms, term22_ms);
             weighted_x(grid, ao, aux, reversed_c, w, g, weight, x, out, h, engine);
         }
         multiply(grid, ao, aux, h, c, Product::HC, out, engine);
@@ -763,7 +927,24 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
     detail::check_field(grid, c, ao, aux, 'C');
     detail::check_field(grid, w, ao, aux, 'W');
     detail::check_field(grid, g, ao, aux, 'G');
-    run_sweep(grid, "atom-pair contraction", [&] { contract_impl(grid, ao, aux, c, w, g, sigma); });
+    const int width = dense22_panel(grid, ao, aux, c, w, g);
+    const bool use_dense_x = width && experiment_flag("GDLA_DENSE22_X");
+    run_sweep(grid, "atom-pair contraction", [&] {
+        contract_impl(grid, ao, aux, c, w, g, sigma, width, use_dense_x, nullptr);
+    });
+}
+
+bool try_contract_dense_fixed_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c,
+                                     const Map &w, const Map &g, Map &sigma, ddla::DdlaHandle_t queue) {
+    if (!queue || ddla::ddlaGetBackend(queue) != ddla::DdlaBackend::GPU ||
+        ddla::ddlaGetSize(queue) != 1 || !supports_dense_fixed(grid, ao, aux, c, w, g))
+        return false;
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, w, ao, aux, 'W');
+    detail::check_field(grid, g, ao, aux, 'G');
+    const int width = std::min(16, static_cast<int>(grid.atoms().size()));
+    contract_impl(grid, ao, aux, c, w, g, sigma, width, true, queue);
+    return true;
 }
 namespace {
 void chi0_cross(const Grid &grid, const Sizes &ao, const Sizes &aux, const Field &x, const Field &y,

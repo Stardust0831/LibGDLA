@@ -5,6 +5,9 @@
 #include "BlockCyclic_Matrix.h"
 #include "Pair2D_Contraction.h"
 #include "Pair2D_Contraction_GPU.h"
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+#include "AtomPair_Device.h"
+#endif
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -293,6 +296,20 @@ inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& a
                                const Map& c, const Map& w, const Map& g, Map& sigma,
                                BlockCyclic::detail::GPUSummaWorkspace& workspace,
                                Pair2D::GPUAtomPairBatches& batches) {
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+    if (Pair2D::try_contract_dense_fixed_device(grid, ao, aux, c, w, g, sigma, workspace.queue())) {
+        // Match to_pairs() at the public result boundary when a whole
+        // orbital block cancels. Input and intermediate blocks stay dense.
+        for (auto it = sigma.begin(); it != sigma.end();) {
+            const auto& t = it->second;
+            if (std::none_of(t.ptr(), t.ptr() + t.shape.get_shape_all(), [](double x) { return x != 0.0; }))
+                it = sigma.erase(it);
+            else
+                ++it;
+        }
+        return;
+    }
+#endif
     contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma,
         [&workspace](const Matrix& left, const Matrix& right, Matrix& result, double beta) {
             BlockCyclic::detail::gemm_gpu(left, right, result, workspace, beta);

@@ -82,6 +82,16 @@ Include `<gdla/contractions.hpp>`. The Gamma-point ports support real FP64 and u
 
 Select the atom-pair or scalar block-cyclic layout and CPU or GPU execution before collective setup. See [the LibRPA-compatible example and reference test](tests/contractions.cpp) for both layouts, basis dimensions, suffixes, and MPI ownership.
 
+For real Gamma GW, select `gw.use_dense_blocks(ao, aux, block_size)` and
+`gw.use_gpu()` before `set_parallel`. With one GPU rank, up to 128 atoms,
+13 orbitals and 61 auxiliary functions per atom, and complete C, W and G
+atom-pair tables, the dense route uses fixed-size `gdla::Matrix` operands
+for the C·G product. For each contracted partner atom it batches the W
+product over left centers, repacks its intermediate on the device, and
+batches the final C product over right centers in groups of up to 16.
+Other bases, incomplete pair tables and distributed runs use the general
+block-cyclic contraction at the requested block size.
+
 For Gamma calculations, call `use_gpu()` before `set_parallel`. In the GPU atom-pair layout, CUDA and HIP share the MPI panel schedule and contraction kernels. Each rank keeps its accumulated response or self-energy and the intermediate fields on its device. A finished field is copied to host once when MPI needs its panels. Both layouts batch the direct and crossed polarizability contractions on the device. The scalar block-cyclic GW route also batches the local Coulomb weighting and keeps intermediate products of chained GEMMs on the device. Its SUMMA multiplication broadcasts through reusable pinned host panels. Each rank can refill a panel once its upload completes while the GPU executes the preceding GEMM.
 
 For HIP builds, configure with `-DGDLA_ENABLE_RCCL=ON` to broadcast Gamma atom-pair self-energy panels directly between devices. This option requires RCCL headers and the RCCL library. With a distinct device per MPI rank, the panel owner gathers resident intermediate tiles on its device, and ranks exchange offsets for up to 64 inner atoms at once. The default build, single-rank calls, and configurations with ranks sharing a device use the MPI panel path.
