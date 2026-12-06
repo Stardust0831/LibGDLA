@@ -1,4 +1,4 @@
-// Image-resolved independent-particle response for small periodic unit cells.
+// Image-resolved independent-particle response for periodic unit cells.
 #pragma once
 #include "periodic_gw.hpp"
 #include "detail/periodic_chi_products.hpp"
@@ -7,6 +7,7 @@ namespace gdla::contractions {
 template<class T=double> class PeriodicPolarizability {
     using Tiles=periodic_detail::ChiTiles<T>;
     using Sites=std::map<int,periodic_detail::ChiSite<T>>;
+    using Store=periodic_detail::Store<T>;
     using Key=periodic_detail::Key;
 public:
     using Basis=periodic_detail::Basis;
@@ -52,133 +53,276 @@ public:
         verdict.agree();
         blas_=std::move(blas); comm_=std::move(next); period_=period;
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
-        sites_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
+        cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
+        clear_site_cache();
     }
     void set_symmetry(bool active,const std::map<std::pair<int,int>,std::set<Cell>>&) {
         if (active) throw std::invalid_argument("Periodic chi0 requires unrestricted output sectors");
     }
     void set_Cs(const Native& input,double threshold,const std::string& name="") {
-        auto packed=periodic_detail::pack_chi_sites(inputs(periodic_detail::C,input,threshold));
-        blas_->invalidate_coefficients();
-        sites_[name]=std::move(packed);
+        auto store=inputs(periodic_detail::C,input,threshold);
+        invalidate_sites(name);
+        cs_.insert_or_assign(name,std::move(store));
     }
     void set_Gs_pos(const Native& input,double threshold,const std::string& name="") {
-        positive_[name]=inputs(periodic_detail::G,input,threshold);
+        positive_.insert_or_assign(name,inputs(periodic_detail::G,input,threshold));
     }
     void set_Gs_neg(const Native& input,double threshold,const std::string& name="") {
-        negative_[name]=inputs(periodic_detail::G,input,threshold);
+        negative_.insert_or_assign(name,inputs(periodic_detail::G,input,threshold));
     }
-    void free_Cs(const std::string& name="") { if (blas_) blas_->invalidate_coefficients(); sites_.erase(name); }
+    void free_Cs(const std::string& name="") { invalidate_sites(name); cs_.erase(name); }
     void free_Gs_pos(const std::string& name="") { positive_.erase(name); }
     void free_Gs_neg(const std::string& name="") { negative_.erase(name); }
 
     void cal_chi0s(const std::array<std::string,3>& names={"","",""}) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
-        require(comm_->value,sites_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
+        require(comm_->value,cs_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
                 "Missing periodic chi0 input");
-        const auto& cs=sites_.at(names[0]);
-        const auto& pos=positive_.at(names[1]);
-        const auto& neg=negative_.at(names[2]);
+        const auto& cs_store=cs_.at(names[0]);
+        const auto& pos_store=positive_.at(names[1]);
+        const auto& neg_store=negative_.at(names[2]);
         Native result;
+        if (pos_store.owner.empty() || neg_store.owner.empty() || cs_store.owner.empty()) {
+            chi0s.swap(result);
+            return;
+        }
         Verdict verdict(comm_->value);
-        verdict.run([&] {
-            if (pos.empty() || neg.empty() || cs.empty()) return;
-            // A direct term needs G_AB(R). A crossed term needs a C_AI G_IB path.
-            std::set<Key> outputs;
-            for (const auto* gs:{&pos,&neg}) {
-                std::map<int,std::vector<Key>> from;
-                for (const auto& [g,t]:*gs) {
-                    if (cs.count(g[0]) && cs.count(g[1])) outputs.insert(g);
-                    if (cs.count(g[1])) from[g[0]].push_back(g);
-                }
-                for (const auto& [a,site]:cs) for (const auto& e:site.neighbors)
-                    for (const auto& g:from[e.key[1]])
-                        outputs.insert(key(a,g[1],displacement(cell(e.key),cell(g),{},period_)));
-            }
-            auto owners=place(outputs,ranks_,[&](const Key& k){return aux_.at(k[0])*aux_.at(k[1]);});
-            std::vector<Key> local;
-            std::set<int> left,right;
-            for (const auto& [k,owner]:owners) if (owner==rank_) {
-                local.push_back(k); left.insert(k[0]); right.insert(k[1]);
-            }
-            Tiles sums;
-            for (bool swapped:{false,true}) {
-                const auto& outer=swapped?neg:pos;
-                const auto& inner=swapped?pos:neg;
-                auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
-                auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
-                for (const auto& k:local) {
-                    auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
-                    if (!chi_close(*blas_,k,cs.at(k[0]),cs.at(k[1]),period_,x,y,outer,it->second,!fresh))
-                        sums.erase(it);
-                }
-            }
-            for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
-        });
         try {
+            std::map<int,std::vector<Key>> c_by_atom;
+            std::vector<Key> local;
+            std::vector<std::set<int>> left_all(ranks_),right_all(ranks_),needed_c_all(ranks_);
+            std::vector<std::set<int>> left_nbrs(ranks_),right_nbrs(ranks_);
+            std::vector<std::set<Key>> local_all(ranks_);
+            verdict.run([&] {
+                for (const auto& [k,owner]:cs_store.owner) c_by_atom[k[0]].push_back(k);
+                // A direct term needs G_AB(R). A crossed term needs a C_AI G_IB path.
+                std::set<Key> outputs;
+                for (const auto* gs:{&pos_store.owner,&neg_store.owner}) {
+                    std::map<int,std::vector<Key>> from;
+                    for (const auto& [g,owner]:*gs) {
+                        if (c_by_atom.count(g[0]) && c_by_atom.count(g[1])) outputs.insert(g);
+                        if (c_by_atom.count(g[1])) from[g[0]].push_back(g);
+                    }
+                    for (const auto& [a,ckeys]:c_by_atom) for (const auto& ck:ckeys)
+                        for (const auto& g:from[ck[1]])
+                            outputs.insert(key(a,g[1],displacement(cell(ck),cell(g),{},period_)));
+                }
+                std::map<Key,int> owners;
+                std::set<int> all_a,all_b;
+                for (const auto& k:outputs) { all_a.insert(k[0]); all_b.insert(k[1]); }
+                int pr=1;
+                for (int d=1; d*d<=ranks_; ++d) if (ranks_%d==0) pr=d;
+                int pc=ranks_/pr;
+                if (int(all_a.size())>=pr && int(all_b.size())>=pc) {
+                    std::map<int,int> row_of,col_of;
+                    std::size_t idx=0;
+                    for (int a:all_a) row_of[a]=int((idx++)%pr);
+                    idx=0;
+                    for (int b:all_b) col_of[b]=int((idx++)%pc);
+                    for (const auto& k:outputs) owners[k]=row_of[k[0]]*pc+col_of[k[1]];
+                } else {
+                    owners=place(outputs,ranks_,[&](const Key& k){return aux_.at(k[0])*aux_.at(k[1]);});
+                }
+                for (const auto& [k,owner]:owners) {
+                    left_all[owner].insert(k[0]);
+                    right_all[owner].insert(k[1]);
+                    needed_c_all[owner].insert(k[0]);
+                    needed_c_all[owner].insert(k[1]);
+                    local_all[owner].insert(k);
+                    if (owner==rank_) local.push_back(k);
+                }
+                for (int r=0; r<ranks_; ++r) {
+                    for (int a:left_all[r])
+                        for (const auto& ck:c_by_atom.at(a)) left_nbrs[r].insert(ck[1]);
+                    for (int b:right_all[r])
+                        for (const auto& ck:c_by_atom.at(b)) right_nbrs[r].insert(ck[1]);
+                }
+            });
+            verdict.agree();
+
+            // Reuse packed C sites across time points when C and active atoms are already cached.
+            bool cache_hit=(cached_c_store_==&cs_store);
+            if (cache_hit) {
+                for (int a:needed_c_all[rank_])
+                    if (!cached_c_atoms_.count(a)) { cache_hit=false; break; }
+            }
+            int all_cached=cache_hit ? 1 : 0;
+            MPI_Allreduce(MPI_IN_PLACE,&all_cached,1,MPI_INT,MPI_MIN,comm_->value);
+            if (!all_cached) {
+                if (cached_c_store_!=&cs_store) clear_site_cache();
+                // Fetch only the C keys needed by each rank's active atoms.
+                std::vector<std::set<Key>> want_c(ranks_);
+                verdict.run([&] {
+                    for (int r=0; r<ranks_; ++r)
+                        for (int a:needed_c_all[r])
+                            for (const auto& ck:c_by_atom.at(a)) want_c[r].insert(ck);
+                });
+                verdict.agree();
+                Tiles fetched_c=fetch_needed(C,cs_store,want_c,verdict);
+                verdict.run([&] {
+                    // Only pack atoms not already in cached_sites_ so GPU coefficient pointers stay valid.
+                    Tiles missing_c;
+                    for (auto& [k,t]:fetched_c)
+                        if (!cached_c_atoms_.count(k[0])) missing_c.emplace(k,std::move(t));
+                    auto packed=pack_chi_sites(missing_c);
+                    for (auto& [atom,site]:packed) {
+                        cached_sites_.emplace(atom,std::move(site));
+                        cached_c_atoms_.insert(atom);
+                    }
+                    cached_c_store_=&cs_store;
+                });
+                verdict.agree();
+            }
+
+            // Fetch only the G+ and G- tiles needed by each rank's half-contractions and direct closures.
+            auto build_want_g=[&](const Store& g_store) {
+                std::vector<std::set<Key>> want(ranks_);
+                for (const auto& [g,owner]:g_store.owner) {
+                    for (int r=0; r<ranks_; ++r) {
+                        if (left_nbrs[r].count(g[0]) || right_nbrs[r].count(g[1]) || local_all[r].count(g))
+                            want[r].insert(g);
+                    }
+                }
+                return want;
+            };
+            std::vector<std::set<Key>> want_pos,want_neg;
+            verdict.run([&] {
+                want_pos=build_want_g(pos_store);
+                want_neg=build_want_g(neg_store);
+            });
+            verdict.agree();
+            Tiles pos=fetch_needed(G,pos_store,want_pos,verdict);
+            Tiles neg=fetch_needed(G,neg_store,want_neg,verdict);
+
+            verdict.run([&] {
+                const auto& cs=cached_sites_;
+                const auto& left=left_all[rank_];
+                const auto& right=right_all[rank_];
+                Tiles sums;
+                for (bool swapped:{false,true}) {
+                    const auto& outer=swapped?neg:pos;
+                    const auto& inner=swapped?pos:neg;
+                    auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
+                    auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
+                    for (const auto& k:local) {
+                        auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
+                        if (!chi_close(*blas_,k,cs.at(k[0]),cs.at(k[1]),period_,x,y,outer,it->second,!fresh))
+                            sums.erase(it);
+                    }
+                }
+                for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
+            });
             verdict.agree();
         } catch (...) {
-            blas_->invalidate_coefficients();
+            clear_site_cache();
             throw;
         }
         chi0s.swap(result);
     }
 private:
-    // Replicate screened primitive-cell inputs for owner-local contractions.
-    // MPI runs only in the setters. Each chi0 output has a single numeric owner.
-    Tiles inputs(periodic_detail::Field field,const Native& input,double threshold) const {
+    void clear_site_cache() {
+        cached_sites_.clear();
+        cached_c_atoms_.clear();
+        cached_c_store_=nullptr;
+        if (blas_) blas_->invalidate_coefficients();
+    }
+    void invalidate_sites(const std::string& name) {
+        auto it=cs_.find(name);
+        if (it!=cs_.end() && &it->second==cached_c_store_) clear_site_cache();
+    }
+    // Single-owner distributed storage; inputs are fetched on demand in cal_chi0s.
+    Store inputs(periodic_detail::Field field,const Native& input,double threshold) const {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
         double root_threshold=threshold;
         MPI_Bcast(&root_threshold,1,MPI_DOUBLE,0,comm_->value);
         require(comm_->value,threshold==root_threshold,"Inconsistent or NaN periodic chi0 threshold");
-        auto store=distribute(comm_->value,rank_,ranks_,period_,ao_,aux_,field,input,threshold);
-        if (ranks_>1) {
-            std::vector<std::vector<Key>> by_owner(ranks_);
-            for (const auto& [k,owner]:store.owner) by_owner[owner].push_back(k);
-            std::vector<T> buf;
-            for (int owner=0; owner<ranks_; ++owner) {
-                const auto& ks=by_owner[owner];
-                if (ks.empty()) continue;
-                std::size_t total=0;
-                for (const auto& k:ks) total+=static_cast<std::size_t>(count(shape(field,k,ao_,aux_)));
-                buf.resize(total);
-                if (rank_==owner) {
-                    std::size_t off=0;
-                    for (const auto& k:ks) {
-                        const auto& t=store.local.at(k);
-                        const auto n=static_cast<std::size_t>(count(t.shape));
-                        std::copy_n(t.ptr(),n,buf.data()+off);
-                        off+=n;
-                    }
-                }
-                for (std::size_t pos=0; pos<total;) {
-                    const int chunk=static_cast<int>(std::min<std::size_t>(total-pos,INT_MAX));
-                    MPI_Bcast(buf.data()+pos,chunk,datatype<T>(),owner,comm_->value);
-                    pos+=static_cast<std::size_t>(chunk);
-                }
-                if (rank_!=owner) {
-                    std::size_t off=0;
-                    for (const auto& k:ks) {
-                        auto dims=shape(field,k,ao_,aux_);
-                        const auto n=static_cast<std::size_t>(count(dims));
-                        auto& t=store.local.try_emplace(k,std::move(dims)).first->second;
-                        std::copy_n(buf.data()+off,n,t.ptr());
-                        off+=n;
-                    }
+        return distribute(comm_->value,rank_,ranks_,period_,ao_,aux_,field,input,threshold);
+    }
+    // Coalesced non-blocking point-to-point fetch of each rank's requested subset of tiles.
+    Tiles fetch_needed(periodic_detail::Field field,const Store& store,
+                       const std::vector<std::set<Key>>& want,
+                       periodic_detail::Verdict& verdict) const {
+        using namespace periodic_detail;
+        Tiles out;
+        std::map<int,std::vector<T>> send_bufs,recv_bufs;
+        std::map<int,std::vector<std::pair<Key,int>>> recv_items;
+        std::vector<MPI_Request> reqs;
+        verdict.run([&] {
+            for (const auto& k:want[rank_]) {
+                const int owner=store.owner.at(k);
+                if (owner==rank_) {
+                    out.emplace(k,store.local.at(k));
+                } else {
+                    recv_items[owner].emplace_back(k,count(shape(field,k,ao_,aux_)));
                 }
             }
+            for (int r=0; r<ranks_; ++r) {
+                if (r==rank_) continue;
+                for (const auto& k:want[r]) {
+                    if (store.owner.at(k)!=rank_) continue;
+                    const auto& t=store.local.at(k);
+                    const int n=count(t.shape);
+                    auto& buf=send_bufs[r];
+                    const auto off=buf.size();
+                    buf.resize(off+static_cast<std::size_t>(n));
+                    std::copy_n(t.ptr(),n,buf.data()+off);
+                }
+            }
+            std::size_t total_reqs=0;
+            auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
+            for (const auto& [peer,items]:recv_items) {
+                std::size_t tot=0;
+                for (const auto& [k,n]:items) tot+=static_cast<std::size_t>(n);
+                recv_bufs[peer].resize(tot);
+                total_reqs+=chunks(tot);
+            }
+            for (const auto& [peer,buf]:send_bufs) total_reqs+=chunks(buf.size());
+            reqs.reserve(total_reqs);
+        });
+        verdict.agree();
+        auto post=[&](T* ptr,std::size_t n,int peer,bool recv) {
+            while (n) {
+                const int c=static_cast<int>(std::min<std::size_t>(n,INT_MAX));
+                auto& req=reqs.emplace_back();
+                if (recv) MPI_Irecv(ptr,c,datatype<T>(),peer,2,comm_->value,&req);
+                else MPI_Isend(ptr,c,datatype<T>(),peer,2,comm_->value,&req);
+                ptr+=c; n-=static_cast<std::size_t>(c);
+            }
+        };
+        for (auto& [peer,buf]:recv_bufs) post(buf.data(),buf.size(),peer,true);
+        for (auto& [peer,buf]:send_bufs) post(buf.data(),buf.size(),peer,false);
+        for (std::size_t i=0; i<reqs.size();) {
+            const int n=static_cast<int>(std::min<std::size_t>(reqs.size()-i,INT_MAX));
+            MPI_Waitall(n,reqs.data()+i,MPI_STATUSES_IGNORE);
+            i+=static_cast<std::size_t>(n);
         }
-        return std::move(store.local);
+        verdict.run([&] {
+            for (const auto& [peer,items]:recv_items) {
+                const auto& buf=recv_bufs.at(peer);
+                std::size_t off=0;
+                for (const auto& [k,n]:items) {
+                    RI::Tensor<T> t(shape(field,k,ao_,aux_));
+                    std::copy_n(buf.data()+off,n,t.ptr());
+                    out.emplace(k,std::move(t));
+                    off+=static_cast<std::size_t>(n);
+                }
+            }
+        });
+        verdict.agree();
+        return out;
     }
+
     Basis ao_,aux_;
     Cell period_{};
     bool gpu_=false;
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;
     std::unique_ptr<periodic_detail::ChiProducts<T>> blas_;
-    std::map<std::string,Sites> sites_;
-    std::map<std::string,Tiles> positive_,negative_;
+    std::map<std::string,Store> cs_,positive_,negative_;
+    const Store* cached_c_store_=nullptr;
+    std::set<int> cached_c_atoms_;
+    Sites cached_sites_;
 };
 } // namespace gdla::contractions
