@@ -33,3 +33,17 @@ The distributed output maps were matched by key and shape. Comparing every eleme
 The driver completed all six chi0 and twelve CWCG contractions. All 1,805 final QP energies agreed with the existing reference at the driver's five printed decimal places. The verification driver reran two contractions and included sampling. The separate same-allocation A/B/B/A job (3350716) is the end-to-end performance and memory comparison.
 
 [Worst tensor elements and norm errors](tensor-errors.csv)
+
+## End-to-end results on the frozen CT-panel stack
+
+Job 3350716 completed four six-frequency drivers in A/B/B/A order in one eight-V100 allocation without a profiler. A is the frozen CT-panel baseline and B enables algorithm 0 for the measured weight multiply. Each run used the same staged input, bindings and device mapping.
+
+| Wall time or sampled peak | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Driver (s) | 2355.3298 | 2268.0272 | 2268.8238 | 2355.4611 |
+| CWCG, twelve contractions (s) | 1231.0731 | 1155.9260 | 1152.5829 | 1231.0982 |
+| Chi0, six contractions (s) | 576.8089 | 571.1652 | 574.5523 | 574.2696 |
+| EXX (s) | 110.8949 | 104.3689 | 104.3615 | 110.8661 |
+| Sum of simultaneous rank RSS (GiB) | 124.902 | 124.812 | 124.907 | 124.870 |
+
+The forward and reverse comparisons saved 87.30 s and 86.64 s respectively, averaging 3.69% of driver wall time. Twelve CWCG calls accounted for 76.83 s of the mean reduction. Each GPU had the same sampled peak in all four arms (GPU 0 through 7: 13782, 11708, 11564, 11632, 11652, 11624, 11608, 11560 MiB). GPU memory and rank RSS were sampled about every two seconds. All seven printed columns matched for all 1,805 QP states in each arm. These two pairs share one node and allocation.
