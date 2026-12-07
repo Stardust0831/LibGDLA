@@ -4,7 +4,7 @@ The second batched multiply in the both-centers weight update was the largest GP
 
 ## Setup
 
-SAI, one node with eight 32 GiB V100s, eight MPI ranks in a 4 x 2 grid, three physical CPU cores per rank, CUDA 12.9.1. The C512 DZP driver used real Gamma-point screening, six frequencies, FP64, and the same physical input for both implementations. The measured code used LibGDLA `751355b` with an experimental compact CT panel enabled on both sides, LibDDLA `291b9ef`, and LibRPA `wc_gamma@fb739fa` with its Gamma routing patch. This draft ports only the weight algorithm selection to upstream `fe59d92`. The measurements below were collected on the frozen stack. Enable the port with `GDLA_EXPERIMENT_WEIGHT_ALGO0=1`.
+SAI, one node with eight 32 GiB V100s, eight MPI ranks in a 4 x 2 grid, three physical CPU cores per rank, CUDA 12.9.1. The C512 DZP driver used real Gamma-point screening, six frequencies, FP64, and the same physical input for both implementations. The profiling, intermediate tensor checks and four-run comparison used LibGDLA `751355b` with an experimental compact CT panel enabled on both sides, LibDDLA `291b9ef`, and LibRPA `wc_gamma@fb739fa` with its Gamma routing patch. This draft ports the weight algorithm selection to upstream `fe59d92`. The final section reports a separate two-run test of that port with `GDLA_EXPERIMENT_WEIGHT_ALGO0` unset and set to `1`.
 
 ## Why this multiply
 
@@ -30,7 +30,7 @@ The distributed output maps were matched by key and shape. Comparing every eleme
 | EXX | 44,302,336 | 4.441e-16 | 9.808e-17 |
 | First CWCG | 44,302,336 | 2.109e-14 | 1.982e-14 |
 
-The driver completed all six chi0 and twelve CWCG contractions. All 1,805 final QP energies agreed with the existing reference at the driver's five printed decimal places. The verification driver reran two contractions and included sampling. The separate same-allocation A/B/B/A job (3350716) is the end-to-end performance and memory comparison.
+The driver completed all six chi0 and twelve CWCG contractions. All 1,805 final QP energies agreed with the existing reference at the driver's five printed decimal places. The verification driver reran two contractions and included sampling. The separate same-allocation A/B/B/A job (3350716) provides the end-to-end performance and memory comparison.
 
 [Worst tensor elements and norm errors](tensor-errors.csv)
 
@@ -47,3 +47,17 @@ Job 3350716 completed four six-frequency drivers in A/B/B/A order in one eight-V
 | Sum of simultaneous rank RSS (GiB) | 124.902 | 124.812 | 124.907 | 124.870 |
 
 The forward and reverse comparisons saved 87.30 s and 86.64 s respectively, averaging 3.69% of driver wall time. Twelve CWCG calls accounted for 76.83 s of the mean reduction. Each GPU had the same sampled peak in all four arms (GPU 0 through 7: 13782, 11708, 11564, 11632, 11652, 11624, 11608, 11560 MiB). GPU memory and rank RSS were sampled about every two seconds. All seven printed columns matched for all 1,805 QP states in each arm. These two pairs share one node and allocation.
+
+## Retest of the port on upstream master
+
+Job 3368127 built the PR source at `4ccf8ca` for V100 with CUDA 12.9.1. Job 3368128 ran the complete C512 driver twice on eight V100s in the same allocation, first with the flag unset, then with `GDLA_EXPERIMENT_WEIGHT_ALGO0=1`. The eight ranks loaded the same shared library in both runs. A cuBLAS API counter recorded zero matching algorithm-0 batches with the flag unset and 43,264 per rank with it enabled (346,112 total).
+
+| Metric | Off | On |
+|---|---:|---:|
+| Full driver (s) | 2457.0221 | 2380.2174 |
+| CWCG, twelve calls (s) | 1325.5301 | 1248.3751 |
+| EXX (s) | 118.4011 | 111.8677 |
+| Chi0, six calls (s) | 572.6925 | 576.8053 |
+| Sum of simultaneous rank RSS (GiB) | 124.960 | 124.847 |
+
+The driver saved 76.80 s (3.13%) in this single off/on pair. All seven printed columns agreed for all 1,805 QP states. Sampled peak memory was identical per GPU. The full intermediate tensor comparisons and reverse-order repeats above were performed on the frozen CT-panel version.
