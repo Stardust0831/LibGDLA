@@ -1,6 +1,7 @@
 // Site-centered panels for the direct and crossed periodic polarizability terms.
 #pragma once
 #include "periodic_products.hpp"
+#include <exception>
 #include <memory>
 #if __has_include(<ddla/ddla_config.h>)
 #include <ddla/ddla_config.h>
@@ -42,6 +43,13 @@ public:
     void invalidate_coefficients() {
 #if DDLA_HAS_GPU
         if (device_) device_->coefficients.clear();
+#endif
+    }
+    bool uses_gpu() const {
+#if DDLA_HAS_GPU
+        return device_!=nullptr;
+#else
+        return false;
 #endif
     }
     // Both direct GEMMs share the device scratch. Only the auxiliary output returns.
@@ -97,6 +105,26 @@ public:
     }
 };
 
+// OpenMP workers cannot propagate exceptions across the parallel region.
+class ChiWorkerErrors {
+public:
+    template<class F> void run(F&& work) {
+        try {
+            work();
+        } catch (...) {
+            #pragma omp critical(gdla_periodic_chi0_failure)
+            {
+                if (!error_) error_ = std::current_exception();
+            }
+        }
+    }
+    void rethrow() const {
+        if (error_) std::rethrow_exception(error_);
+    }
+private:
+    std::exception_ptr error_;
+};
+
 struct ChiNeighbor { Key key; int offset,width; };
 template<class T> struct ChiSite {
     int ao=0,aux=0,width=0;
@@ -139,6 +167,80 @@ ChiTiles<T> chi_half(ChiProducts<T>& blas,const std::map<int,ChiSite<T>>& sites,
     std::map<int,std::vector<Key>> next;
     for (const auto& [g,t]:gs) next[g[reverse?1:0]].push_back(g);
     ChiTiles<T> result;
+    if (!blas.uses_gpu()) {
+        struct PanelTask {
+            const ChiSite<T>* site;
+            int n;
+            std::vector<ChiNeighbor> cols;
+            std::vector<T*> dsts;
+        };
+        std::vector<PanelTask> tasks;
+        for (int atom:active) {
+            const auto& a=sites.at(atom);
+            std::set<Key> keys;
+            for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]]) {
+                auto r=reverse?displacement(cell(e.key),{},cell(g),period):
+                               displacement(cell(e.key),cell(g),{},period);
+                keys.insert(key(atom,g[reverse?0:1],r));
+            }
+            for (auto it=keys.begin();it!=keys.end();) {
+                PanelTask task{&a,0,{},{}};
+                do {
+                    int width=int(ao.at((*it)[1]));
+                    if (task.n && width>256-task.n) break;
+                    Key ck=*it++;
+                    auto& tile=result.try_emplace(ck,RI::Shape_Vector{std::size_t(a.aux),std::size_t(reverse?a.ao:width),std::size_t(reverse?width:a.ao)}).first->second;
+                    task.cols.push_back({ck,task.n,width});
+                    task.dsts.push_back(tile.ptr());
+                    task.n+=width;
+                } while (it!=keys.end() && task.n<256);
+                tasks.push_back(std::move(task));
+            }
+        }
+        ChiWorkerErrors errors;
+        #pragma omp parallel if(tasks.size()>1)
+        {
+            std::vector<T> panel,x;
+            #pragma omp for schedule(dynamic)
+            for (std::size_t ti=0;ti<tasks.size();++ti) {
+                errors.run([&] {
+                    const auto& task=tasks[ti];
+                    const auto& a=*task.site;
+                    const int n=task.n;
+                    const auto rows=count({std::size_t(a.aux),std::size_t(a.ao)});
+                    panel.assign(std::size_t(a.width)*n,T(0));
+                    x.resize(std::size_t(rows)*n);
+                    for (const auto& e:a.neighbors) for (const auto& col:task.cols) {
+                        auto delta=reverse?displacement(cell(e.key),{},cell(col.key),period):
+                                           displacement(cell(col.key),{},cell(e.key),period);
+                        auto k=reverse?key(col.key[1],e.key[1],delta):key(e.key[1],col.key[1],delta);
+                        auto g=gs.find(k);
+                        if (g==gs.end()) continue;
+                        auto src=g->second.ptr();
+                        for (int i=0;i<e.width;++i) {
+                            T* dst=panel.data()+std::size_t(e.offset+i)*n+col.offset;
+                            if (reverse) for (int j=0;j<col.width;++j) dst[j]=src[j*e.width+i];
+                            else std::copy_n(src+i*col.width,col.width,dst);
+                        }
+                    }
+                    gemm(false,false,rows,n,a.width,a.left.data(),panel.data(),x.data());
+                    for (std::size_t ci=0;ci<task.cols.size();++ci) {
+                        const auto& col=task.cols[ci];
+                        T* dst=task.dsts[ci];
+                        if (reverse) {
+                            for (int r=0;r<rows;++r)
+                                std::copy_n(x.data()+std::size_t(r)*n+col.offset,col.width,dst+r*col.width);
+                        } else {
+                            for (int u=0;u<a.aux;++u) for (int j=0;j<col.width;++j) for (int p=0;p<a.ao;++p)
+                                dst[(u*col.width+j)*a.ao+p]=x[(std::size_t(u)*a.ao+p)*n+col.offset+j];
+                        }
+                    }
+                });
+            }
+        }
+        errors.rethrow();
+        return result;
+    }
     for (int atom:active) {
         const auto& a=sites.at(atom);
         std::set<Key> keys;

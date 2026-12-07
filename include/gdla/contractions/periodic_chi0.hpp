@@ -205,10 +205,34 @@ public:
                     const auto& inner=swapped?pos:neg;
                     auto x=chi_half(*blas_,cs,inner,left,ao_,period_,false);
                     auto y=chi_half(*blas_,cs,outer,right,ao_,period_,true);
-                    for (const auto& k:local) {
-                        auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
-                        if (!chi_close(*blas_,k,cs.at(k[0]),cs.at(k[1]),period_,x,y,outer,it->second,!fresh))
-                            sums.erase(it);
+                    if (!blas_->uses_gpu() && local.size()>1) {
+                        std::vector<Key> keys(local.begin(),local.end());
+                        std::vector<RI::Tensor<T>*> outs(keys.size());
+                        std::vector<char> was_fresh(keys.size(),0);
+                        std::vector<char> kept(keys.size(),0);
+                        for (std::size_t i=0;i<keys.size();++i) {
+                            auto [it,fresh]=sums.try_emplace(keys[i],shape(W,keys[i],ao_,aux_));
+                            outs[i]=&it->second;
+                            was_fresh[i]=fresh?1:0;
+                        }
+                        ChiWorkerErrors errors;
+                        #pragma omp parallel for schedule(dynamic)
+                        for (std::size_t i=0;i<keys.size();++i) {
+                            errors.run([&] {
+                                const auto& k=keys[i];
+                                if (chi_close(*blas_,k,cs.at(k[0]),cs.at(k[1]),period_,x,y,outer,*outs[i],!was_fresh[i]))
+                                    kept[i]=1;
+                            });
+                        }
+                        errors.rethrow();
+                        for (std::size_t i=0;i<keys.size();++i)
+                            if (!kept[i]) sums.erase(keys[i]);
+                    } else {
+                        for (const auto& k:local) {
+                            auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
+                            if (!chi_close(*blas_,k,cs.at(k[0]),cs.at(k[1]),period_,x,y,outer,it->second,!fresh))
+                                sums.erase(it);
+                        }
                     }
                 }
                 for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));

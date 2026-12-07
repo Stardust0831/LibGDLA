@@ -6,12 +6,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <omp.h>
 #include <set>
 #include <string>
 
 namespace {
 std::atomic<std::size_t> fail_bytes{0};
 std::atomic<bool> failed{false};
+std::atomic<bool> fail_worker{false};
 
 using namespace gdla::contractions;
 using Point = std::array<double, 3>;
@@ -68,6 +70,10 @@ std::vector<double> flatten(const Input& sigma) {
 } // namespace
 
 void* operator new(std::size_t count) {
+    if (fail_worker.load() && omp_in_parallel() && fail_worker.exchange(false)) {
+        failed = true;
+        throw std::bad_alloc();
+    }
     std::size_t armed = count;
     if (count && fail_bytes.compare_exchange_strong(armed, 0)) {
         failed = true;
@@ -153,6 +159,23 @@ int main(int argc, char** argv) {
             chi.cal_chi0s();
             require_all(flatten(chi.chi0s) == expected, "Recomputed chi0 differs after a setup failure");
             if (!rank) std::printf("Periodic chi0 setup failure and retry passed\n");
+            if (mode.empty()) {
+                // The default test uses one thread; exercise an actual worker region.
+                const int threads = omp_get_max_threads();
+                omp_set_num_threads(2);
+                failed = false;
+                fail_worker = rank == 0;
+                bool caught = false;
+                try { chi.cal_chi0s(); }
+                catch (const std::exception&) { caught = true; }
+                fail_worker = false;
+                require_all(caught && failed == (rank == 0), "A chi0 worker allocation failure did not reach every rank");
+                require_all(flatten(chi.chi0s) == expected, "A chi0 worker failure changed the previous output");
+                chi.cal_chi0s();
+                require_all(flatten(chi.chi0s) == expected, "Recomputed chi0 differs after a worker failure");
+                omp_set_num_threads(threads);
+                if (!rank) std::printf("Periodic chi0 worker failure and retry passed\n");
+            }
         }
         MPI_Finalize();
         return 0;
