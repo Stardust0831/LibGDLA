@@ -110,11 +110,29 @@ void check_lifecycle(GW& actual, GW& baseline, const Basis& ao, const Positions&
     calculate("reset", "other");
 }
 
-void check_case(const std::string& name, bool gpu, int rank, int ranks, bool mpi_pair = false) {
+enum class DistributedPair { None, Explicit, Automatic, Disabled };
+
+void check_case(const std::string& name, bool gpu, int rank, int ranks,
+                DistributedPair pair_mode = DistributedPair::None) {
+    const bool mpi_pair = pair_mode != DistributedPair::None;
+    const bool automatic_pair = pair_mode == DistributedPair::Automatic || pair_mode == DistributedPair::Disabled;
     const bool mixed = name == "mixed";
     const bool zero = name == "zero_result";
-    const Basis ao{{2,13},{7,mixed ? 4u : 13u},{11,13}};
-    const Basis aux{{2,61},{7,mixed ? 3u : 61u},{11,61}};
+    const bool sparse = name == "sparse";
+    const bool screened_symmetric = name == "screened_symmetric";
+    const bool symmetric = name == "symmetric" || screened_symmetric;
+    Basis ao{{2,13},{7,mixed ? 4u : 13u},{11,13}};
+    Basis aux{{2,61},{7,mixed ? 3u : 61u},{11,61}};
+    if (automatic_pair) {
+        ao.emplace(16, 13);
+        aux.emplace(16, 61);
+        if (ranks == 8) {
+            for (int atom : {18, 23, 31, 42}) {
+                ao.emplace(atom, 13);
+                aux.emplace(atom, 61);
+            }
+        }
+    }
     Native c, w, g;
     Positions positions;
     auto tile = [&](RI::Shape_Vector shape, int seed) {
@@ -130,6 +148,16 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks, bool mpi
             auto cc = tile({aux.at(a),m,n}, 2*a+b);
             auto ww = tile({aux.at(a),aux.at(b)}, 3*a+b);
             auto gg = tile({m,n}, a+4*b);
+            if (symmetric) {
+                const auto fill_symmetric = [a, b](auto& matrix, int basis) {
+                    for (int i = 0; i < basis; ++i)
+                        for (int j = 0; j < basis; ++j)
+                            matrix.ptr()[i * basis + j] =
+                                0.004 / (1 + std::abs((a - b) * basis + i - j));
+                };
+                fill_symmetric(ww, aux.at(a));
+                fill_symmetric(gg, m);
+            }
             if (zero) {
                 // Every key survives screening. Both coefficient orbitals are 1,
                 // but G acts only on orbital 0, giving an exactly zero Sigma.
@@ -137,7 +165,9 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks, bool mpi
                 ww.ptr()[0] = 1;
                 gg.ptr()[0] = 1;
             }
-            if (name != "sparse" || a != 7 || b != 2) c[a][key] = std::move(cc);
+            const bool screened_row = a == 7 || (ranks == 8 && a == 18);
+            if (!(sparse || screened_symmetric) || !screened_row || (!automatic_pair && b != 2))
+                c[a][key] = std::move(cc);
             w[a][key] = std::move(ww);
             g[a][key] = std::move(gg);
         }
@@ -168,7 +198,13 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks, bool mpi
     // reference run must not affect the stored coefficients.
     if (!mpi_pair) c.begin()->second.begin()->second.ptr()[0] += 1;
     if (!rank) std::fprintf(stderr,"PUBLIC_FIXED_CASE %s\n",name.c_str());
-    if (!mpi_pair || mixed) {
+#if GDLA_HAS_ATOM_PAIR_KERNELS
+    const bool expected = gpu && !mixed && pair_mode != DistributedPair::Disabled &&
+        (mpi_pair ? !(automatic_pair && sparse) : (ranks == 1 && !sparse));
+#else
+    const bool expected = false;
+#endif
+    if (!mpi_pair || !expected) {
         actual.cal_Sigmas(fields);
         compare_output(ao, actual.Sigmas, baseline.Sigmas, rank, ranks, zero);
     }
@@ -177,7 +213,9 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks, bool mpi
     for (const auto& [a, row] : g) for (const auto& [key, tensor] : row) {
         auto next = tensor.copy();
         for (size_t k = 0; k < next.shape.get_shape_all(); ++k)
-            next.ptr()[k] = zero ? -tensor.ptr()[k] : 0.002 * (int((k * 7 + 3*a + key.first) % 29) - 14);
+            next.ptr()[k] = zero ? -tensor.ptr()[k]
+                : symmetric ? -0.5 * tensor.ptr()[k]
+                : 0.002 * (int((k * 7 + 3*a + key.first) % 29) - 14);
         other[a][key] = std::move(next);
     }
     actual.set_Gs(rank == 0 ? other : empty, 0, "other");
@@ -185,15 +223,15 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks, bool mpi
     const auto sentinel = actual.Sigmas;
     std::array<Native,2> paired{sentinel, sentinel};
     const bool ran = actual.try_cal_Sigmas_pair(fields[0], fields[1], {fields[2],"other"}, paired);
-#if GDLA_HAS_ATOM_PAIR_KERNELS
-    const bool expected = gpu && !mixed && (mpi_pair || (ranks == 1 && name != "sparse"));
-#else
-    const bool expected = false;
-#endif
     if (ran != expected) throw std::runtime_error("Wrong signed-pair dispatch for " + name);
     compare_output(ao, paired[0], baseline.Sigmas, rank, ranks, zero);
     if (ran) baseline.cal_Sigmas({fields[0],fields[1],"other"});
     compare_output(ao, paired[1], baseline.Sigmas, rank, ranks, zero);
+    if (!ran && automatic_pair) {
+        actual.cal_Sigmas({fields[0],fields[1],"other"});
+        baseline.cal_Sigmas({fields[0],fields[1],"other"});
+        compare_output(ao, actual.Sigmas, baseline.Sigmas, rank, ranks, zero);
+    }
     if (ran && name == "full") {
         // Compare warm reuse and replacement of the same coefficient suffix.
         auto compare_pair = [&] {
@@ -236,12 +274,15 @@ int main(int argc,char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD,&rank);
     MPI_Comm_size(MPI_COMM_WORLD,&ranks);
     try {
-        bool gpu = false, lifecycle = false, mpi_pair = false, no_transport = false;
+        bool gpu = false, lifecycle = false, no_transport = false;
+        auto pair_mode = DistributedPair::None;
         for (int arg = 1; arg < argc; ++arg) {
             const std::string flag = argv[arg];
             if (flag == "--gpu") gpu = true;
             else if (flag == "--cache-lifecycle") lifecycle = true;
-            else if (flag == "--mpi-dense-pair") mpi_pair = true;
+            else if (flag == "--mpi-dense-pair") pair_mode = DistributedPair::Explicit;
+            else if (flag == "--mpi-dense-auto") pair_mode = DistributedPair::Automatic;
+            else if (flag == "--mpi-dense-disabled") pair_mode = DistributedPair::Disabled;
             else if (flag == "--expect-no-device-transport") no_transport = true;
             else throw std::invalid_argument("Unknown test argument " + flag);
         }
@@ -258,7 +299,15 @@ int main(int argc,char** argv) {
             if (!rank) std::fprintf(stderr,"GAMMA_DEVICE_TRANSPORT_REQUIRED_OK\n");
         }
         else if (lifecycle) check_case("lifecycle", gpu, rank, ranks);
-        else for (auto name : {"full","sparse","mixed","zero_result"}) check_case(name,gpu,rank,ranks,mpi_pair);
+        else if (pair_mode == DistributedPair::Disabled) check_case("full",gpu,rank,ranks,pair_mode);
+        else {
+            for (auto name : {"full","sparse","mixed","zero_result"})
+                check_case(name,gpu,rank,ranks,pair_mode);
+            if (pair_mode == DistributedPair::Automatic) {
+                check_case("symmetric",gpu,rank,ranks,pair_mode);
+                check_case("screened_symmetric",gpu,rank,ranks,pair_mode);
+            }
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr,"rank %d: %s\n",rank,e.what());
         MPI_Abort(MPI_COMM_WORLD,1);

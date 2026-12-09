@@ -40,8 +40,8 @@ public:
                 payload_.reserve(n);
                 payload = payload_.ptr();
             }
-            // MPI finishes using the shared payload before returning. The
-            // interleave and the next GPU producer are on the same stream.
+            // MPI completes the broadcast synchronously; CCL enqueues it on
+            // the same stream as this interleave and the next GPU producer.
             if (root == coord) {
                 pack_owned_k<<<(n+255)/256,256>>>(field, payload, words, outer,
                     static_cast<int>(grid.col_atoms().size()), (begin + first) / owners, total, row);
@@ -161,6 +161,12 @@ __global__ void pack_mpi_term22(const double *strip, double *dest, int centers, 
     }
 }
 
+int first_upper_column(const Grid &grid, int local_row) {
+    const int column_stride = grid.ncols();
+    const int row_atom = grid.myrow() + local_row * grid.nrows();
+    return (row_atom - grid.mycol() + column_stride - 1) / column_stride;
+}
+
 void mpi_term22(const Grid &grid, const double *cr, const double *w, const double *x0, const double *x1,
                 double *out0, double *out1, int width, bool triangular, Engine &engine) {
     constexpr int ao=dense22::ao, aux=dense22::aux, tile=dense22::tile;
@@ -178,7 +184,6 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
     int nn_products = 0;
     const int reserved_parts = use_term22_nn(allow_nn,width,nc) ? term22_nn_parts : (split_k ? parts : 1);
     result.reserve(size_t(2) * nc * ao * ao * reserved_parts);
-    const int lower_rank = grid.myrow() > grid.mycol();
     int computed_tiles = 0;
     const dim3 threads(32,8);
     for (int begin=0; begin<n; begin+=width) {
@@ -194,10 +199,9 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
             check(GPU_RUNTIME(GetLastError)());
         }
         for (int a=0; a<nr; ++a) {
-            // Atom ordinals in each rank's 2x2 cyclic block are 2*a+row and 2*b+col.
-            const int first = triangular ? a + lower_rank : 0;
+            const int first = triangular ? first_upper_column(grid, a) : 0;
             const int active_cols = nc - first;
-            if (active_cols == 0) continue;
+            if (active_cols <= 0) continue;
             const int m = active_cols * ao, outputs = 2 * active_cols * ao * ao;
             if (triangular) computed_tiles += active_cols;
             blas(GPU_BLAS(DgemmStridedBatched)(engine.handle,gpu::transpose,gpu::no_transpose,
@@ -240,35 +244,41 @@ __global__ void orient_local_weighted(const double *tmp, double *out, int count,
     out[i]=tmp[i-pos+input];
 }
 
-// Both products use one native W tile per local output atom pair.
-void mpi_local_weighted(int cells, const double *w, const double *field, double *out,
+constexpr int mpi_weighted_chunk = 256;
+
+// Both products use one native W tile per local output atom pair. GEMM finishes
+// reading a chunk before its scratch result replaces those input tiles.
+void mpi_local_weighted(int cells, const double *w, double *field,
                         bool h21, Engine &engine) {
     constexpr int ao=dense22::ao, aux=dense22::aux, tile=dense22::tile;
-    constexpr int block=256;
     const double one=1.0,zero=0.0;
     Buffer<double> tmp;
-    tmp.reserve(size_t(std::min(cells,block))*tile);
-    for (int first=0;first<cells;first+=block) {
-        const int count=std::min(block,cells-first);
+    tmp.reserve(size_t(std::min(cells,mpi_weighted_chunk))*tile);
+    for (int first=0;first<cells;first+=mpi_weighted_chunk) {
+        const int count=std::min(mpi_weighted_chunk,cells-first);
         blas(GPU_BLAS(DgemmStridedBatched)(engine.handle,gpu::no_transpose,
             h21 ? gpu::transpose : gpu::no_transpose,ao*ao,aux,aux,&one,
             field+size_t(first)*tile,ao*ao,tile,w+size_t(first)*aux*aux,aux,aux*aux,
             &zero,tmp.ptr(),ao*ao,tile,count));
-        orient_local_weighted<<<(count*tile+255)/256,256>>>(tmp.ptr(),out+size_t(first)*tile,count,h21);
+        orient_local_weighted<<<(count*tile+255)/256,256>>>(tmp.ptr(),field+size_t(first)*tile,count,h21);
         check(GPU_RUNTIME(GetLastError)());
     }
 }
 
-int mpi_dense_width(const Grid &grid) {
-    int width=32;
-    if (const char *v=std::getenv("GDLA_MPI_DENSE_PANEL")) {
-        char *end=nullptr;
-        const long requested=std::strtol(v,&end,10);
-        width=(end==v || *end || requested<1 || requested>128) ? 0 : int(requested);
+int mpi_dense_width(const Grid &grid, bool *fixed = nullptr) {
+    const char *value = std::getenv("GDLA_MPI_DENSE_PANEL");
+    int width = 32;
+    if (value) {
+        char *end = nullptr;
+        const long requested = std::strtol(value, &end, 10);
+        width = (end == value || *end || requested < 1 || requested > 128) ? 0 : int(requested);
     }
-    int lo=0,hi=0;
-    MPI_Allreduce(&width,&lo,1,MPI_INT,MPI_MIN,grid.comm());
-    MPI_Allreduce(&width,&hi,1,MPI_INT,MPI_MAX,grid.comm());
-    if (!lo || lo!=hi) throw std::invalid_argument("GDLA_MPI_DENSE_PANEL must match on all ranks and be in [1,128]");
-    return std::min(width,int(grid.atoms().size()));
+    // One reduction finds both width bounds and whether anybody fixed the width.
+    int options[]{width, -width, value != nullptr};
+    if (MPI_Allreduce(MPI_IN_PLACE, options, 3, MPI_INT, MPI_MAX, grid.comm()) != MPI_SUCCESS)
+        throw std::runtime_error("MPI failed to select the Gamma CWCG panel width");
+    if (!options[0] || options[0] != -options[1])
+        throw std::invalid_argument("GDLA_MPI_DENSE_PANEL must match on all ranks and be in [1,128]");
+    if (fixed) *fixed = options[2] != 0;
+    return std::min(width, int(grid.atoms().size()));
 }

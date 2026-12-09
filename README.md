@@ -124,21 +124,40 @@ Single-rank calls gather their panels locally on the device.
 
 ### Paired real Γ CWCG on multiple GPUs
 
-When the distributed paired path is enabled with `GDLA_MPI_DENSE_PAIR=1`,
-it retains both device layouts of the most recently used coefficient field
-across signed time pairs. With GPU-aware MPI it also reuses one device
-broadcast buffer per rank across the contraction phases and cached time pairs.
-Its capacity follows the largest local owner contribution for the selected
-panel width. `GDLA_MPI_DENSE_CACHE_C=0` selects the original
+When both signed Green fields are submitted together, CUDA and HIP
+automatically try paired CWCG for the distributed real Γ atom-pair layout
+with 13 orbital and 61 auxiliary functions per atom. Local tile and panel
+sizes must fit the GPU kernel index limits. The automatic path requires
+at least 80 percent of the atom pairs in C, W and each G field. With full
+W and G fields, it also accepts C coverage of at least 60 percent when
+the symmetry check passes and both triangular closures are enabled.
+It halves the default panel width as needed to fit the largest live
+contraction workspace on every rank. An explicit `GDLA_MPI_DENSE_PANEL`
+fixes the width. A declined
+pair can be evaluated with two calls to `cal_Sigmas()`. Set
+`GDLA_MPI_DENSE_PAIR=0` to disable distributed pairing
+or `GDLA_MPI_DENSE_PAIR=1` to bypass the automatic density and workspace checks
+on a supported layout. Single-rank Dense/Fixed pairing still requires full
+atom-pair blocks.
+
+The paired path retains both device layouts of the most recently used coefficient field
+across signed time pairs. Both transports share one device broadcast buffer
+per rank across the contraction phases. GPU-aware MPI can also retain it
+with the coefficient cache. Its capacity follows the largest local owner
+contribution for the selected panel width. `GDLA_MPI_DENSE_CACHE_C=0` selects the original
 per-call upload. Replacing or freeing that coefficient field releases its
 device cache.
 
-The experimental symmetric route is limited to gfx906 with 256 atoms, DZP
-dimensions, a 2 × 2 grid, and 32-atom panels. Enable `GDLA_TEST_SYMMETRIC_CWCG=1`
-after checking block transpose symmetry in W and each signed G. It obtains the
-12 contribution from the transpose of 21. Set `GDLA_TEST_TRIANGULAR_TERM22=1`
-to compute upper atom pairs for 22, and additionally `GDLA_TEST_TRIANGULAR_H11=1`
-to do the same for the 11 closure. Each diagonal AO block is computed in full.
+With equal cyclic atom partitions and a grid whose row count is a multiple
+of its column count, the CUDA and HIP paired solvers check block-transpose
+symmetry of W and both G fields.
+When the check passes, it obtains the 12 contribution by transposing 21
+and computes the upper atom pairs for 22 and the 11 closure. Each diagonal
+AO block is computed in full. A failed check uses the full paired solver
+when all four fields meet the 80 percent coverage requirement.
+Set `GDLA_TEST_SYMMETRIC_CWCG=0` to select the full solver explicitly.
+`GDLA_TEST_TRIANGULAR_TERM22=0` disables both triangular closures, and
+`GDLA_TEST_TRIANGULAR_H11=0` disables the triangular 11 closure.
 
 Real Γ GPU polarizability uses atom-pair tiled products by default
 (`GDLA_DENSE_CHI0=0`). For uniform atom shapes, `GDLA_DENSE_CHI0=3`
