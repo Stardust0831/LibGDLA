@@ -108,6 +108,20 @@ __global__ void pack_mpi_h11_g(const double *g0, const double *g1, double *packe
     packed[offset]=(sign ? g1 : g0)[((a*nc+b)*ao+p)*ao+s];
 }
 
+__global__ void h11_weight_batch_pointers(const double *coefficients, const double *weights,
+                                          double *weighted, const double **left, const double **right,
+                                          double **product, int matrix_words, int nc, int batch) {
+    constexpr int ao = dense22::ao, aux = dense22::aux;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch) return;
+    const size_t offset = size_t(i) * matrix_words;
+    left[i] = coefficients + offset;
+    right[i] = weights + size_t(i / ao) * nc * aux * aux;
+    product[i] = weighted + offset;
+}
+
+constexpr int mpi_h11_grouped_min_panel = 32;
+
 void mpi_h11(const Grid &grid, const double *cr, const double *w, const double *g0,
              const double *g1, double *h0, double *h1, int width, bool transposed, Engine &engine) {
     constexpr int ao=dense22::ao, aux=dense22::aux, tile=dense22::tile;
@@ -119,8 +133,16 @@ void mpi_h11(const Grid &grid, const double *cr, const double *w, const double *
     Buffer<double> c, wg, greens, result;
     c.reserve(size_t(width)*nr*tile); wg.reserve(size_t(width)*nr*tile);
     greens.reserve(size_t(width)*nc*2*ao*ao); result.reserve(2*nr*tile);
+    Buffer<const double *> lhs, rhs;
+    Buffer<double *> output;
+    if (width >= mpi_h11_grouped_min_panel) {
+        lhs.reserve(width * ao);
+        rhs.reserve(width * ao);
+        output.reserve(width * ao);
+    }
     for (int begin=0; begin<n; begin+=width) {
         const int count=std::min(width,n-begin), k=count*ao;
+        const bool grouped_weighting = count >= mpi_h11_grouped_min_panel;
         const auto *cs=cstrip.get(grid,cr,tile,true,begin,count);
         const auto *ws=wstrip.get(grid,w,aux*aux,false,begin,count);
         const auto *gp=gplus.get(grid,g0,ao*ao,false,begin,count);
@@ -134,10 +156,22 @@ void mpi_h11(const Grid &grid, const double *cr, const double *w, const double *
             pack_mpi_h11_g<false><<<(gwords+255)/256,256>>>(gp,gm,greens.ptr(),nc,count);
         check(GPU_RUNTIME(GetLastError)());
         for (int b=0; b<nc; ++b) {
-            for (int p=0; p<ao; ++p) {
-                blas(GPU_BLAS(DgemmStridedBatched)(engine.handle,gpu::no_transpose,gpu::transpose,
-                    rows,aux,aux,&one,c.ptr()+p*m,rows,ao*m,ws+b*aux*aux,aux,nc*aux*aux,
-                    &zero,wg.ptr()+p*m,rows,ao*m,count));
+            const auto *wb = ws + b * aux * aux;
+            if (grouped_weighting) {
+                // Each (panel atom, orbital) has a distinct product and
+                // shares the panel atom's weight tile across orbitals.
+                const int batch = count * ao;
+                h11_weight_batch_pointers<<<(batch+255)/256,256>>>(
+                    c.ptr(), wb, wg.ptr(), lhs.ptr(), rhs.ptr(), output.ptr(), m, nc, batch);
+                check(GPU_RUNTIME(GetLastError)());
+                blas(GPU_BLAS(DgemmBatched)(engine.handle, gpu::no_transpose, gpu::transpose,
+                    rows, aux, aux, &one, lhs.ptr(), rows, rhs.ptr(), aux, &zero, output.ptr(), rows, batch));
+            } else {
+                for (int p=0; p<ao; ++p) {
+                    blas(GPU_BLAS(DgemmStridedBatched)(engine.handle,gpu::no_transpose,gpu::transpose,
+                        rows,aux,aux,&one,c.ptr()+p*m,rows,ao*m,wb,aux,nc*aux*aux,
+                        &zero,wg.ptr()+p*m,rows,ao*m,count));
+                }
             }
             const auto *gb = greens.ptr() + size_t(b)*2*ao*k;
             const int blocks = (2*nr*tile+255)/256;

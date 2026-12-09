@@ -1719,7 +1719,9 @@ static size_t mpi_dense_workspace_bytes(const Grid &grid, int width, bool reuse_
     const size_t term22 = (2 * (rows + cols) + 2) * panel * tile +
         2 * cols * ao2 * (width >= 32 ? term22_nn_parts : 1);
     const size_t weighting = std::min(cells, size_t{mpi_weighted_chunk}) * tile;
-    const size_t h11 = (3 * rows * tile + cols * (aux2 + 4 * ao2)) * panel + 2 * rows * tile;
+    const size_t h11_pointer_bytes = width >= mpi_h11_grouped_min_panel ? 3 * panel * dense22::ao * sizeof(double*) : 0;
+    const size_t h11_pointer_words = (h11_pointer_bytes + sizeof(double) - 1) / sizeof(double);
+    const size_t h11 = (3 * rows * tile + cols * (aux2 + 4 * ao2)) * panel + 2 * rows * tile + h11_pointer_words;
     // The crossed closure can retain a full AO field, its exchange slices
     // and the next GEMM result together.
     const size_t closure = 2 * (rows + cols) * panel * tile + 3 * cells * ao2;
