@@ -83,9 +83,10 @@ void mpi_dense_product(const Grid &grid, const double *first, const double *seco
     const int m = local_rows * rows, n = local_cols * cols;
     const int atoms = static_cast<int>(grid.atoms().size());
     const double one = 1., zero = 0.;
-    // These full K panels selected a much faster vendor NT kernel on gfx906.
-    const bool closure_nt = !x && !y && local_rows == local_cols &&
-        local_rows >= 32 && local_rows <= 128 && width >= 32 && supports_ct_pretranspose();
+    // The left panel pack depends on local rows, including on rectangular
+    // process grids. These dimensions favor NT on the tuned device.
+    const bool closure_nt = !x && !y && local_rows >= 32 && local_rows <= 128 &&
+        local_cols >= 32 && local_cols <= 256 && supports_ct_pretranspose();
     MpiDenseStrip left(engine.mpi_dense_payload), right(engine.mpi_dense_payload);
     Buffer<double> a, b, result;
     auto *matrix = output;
@@ -116,14 +117,16 @@ void mpi_dense_product(const Grid &grid, const double *first, const double *seco
         bands.push_back({0, 0, m, n});
     }
 
+    int transposed_panels = 0;
     for (int begin = 0; begin < atoms; begin += width) {
         const int count = std::min(atoms - begin, width), k = count * inner;
         const double *left_tiles = left.get(grid, first, rows * inner, true, begin, count);
         const double *right_tiles = right.get(grid, second, inner * cols, false, begin, count);
         a.reserve(size_t(m) * k);
         b.reserve(size_t(k) * n);
-        const bool transpose_left = closure_nt && count == 32;
+        const bool transpose_left = closure_nt && (count == 16 || count == 32);
         if (transpose_left) {
+            ++transposed_panels;
             const dim3 blocks((fused + 31) / 32, (local_rows + 3) / 4, count);
             if (kind == Product::CT)
                 pack_mpi_closure_left<true><<<blocks, 256>>>(left_tiles, a.ptr(), local_rows);
@@ -152,6 +155,9 @@ void mpi_dense_product(const Grid &grid, const double *first, const double *seco
         scatter_mpi_product_in_place(output, local_rows, local_cols, rows, cols, y);
         return;
     }
+    if (!x && !y && grid.rank() == 0 && experiment_flag("GDLA_DENSE22_AUDIT"))
+        std::fprintf(stderr, "GDLA_MPI_CLOSURE_LAYOUT kind=%s local=%dx%d panel=%d transposed_panels=%d\n",
+                     kind == Product::HC ? "HC" : "CT", local_rows, local_cols, width, transposed_panels);
     scatter_mpi_product<<<(m*n+255)/256, 256>>>(matrix, output, local_rows, local_cols,
                                                 rows, cols, y, !x && !y, grid.myrow(), grid.mycol(),
                                                 upper ? grid.nrows() : 0, grid.ncols());
