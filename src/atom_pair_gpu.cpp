@@ -1712,11 +1712,11 @@ static size_t mpi_dense_workspace_bytes(const Grid &grid, int width, bool reuse_
     const size_t resident = cells * ((reuse_coefficients ? 2 : 4) * tile + aux2 + 4 * ao2);
     const size_t payload = mpi_dense_panel_payload_words(grid, width);
 
-    // Check each contraction phase at its peak. Include the full operand
-    // strips here; the broadcasts themselves reuse the payload above.
+    // Check each contraction phase at its peak. Term 22 packs directly from
+    // the payload above and has no separate interleaved operand strips.
     const size_t two_products = 2 * panel * std::max(rows * tile + cols * ao2,
         rows * ao2 + cols * tile) + std::max(dense_scatter_scratch_words, cols * tile);
-    const size_t term22 = (3 * (rows + cols) + 2) * panel * tile +
+    const size_t term22 = (2 * (rows + cols) + 2) * panel * tile +
         2 * cols * ao2 * (width >= 32 ? term22_nn_parts : 1);
     const size_t weighting = std::min(cells, size_t{mpi_weighted_chunk}) * tile;
     const size_t h11 = (3 * rows * tile + cols * (aux2 + 4 * ao2)) * panel + 2 * rows * tile;

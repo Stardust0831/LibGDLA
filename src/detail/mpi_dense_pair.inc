@@ -17,20 +17,25 @@ __global__ void interleave_owned_k(const double *payload, double *strip, int str
 }
 
 // A row shares [local row, k] and a column shares [k, local col]. Group all
-// k values of the same owner into one message; consumers see the natural k order.
+// k values of the same owner into one message.
 class MpiDenseStrip {
     Buffer<double> storage_, payload_;
     double *const shared_payload_;
 
+    static int outer_atoms(const Grid &grid, bool row) {
+        return static_cast<int>(row ? grid.row_atoms().size() : grid.col_atoms().size());
+    }
+
 public:
     explicit MpiDenseStrip(double *shared_payload) : shared_payload_(shared_payload) {}
 
-    const double *get(const Grid &grid, const double *field, int words, bool row, int begin, int count) {
+    template<class Consume>
+    void visit_owners(const Grid &grid, const double *field, int words, bool row, int begin, int count,
+                      Consume consume) {
         const int owners = row ? grid.ncols() : grid.nrows();
         const int coord = row ? grid.mycol() : grid.myrow();
-        const int outer = static_cast<int>(row ? grid.row_atoms().size() : grid.col_atoms().size());
+        const int outer = outer_atoms(grid, row);
         const int stride = outer * words;
-        storage_.reserve(size_t(count) * stride);
         for (int root = 0; root < owners; ++root) {
             const int first = (root - begin % owners + owners) % owners;
             if (first >= count) continue;
@@ -41,7 +46,7 @@ public:
                 payload = payload_.ptr();
             }
             // MPI completes the broadcast synchronously; CCL enqueues it on
-            // the same stream as this interleave and the next GPU producer.
+            // the same stream as the consumer and the next GPU producer.
             if (root == coord) {
                 pack_owned_k<<<(n+255)/256,256>>>(field, payload, words, outer,
                     static_cast<int>(grid.col_atoms().size()), (begin + first) / owners, total, row);
@@ -49,9 +54,18 @@ public:
             }
             if (owners > 1)
                 broadcast_panel(payload, n, root, row);
-            interleave_owned_k<<<(n+255)/256,256>>>(payload, storage_.ptr(), stride, total, first, owners);
-            check(GPU_RUNTIME(GetLastError)());
+            consume(payload, first, owners, total);
         }
+    }
+
+    const double *get(const Grid &grid, const double *field, int words, bool row, int begin, int count) {
+        const int stride = outer_atoms(grid, row) * words;
+        storage_.reserve(size_t(count) * stride);
+        visit_owners(grid, field, words, row, begin, count,
+                     [&](const double *payload, int first, int owners, int total) {
+            interleave_owned_k<<<(total*stride+255)/256,256>>>(payload, storage_.ptr(), stride, total, first, owners);
+            check(GPU_RUNTIME(GetLastError)());
+        });
         return storage_.ptr();
     }
 };
@@ -142,14 +156,16 @@ void mpi_h11(const Grid &grid, const double *cr, const double *w, const double *
     }
 }
 
-// Rearrange a panel from [J,center,v,s,q] to [center,sign,s,J,q,v].
-// C has one sign slot; the two X fields occupy neighboring columns in the closure.
-__global__ void pack_mpi_term22(const double *strip, double *dest, int centers, int count, int sign, int signs) {
+// Pack one owner's [J,center,v,s,q] into [center,sign,s,J,q,v],
+// taking its J positions in the full panel directly from the cyclic layout.
+__global__ void pack_mpi_term22(const double *strip, double *dest, int centers, int count,
+                                int first, int owners, int sign, int signs) {
     constexpr int ao=dense22::ao, aux=dense22::aux, tile=dense22::tile;
     __shared__ double block[32][33];
-    const int j=blockIdx.z/centers, center=blockIdx.z%centers;
+    const int owner_j=blockIdx.z/centers, center=blockIdx.z%centers;
+    const int j=first+owner_j*owners;
     const int sq0=blockIdx.x*32, v0=blockIdx.y*32, sq=sq0+threadIdx.x;
-    const double *src=strip+(j*centers+center)*tile;
+    const double *src=strip+(owner_j*centers+center)*tile;
     for (int r=threadIdx.y; r<32; r+=blockDim.y)
         if (v0+r<aux && sq<ao*ao) block[r][threadIdx.x]=src[(v0+r)*ao*ao+sq];
     __syncthreads();
@@ -172,7 +188,7 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
     constexpr int ao=dense22::ao, aux=dense22::aux, tile=dense22::tile;
     const int nr=grid.row_atoms().size(), nc=grid.col_atoms().size(), n=grid.atoms().size();
     const double one=1.0,zero=0.0;
-    MpiDenseStrip xs(engine.mpi_dense_payload), cs(engine.mpi_dense_payload);
+    MpiDenseStrip strip(engine.mpi_dense_payload);
     Buffer<double> c,x,wc,result,transposed_x;
     c.reserve(size_t(width)*nc*tile); wc.reserve(size_t(width)*nc*tile);
     x.reserve(size_t(2)*width*nr*tile);
@@ -188,16 +204,17 @@ void mpi_term22(const Grid &grid, const double *cr, const double *w, const doubl
     const dim3 threads(32,8);
     for (int begin=0; begin<n; begin+=width) {
         const int count=std::min(width,n-begin), k=count*ao*aux;
-        const dim3 cb((ao*ao+31)/32,(aux+31)/32,count*nc);
-        const dim3 xb(cb.x,cb.y,count*nr);
-        const auto *cp=cs.get(grid,cr,tile,false,begin,count);
-        pack_mpi_term22<<<cb,threads>>>(cp,c.ptr(),nc,count,0,1);
-        check(GPU_RUNTIME(GetLastError)());
-        for (int z=0;z<2;++z) {
-            const auto *xp=xs.get(grid,z ? x1 : x0,tile,true,begin,count);
-            pack_mpi_term22<<<xb,threads>>>(xp,x.ptr(),nr,count,z,2);
-            check(GPU_RUNTIME(GetLastError)());
-        }
+        const auto pack = [&](const double *field, double *packed, bool row, int centers, int sign, int signs) {
+            strip.visit_owners(grid, field, tile, row, begin, count,
+                               [&](const double *payload, int first, int owners, int total) {
+                const dim3 blocks((ao*ao+31)/32, (aux+31)/32, total*centers);
+                pack_mpi_term22<<<blocks,threads>>>(payload, packed, centers, count, first, owners, sign, signs);
+                check(GPU_RUNTIME(GetLastError)());
+            });
+        };
+        pack(cr, c.ptr(), false, nc, 0, 1);
+        pack(x0, x.ptr(), true, nr, 0, 2);
+        pack(x1, x.ptr(), true, nr, 1, 2);
         for (int a=0; a<nr; ++a) {
             const int first = triangular ? first_upper_column(grid, a) : 0;
             const int active_cols = nc - first;
