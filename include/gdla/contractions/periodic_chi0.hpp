@@ -2,6 +2,7 @@
 #pragma once
 #include "periodic_gw.hpp"
 #include "detail/periodic_chi_resident.hpp"
+#include "detail/periodic_chi_memory.hpp"
 #include <gdla/gdla_config.h>
 #include <algorithm>
 #include <cstdlib>
@@ -210,6 +211,9 @@ public:
             dispatch_=route;
             return;
         }
+        auto& ledger=ChiMemoryLedger::instance();
+        ledger.reset_peaks();
+        ledger.mark("begin");
         Verdict verdict(comm_->value);
         try {
             std::map<int,std::vector<Key>> c_by_atom;
@@ -282,17 +286,33 @@ public:
                 });
                 verdict.agree();
                 Tiles fetched_c=fetch_needed(C,cs_store,want_c,verdict);
+                ChiCharge fetched_charge(ChiBuffer::CFetch,tile_bytes(fetched_c));
+                ledger.mark("c_fetched");
                 verdict.run([&] {
+                    ChiTimer timer(ChiPhase::Pack);
                     // Only pack atoms not already in cached_sites_ so GPU coefficient pointers stay valid.
-                    Tiles missing_c;
-                    for (auto& [k,t]:fetched_c)
-                        if (!cached_c_atoms_.count(k[0])) missing_c.emplace(k,std::move(t));
-                    auto packed=pack_chi_sites(missing_c);
-                    for (auto& [atom,site]:packed) {
-                        cached_sites_.emplace(atom,std::move(site));
-                        cached_c_atoms_.insert(atom);
+                    // Pack one atom at a time and drop its fetched tiles at once, so the
+                    // fetched copy and the packed panels never coexist in full.
+                    const bool right=keep_right_c();
+                    for (auto it=fetched_c.begin();it!=fetched_c.end();) {
+                        const int atom=it->first[0];
+                        auto end=it;
+                        std::vector<const std::pair<const Key,RI::Tensor<T>>*> tiles;
+                        for (;end!=fetched_c.end() && end->first[0]==atom;++end) tiles.push_back(&*end);
+                        if (!cached_c_atoms_.count(atom)) {
+                            auto site=pack_chi_site(tiles,right);
+                            cached_left_bytes_+=site.left.size()*sizeof(T);
+                            cached_right_bytes_+=site.right.size()*sizeof(T);
+                            cached_sites_.emplace(atom,std::move(site));
+                            cached_c_atoms_.insert(atom);
+                            left_charge_.set(ChiBuffer::CLeft,cached_left_bytes_);
+                            right_charge_.set(ChiBuffer::CRight,cached_right_bytes_);
+                        }
+                        it=fetched_c.erase(it,end);
+                        fetched_charge.set(tile_bytes(fetched_c));
                     }
                     cached_c_store_=&cs_store;
+                    ledger.mark("c_packed");
                 });
                 verdict.agree();
             }
@@ -316,6 +336,8 @@ public:
             verdict.agree();
             Tiles pos=fetch_needed(G,pos_store,want_pos,verdict);
             Tiles neg=fetch_needed(G,neg_store,want_neg,verdict);
+            ChiCharge g_charge(ChiBuffer::G,tile_bytes(pos)+tile_bytes(neg));
+            ledger.mark("g_fetched");
 
             const auto& cs=cached_sites_;
             const auto& left=left_all[rank_];
@@ -354,6 +376,15 @@ public:
                     for (const auto& k:local) crossed.insert(key(k[1],k[0],displacement({},{},cell(k),period_)));
             });
             Tiles sums;
+            ChiCharge out_charge;
+            const std::vector<Key> keys(local.begin(),local.end());
+            std::vector<periodic_detail::ChiCloseScratch<T>> scratch{};
+            scratch.resize(std::size_t(thread_count()));
+            // Words of one host round of direct X (LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB,
+            // default 1024); a panel larger than a round gets a round of its own.
+            unsigned long long round_words=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB",1024);
+            if (share) MPI_Allreduce(MPI_IN_PLACE,&round_words,1,MPI_UNSIGNED_LONG_LONG,MPI_MIN,x_comm);
+            if (!round_words) throw std::invalid_argument("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB must be positive");
             for (bool swapped:{false,true}) {
                 const auto& outer=swapped?neg:pos;
                 const auto& inner=swapped?pos:neg;
@@ -370,52 +401,68 @@ public:
                     if (share) verdict.agree();
                     continue;
                 }
-                // With shared X each rank computes every ranks-th X panel, then
-                // each producer broadcasts its panels.
-                std::vector<ChiHalfPanel<T>> x_panels;
-                ChiHalfExchange<T> exchange;
-                Tiles x;
+                // Direct X streams through bounded rounds. With shared X the panels
+                // of a round are split over the ranks and gathered in place; every
+                // output owner then closes the round before the buffer is reused.
+                ChiXRounds<T> rounds;
+                Tiles y;
+                ChiCharge y_charge;
+                std::vector<RI::Tensor<T>*> outs(keys.size());
+                std::vector<const T*> direct_g(keys.size()),crossed_y(keys.size());
+                std::vector<char> have(keys.size(),0);
                 verdict.run([&] {
-                    x_panels=chi_half_panels(cs,inner,left,ao_,period_,false);
-                    if (share) exchange.plan(x_panels,ranks_);
-                    x=chi_half(*blas_,x_panels,inner,period_,false,share?rank_:0,share?ranks_:1);
+                    std::vector<std::size_t> ends;
+                    auto panels=chi_x_panels(cs,inner,left,ao_,period_,std::size_t(round_words),ends);
+                    rounds.plan(std::move(panels),std::move(ends),share?ranks_:1);
+                    {
+                        ChiTimer timer(ChiPhase::YBuild);
+                        y=chi_half_y(chi_half_panels(cs,outer,right,ao_,period_,true,stream_y?&crossed:nullptr),
+                                     outer,period_,y_charge);
+                    }
+                    ledger.mark("y_built");
+                    out_charge.set(ChiBuffer::Output,output_bytes(local));
+                    for (std::size_t i=0;i<keys.size();++i) {
+                        const auto& k=keys[i];
+                        auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
+                        outs[i]=&it->second;
+                        have[i]=fresh?0:1;
+                        const auto g=outer.find(k);
+                        direct_g[i]=g==outer.end()?nullptr:g->second.ptr();
+                        const auto m=y.find(key(k[1],k[0],displacement({},{},cell(k),period_)));
+                        crossed_y[i]=m==y.end()?nullptr:m->second.ptr();
+                    }
                 });
-                if (share) {
-                    verdict.agree();
-                    require(x_comm,exchange.run(x_panels,x,x_comm,rank_,ranks_),"Periodic chi0 X exchange failed");
-                }
-                verdict.run([&] {
-                    auto y=chi_half(*blas_,chi_half_panels(cs,outer,right,ao_,period_,true,stream_y?&crossed:nullptr),
-                                    outer,period_,true);
-                    if (local.size()>1) {
-                        std::vector<Key> keys(local.begin(),local.end());
-                        std::vector<RI::Tensor<T>*> outs(keys.size());
-                        std::vector<char> was_fresh(keys.size(),0);
-                        std::vector<char> kept(keys.size(),0);
-                        for (std::size_t i=0;i<keys.size();++i) {
-                            auto [it,fresh]=sums.try_emplace(keys[i],shape(W,keys[i],ao_,aux_));
-                            outs[i]=&it->second;
-                            was_fresh[i]=fresh?1:0;
-                        }
+                if (share) verdict.agree();
+                for (std::size_t r=0;r<rounds.rounds();++r) {
+                    verdict.run([&] {
+                        ChiTimer timer(ChiPhase::XProduce);
+                        rounds.produce(r,inner,period_,share?rank_:0,share?ranks_:1);
+                    });
+                    if (share) {
+                        verdict.agree();
+                        ChiTimer timer(ChiPhase::XExchange);
+                        require(x_comm,rounds.exchange(x_comm),"Periodic chi0 X exchange failed");
+                    }
+                    if (!r) ledger.mark(swapped ? "x_round0_neg" : "x_round0_pos");
+                    verdict.run([&] {
+                        ChiTimer timer(ChiPhase::Close);
                         ChiWorkerErrors errors;
-                        #pragma omp parallel for schedule(dynamic)
+                        auto find=[&](const Key& k) { return rounds.find(k); };
+                        #pragma omp parallel for schedule(dynamic) if(keys.size()>1)
                         for (std::size_t i=0;i<keys.size();++i) {
                             errors.run([&] {
                                 const auto& k=keys[i];
-                                if (chi_close(*blas_,k,cs.at(k[0]),cs.at(k[1]),period_,x,y,outer,*outs[i],!was_fresh[i]))
-                                    kept[i]=1;
+                                have[i]=chi_close(k,cs.at(k[0]),cs.at(k[1]),period_,find,direct_g[i],crossed_y[i],
+                                                  outs[i]->ptr(),have[i]!=0,scratch[thread_index()])?1:0;
                             });
                         }
                         errors.rethrow();
-                        for (std::size_t i=0;i<keys.size();++i)
-                            if (!kept[i]) sums.erase(keys[i]);
-                    } else {
-                        for (const auto& k:local) {
-                            auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
-                            if (!chi_close(*blas_,k,cs.at(k[0]),cs.at(k[1]),period_,x,y,outer,it->second,!fresh))
-                                sums.erase(it);
-                        }
-                    }
+                    });
+                }
+                verdict.run([&] {
+                    for (std::size_t i=0;i<keys.size();++i)
+                        if (!have[i]) sums.erase(keys[i]);
+                    ledger.mark(swapped ? "closed_neg" : "closed_pos");
                 });
             }
             verdict.run([&] {
@@ -424,8 +471,11 @@ public:
 #endif
                 for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
                 route.mirrored=add_mirrors(local,mirrors,route.conjugate,result);
+                out_charge.set(ChiBuffer::Output,2*output_bytes(local));
+                ledger.mark("mirrored");
             });
             verdict.agree();
+            ledger.report(comm_->value,"cal_chi0s");
         } catch (...) {
             clear_site_cache();
             throw;
@@ -485,7 +535,36 @@ private:
         }
         return added;
     }
+    std::size_t output_bytes(const std::vector<Key>& keys) const {
+        std::size_t bytes=0;
+        for (const auto& k:keys) bytes+=sizeof(T)*aux_.at(k[0])*aux_.at(k[1]);
+        return bytes;
+    }
+    // The host closures read the right layout of C from a packed copy unless
+    // LIBGDLA_PERIODIC_CHI0_C=left asks them to gather it per neighbour from
+    // the left layout. The GPU builds its right layout on the device.
+    bool keep_right_c() const {
+        if (blas_->uses_gpu()) return false;
+        const char* mode=std::getenv("LIBGDLA_PERIODIC_CHI0_C");
+        return !(mode && std::string_view(mode)=="left");
+    }
+    static int thread_count() {
+#ifdef _OPENMP
+        return omp_get_max_threads();
+#else
+        return 1;
+#endif
+    }
+    static int thread_index() {
+#ifdef _OPENMP
+        return omp_get_thread_num();
+#else
+        return 0;
+#endif
+    }
     void clear_site_cache() {
+        cached_left_bytes_=cached_right_bytes_=0;
+        left_charge_.release(); right_charge_.release();
         cached_sites_.clear();
         cached_c_atoms_.clear();
         cached_c_store_=nullptr;
@@ -513,6 +592,7 @@ private:
         std::map<int,std::vector<T>> send_bufs,recv_bufs;
         std::map<int,std::vector<std::pair<Key,int>>> recv_items;
         std::vector<MPI_Request> reqs;
+        ChiCharge buffers;
         verdict.run([&] {
             for (const auto& k:want[rank_]) {
                 const int owner=store.owner.at(k);
@@ -544,6 +624,10 @@ private:
             }
             for (const auto& [peer,buf]:send_bufs) total_reqs+=chunks(buf.size());
             reqs.reserve(total_reqs);
+            std::size_t words=0;
+            for (const auto& [peer,buf]:send_bufs) words+=buf.size();
+            for (const auto& [peer,buf]:recv_bufs) words+=buf.size();
+            buffers.set(field==C ? ChiBuffer::CFetch : ChiBuffer::G,words*sizeof(T));
         });
         verdict.agree();
         auto post=[&](T* ptr,std::size_t n,int peer,bool recv) {
@@ -601,6 +685,8 @@ private:
     std::map<std::string,CInput> cs_;
     std::map<std::string,Store> positive_,negative_;
     const Store* cached_c_store_=nullptr;
+    std::size_t cached_left_bytes_=0,cached_right_bytes_=0;
+    periodic_detail::ChiCharge left_charge_,right_charge_;
     std::set<int> cached_c_atoms_;
     Sites cached_sites_;
 };

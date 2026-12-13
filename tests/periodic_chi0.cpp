@@ -352,6 +352,19 @@ int main(int argc,char** argv) {
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::local_y,Symmetry::transpose);
         verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::translation,Symmetry::automatic,0);
     }
+    // Host X in rounds of a few panels, and closures that gather the right
+    // layout of C from its left layout, on the shared, atom-pair and local-y routes.
+    if (!gpu) {
+        setenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB","0.0005",1);
+        setenv("LIBGDLA_PERIODIC_CHI0_C","left",1);
+        verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::automatic,Symmetry::transpose);
+        verify<std::complex<double>>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off);
+        verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::atom_pair,Symmetry::hermitian);
+        if (ranks>1) verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::local_y,Symmetry::transpose);
+        unsetenv("LIBGDLA_PERIODIC_CHI0_C");
+        verify<double>(rank,ranks,Cell{4,2,1},gpu,Layout::automatic,Symmetry::transpose);
+        unsetenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB");
+    }
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
     // The sparse C fixture still spans more than 128 AO columns here.
     // This also exercises partial neighbors at a reduction-slice boundary.
@@ -369,6 +382,19 @@ int main(int argc,char** argv) {
                 verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::off,1);
                 verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::transpose,1);
                 verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::hermitian,1);
+                // At 59x2 each atom's X is a 512-word and a 196-word panel and the
+                // largest Y group of a rank holds 118 to 236 words, so an arena of
+                // 780 words runs every atom in two X batches with its Y beside them.
+                setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","0.00595",1);
+                verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::transpose,1);
+                verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off,1);
+                setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","0.0119",1);
+                verify<std::complex<double>>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::hermitian,1);
+                // At 59x4 the first partner block (1024 words) exceeds an arena of
+                // 1100 words less Y, so it is cut between its panels.
+                setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","0.00839",1);
+                verify<double>(rank,ranks,Cell{59,4,1},gpu,Layout::shared_x,Symmetry::transpose,1);
+                unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
             }
         }
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::atom_pair,Symmetry::hermitian);

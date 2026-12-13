@@ -274,16 +274,21 @@ for (auto tau : times) {
 }
 ```
 
-The solver folds relative cells and screens the combined input. For each sign order it contracts C with the translated Green function in panels of up to 256 target orbital columns (a single wider atom stays intact). It uses the resulting pair intermediates in the direct and crossed terms. The crossed term uses a plain transpose, including for complex inputs. Each output atom-pair and cell has one MPI owner. The direct term uses scratch for one output at a time. The GPU keeps the right-hand coefficient panels across time points and the intermediate between its two direct GEMMs on the device. Replacing or freeing C clears the cached panels.
+The solver folds relative cells and screens the combined input. For each sign order it contracts C with the translated Green function in panels of up to 256 target orbital columns of one partner atom (a single wider atom stays intact). It uses the resulting pair intermediates in the direct and crossed terms. The crossed term uses a plain transpose, including for complex inputs. Each output atom-pair and cell has one MPI owner. The direct term adds one neighbour (J, T′) of the right atom at a time, so the scratch of each thread is one neighbour wide and does not grow with the number of cells. The GPU uploads the left coefficient panels of every atom once and keeps them across time points. When the closure moves to another right atom, the GPU transposes that atom's right-hand panels from the resident left panels into one device buffer. The intermediate between the two direct GEMMs also stays on the device. Replacing or freeing C clears the cached panels.
 
 This implementation targets small primitive cells with several translations.
 Each screened C or G tile has one persistent owner. Every rank holds the
 global directory of keys and owners. In `cal_chi0s()`, each rank fetches
-C tiles on demand and caches two packed host layouts for the sites it needs.
+C tiles on demand and caches packed host layouts for the sites it needs:
+two layouts on the CPU and only the left one on the GPU. With
+`LIBGDLA_PERIODIC_CHI0_C=left` a CPU rank also keeps only the left layout
+and gathers the right-hand window of each neighbour in the closure. This
+saves one copy of C, and a MgO k888 call took 2.6% longer.
 It fetches the required subsets of both signed G fields on each call.
-The directory, overlapping subsets, cached coefficients and assembled X
-can still limit memory scaling for large cells or fine meshes. Irreducible
-output sectors require a different solver.
+The directory, overlapping subsets, cached coefficients and the crossed
+half product Y can still limit memory scaling for large cells or fine
+meshes. X passes through bounded rounds or batches, described below.
+Irreducible output sectors require a different solver.
 
 The solver can skip one block of each mirror pair of outputs. To enable
 mirroring, both signed Green functions must obey the chosen relation after
@@ -305,7 +310,7 @@ transport, GPU runs default to atom-pair and `set_parallel` rejects an
 explicit shared-X request on every rank. See the
 [build requirements](docs/contraction-tuning.md#periodic-polarizability).
 
-On four gfx906 DCUs with MgO k888 inputs and the MPI exchange, the shared-X layout took 9.1 s per χ₀ call with the transpose symmetry, against 15.2 s for the atom-pair layout. CPU runs share X by default through host MPI: each rank computes every N-th X panel and the ranks broadcast them. With the same inputs and symmetry on 4 ranks × 7 cores, a χ₀ call took 180 s, against 278 s for the atom-pair layout; the node's peak memory rose from 22.1 to 27.4 GiB because every rank holds the whole X. Set `LIBGDLA_PERIODIC_CHI0_LAYOUT=atom-pair`, `local-y` or `shared-x` on all ranks to replace the default, or select a layout with `use_translation_grid` or `use_local_crossed_half` before `set_parallel`. The exchange runs only when every rank has the same left atoms and, on the GPU, a device output buffer; otherwise each rank computes its own X. The translation-grid and local-y layouts build the crossed half-product Y only for the outputs a rank owns. On the CPU, local-y keeps the atom-pair owners and took 239 s at 19.7 GiB in the same test. `chi.last_dispatch()` reports the route of the last call on that rank, including whether X was exchanged, whether mirrors were conjugated and how many blocks were returned as mirrors.
+On four gfx906 DCUs with MgO k888 inputs and the MPI exchange, the shared-X layout took 9.1 s per χ₀ call with the transpose symmetry, against 15.2 s for the atom-pair layout. The GPU produces X in batches that fit `LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB` (default 2048 MiB; ranks that share X use the smallest value). This budget also reserves room for the largest crossed half product Y. The outputs a rank owns must fit `LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB` (default 1024 MiB), otherwise `cal_chi0s` throws on every rank. CPU runs share X by default through host MPI. The X panels are ordered by translation and cut into rounds of at most `LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB` (default 1024 MiB; ranks that share X use the smallest value). In each round every rank computes every N-th panel, `MPI_Allgatherv` gives every rank the whole round, and the closures add the terms that read it before the next round starts. A rank therefore holds one round of X instead of the whole X. With the same inputs and symmetry on 4 ranks × 7 cores, a χ₀ call took 180 s, against 278 s for the atom-pair layout. With the full auxiliary basis (647 functions on Mg and 514 on O), the rounds and the one-neighbour scratch reduced the peak node memory of a k888 χ₀ call from 85.6 to 7.6 GiB on four nodes with one 28-core rank each and cut its time from 556 to 506 s. On eight such nodes, peak memory fell from 84.1 to 6.8 GiB and the time from 317 to 276 s. On 12 gfx906 DCUs the same call took 22.5 s with at most 6.0 GiB per device. Set `LIBGDLA_PERIODIC_CHI0_LAYOUT=atom-pair`, `local-y` or `shared-x` on all ranks to replace the default, or select a layout with `use_translation_grid` or `use_local_crossed_half` before `set_parallel`. The exchange runs only when every rank has the same left atoms and, on the GPU, a device output buffer; otherwise each rank computes its own X. The translation-grid and local-y layouts build the crossed half-product Y only for the outputs a rank owns. On the CPU, local-y keeps the atom-pair owners and took 239 s at 19.7 GiB in the same test. `chi.last_dispatch()` reports the route of the last call on that rank, including whether X was exchanged, whether mirrors were conjugated and how many blocks were returned as mirrors. With `LIBGDLA_CHI0_MEMORY` set on all ranks, every call prints, on standard error, the peak bytes of each internal buffer class, the time of each stage and a per-rank timeline. The report is collective, so the variable must be set on every rank or on none.
 
 ## Build and test
 

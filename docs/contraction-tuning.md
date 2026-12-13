@@ -26,8 +26,9 @@ each rank caches packed C for the sites it needs and fetches the required
 tiles of both signed G fields. These subsets can overlap across ranks.
 
 The layouts below change how ranks form the intermediate products X and Y.
-With shared X, each CPU rank assembles the full X for the current sign.
-Each GPU rank assembles X one left atom at a time.
+A CPU rank holds one round of X at a time. With shared X, each rank computes
+part of every round and the ranks gather it. A GPU rank produces X in
+batches that fit its device budget. See [memory budgets](#memory-budgets).
 
 | `LIBGDLA_PERIODIC_CHI0_LAYOUT` | When to try it | Constraint or cost |
 |---|---|---|
@@ -65,6 +66,24 @@ After `cal_chi0s()`, inspect `chi.last_dispatch()`. A true `translation_grid`
 can coexist with `shared_x == false`. Exchange requires multiple ranks,
 identical left-atom sets and, on GPU, device output buffers on every rank.
 Otherwise each rank computes its own X.
+
+### Memory budgets
+
+The MgO k888 results in the [README](../README.md#periodic-polarizability)
+used the defaults. Set each variable to the same value on every rank. Ranks
+that share X use the smallest X budget.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB` | 1024 | Caps one CPU round of X. Smaller rounds lower peak memory and add exchanges. |
+| `LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB` | 2048 | Caps one GPU batch of X, including room for the largest crossed half product Y. |
+| `LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB` | 1024 | Holds the outputs a rank owns on the device. If they do not fit, `cal_chi0s` throws on every rank. |
+| `LIBGDLA_PERIODIC_CHI0_C=left` | unset | Keeps one packed C layout on a CPU rank and gathers right-hand windows per neighbour. Saves one copy of C; MgO k888 took 2.6% longer. |
+
+A budget must be positive. To see where memory goes, set `LIBGDLA_CHI0_MEMORY`
+on every rank or on none. Each call then prints the peak bytes of each
+internal buffer class, stage times and a per-rank timeline on standard error.
+The report adds collective calls, so leave it unset for timing runs.
 
 ### When is mirroring valid?
 

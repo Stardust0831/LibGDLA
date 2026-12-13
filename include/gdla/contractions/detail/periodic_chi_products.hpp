@@ -1,8 +1,13 @@
 // Site-centered panels for the direct and crossed periodic polarizability terms.
 #pragma once
 #include "periodic_products.hpp"
+#include "periodic_chi_memory.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <exception>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <memory>
 #include <gdla/gdla_config.h>
 #if __has_include(<ddla/ddla_config.h>)
@@ -21,11 +26,16 @@ template<class T> class ChiProducts {
 #if DDLA_HAS_GPU
     struct Device {
         detail::GPU_Backend::Queue queue;
-        ddla::vector<T> left,right,result;
+        ddla::vector<T> right,result;
+        // Packed C on the device: the left panel of every site, keyed by its
+        // host panel, and the right layout of one site at a time.
         std::map<const T*,ddla::vector<T>> coefficients;
-        const T* half_coefficient=nullptr;
+        ddla::vector<T> site_right;
+        const T* site_right_key=nullptr;
+        ChiCharge scratch_charge,coefficient_charge,right_charge;
+        std::size_t coefficient_bytes=0;
         explicit Device(detail::GPU_Backend::Queue handle)
-            : queue(handle),left(handle),right(handle),result(handle) {}
+            : queue(handle),right(handle),result(handle),site_right(handle) {}
     };
     // Retire the device buffers before releasing the queue.
     std::shared_ptr<detail::GPU_Backend::Context> context_;
@@ -47,7 +57,11 @@ public:
 #if DDLA_HAS_GPU
         if (device_) {
             device_->coefficients.clear();
-            device_->half_coefficient=nullptr;
+            device_->coefficient_bytes=0;
+            device_->coefficient_charge.release();
+            device_->site_right.reset();
+            device_->site_right_key=nullptr;
+            device_->right_charge.release();
         }
 #endif
     }
@@ -61,46 +75,40 @@ public:
 #if DDLA_HAS_GPU
     gpu::Queue queue() const { return device_->queue; }
     T* half_to_device(int m,int n,int k,const T* coefficient,const T* panel) {
-        return multiply_device(m,n,k,coefficient,panel,nullptr,false,true);
-    }
-    T* right_coefficient(const T* c,std::size_t size) {
         auto& d=*device_;
-        auto [it,inserted]=d.coefficients.try_emplace(c,d.queue);
+        const auto q=d.queue;
+        const auto nb=std::size_t(k)*n,nc=std::size_t(m)*n;
+        d.right.resize(nb); d.result.resize(nc);
+        d.scratch_charge.set(ChiBuffer::DeviceScratch,(d.right.size()+d.result.size())*sizeof(T));
+        const T* left=resident_left(coefficient,std::size_t(m)*k);
+        gpu::upload(nb,panel,d.right.data(),q);
+        ddla::gemm(q,'N','N',n,m,k,T(1),d.right.data(),n,left,k,T(0),d.result.data(),n);
+        return d.result.data();
+    }
+    // The left panel of a site stays on the device while C is unchanged:
+    // every X and Y panel of every batch and time point reads it.
+    const T* resident_left(const T* host,std::size_t size) {
+        auto& d=*device_;
+        auto [it,inserted]=d.coefficients.try_emplace(host,d.queue);
         if (inserted) {
             it->second.resize(size);
-            gpu::upload(size,c,it->second.data(),d.queue);
+            d.coefficient_bytes+=size*sizeof(T);
+            d.coefficient_charge.set(ChiBuffer::DeviceC,d.coefficient_bytes);
+            gpu::upload(size,host,it->second.data(),d.queue);
         }
         return it->second.data();
     }
-#endif
-    void direct(int u,int p,int v,int s,int width,const T* x,const T* g,const T* c,T* out,bool add) {
-        const int rows=count({std::size_t(u),std::size_t(width)});
-        const int inner=count({std::size_t(s),std::size_t(width)});
-        std::vector<T> f(std::size_t(rows)*s);
-        gemm(false,false,rows,s,p,x,g,f.data());
-        gemm(false,true,u,v,inner,f.data(),c,out,add);
-    }
-    void multiply(int m,int n,int k,const T* a,const T* b,T* c,bool bt=false,bool add=false) {
-        gemm(false,bt,m,n,k,a,b,c,add);
-    }
-private:
-#if DDLA_HAS_GPU
-    T* multiply_device(int m,int n,int k,const T* a,const T* b,const T* prior,bool bt,bool cache_left) {
+    // The right layout of one site, keyed by its host left panel. The second
+    // member is true when the caller must fill it for another site.
+    std::pair<T*,bool> right_slot(const T* key,std::size_t size) {
         auto& d=*device_;
-        const auto q=d.queue;
-        const auto na=std::size_t(m)*k,nb=std::size_t(k)*n,nc=std::size_t(m)*n;
-        d.left.resize(na); d.right.resize(nb); d.result.resize(nc);
-        // Consecutive image panels for one site use the same packed C.
-        if (!cache_left || d.half_coefficient!=a) {
-            d.half_coefficient=nullptr;
-            gpu::upload(na,a,d.left.data(),q);
-            if (cache_left) d.half_coefficient=a;
+        const bool fill=d.site_right_key!=key;
+        if (fill) {
+            d.site_right.resize(size);
+            d.right_charge.set(ChiBuffer::DeviceC,d.site_right.capacity()*sizeof(T));
+            d.site_right_key=key;
         }
-        gpu::upload(nb,b,d.right.data(),q);
-        if (prior) gpu::upload(nc,prior,d.result.data(),q);
-        ddla::gemm(q,bt?'T':'N','N',n,m,k,T(1),d.right.data(),bt?k:n,
-                   d.left.data(),k,prior?T(1):T(0),d.result.data(),n);
-        return d.result.data();
+        return {d.site_right.data(),fill};
     }
 #endif
 };
@@ -132,38 +140,40 @@ template<class T> struct ChiSite {
     std::vector<T> left,right;
 };
 
+// Packs the C tiles of one atom, given in key order, into its left panel
+// (aux, AO, partner AO). The right panel (aux, partner AO, AO) is built only
+// on request: the host closures can gather it per neighbour instead, and the
+// GPU builds its own copy on the device.
 template<class T>
-std::map<int,ChiSite<T>> pack_chi_sites(const ChiTiles<T>& cs) {
-    std::map<int,ChiSite<T>> sites;
-    for (const auto& [k,c]:cs) {
-        auto& a=sites[k[0]];
+ChiSite<T> pack_chi_site(const std::vector<const std::pair<const Key,RI::Tensor<T>>*>& tiles,bool right) {
+    ChiSite<T> a;
+    for (const auto* tile:tiles) {
+        const auto& c=tile->second;
         a.aux=int(c.shape[0]); a.ao=int(c.shape[1]);
-        int width=int(c.shape[2]);
+        const int width=int(c.shape[2]);
         if (width>INT_MAX-a.width) throw std::length_error("Periodic chi0 AO panel too wide");
-        a.neighbors.push_back({k,a.width,width});
+        a.neighbors.push_back({tile->first,a.width,width});
         a.width+=width;
     }
-    std::vector<ChiSite<T>*> site_ptrs;
-    site_ptrs.reserve(sites.size());
-    for (auto& [atom,a]:sites) {
-        auto size=count({std::size_t(a.aux),std::size_t(a.ao),std::size_t(a.width)});
-        a.left.resize(size); a.right.resize(size);
-        site_ptrs.push_back(&a);
-    }
-    #pragma omp parallel for schedule(dynamic) if(site_ptrs.size()>1)
-    for (std::size_t si=0;si<site_ptrs.size();++si) {
-        auto& a=*site_ptrs[si];
-        for (const auto& e:a.neighbors) {
-            const T* src=cs.at(e.key).ptr();
-            for (int u=0;u<a.aux;++u) for (int p=0;p<a.ao;++p) {
-                int row=u*a.ao+p;
-                std::copy_n(src+row*e.width,e.width,a.left.data()+row*a.width+e.offset);
-                for (int i=0;i<e.width;++i)
-                    a.right[(u*a.width+e.offset+i)*a.ao+p]=src[row*e.width+i];
-            }
+    const auto size=count({std::size_t(a.aux),std::size_t(a.ao),std::size_t(a.width)});
+    a.left.resize(size);
+    if (right) a.right.resize(size);
+    const std::size_t rows=std::size_t(a.aux)*a.ao,width=std::size_t(a.width),ao=std::size_t(a.ao);
+    // Neighbours fill disjoint columns of both panels.
+    #pragma omp parallel for schedule(dynamic) if(tiles.size()>1)
+    for (std::size_t n=0;n<tiles.size();++n) {
+        const auto& e=a.neighbors[n];
+        const T* src=tiles[n]->second.ptr();
+        const std::size_t w=std::size_t(e.width);
+        for (std::size_t row=0;row<rows;++row) {
+            std::copy_n(src+row*w,w,a.left.data()+row*width+std::size_t(e.offset));
+            if (!right) continue;
+            const std::size_t u=row/ao,p=row%ao;
+            for (std::size_t i=0;i<w;++i)
+                a.right[(u*width+std::size_t(e.offset)+i)*ao+p]=src[row*w+i];
         }
     }
-    return sites;
+    return a;
 }
 
 // X_A,K(V) = sum_(I,T) C_A,I(T) G_I,K(V-T).
@@ -173,6 +183,23 @@ template<class T> struct ChiHalfPanel {
     int width;
     std::vector<ChiNeighbor> columns;
 };
+
+// Appends the sorted keys (A,K,V) of site a as panels of up to 256 AO
+// columns, which bounds the translation expansion of G. A panel holds one
+// partner atom K, so GPU X batches can end at K.
+template<class T,class It>
+void append_chi_panels(const ChiSite<T>& a,It it,It end,const Basis& ao,std::vector<ChiHalfPanel<T>>& panels) {
+    while (it!=end) {
+        ChiHalfPanel<T> panel{&a,0,{}};
+        do {
+            const int width=int(ao.at((*it)[1]));
+            if (panel.width && (width>256-panel.width || (*it)[1]!=panel.columns.back().key[1])) break;
+            panel.columns.push_back({*it++,panel.width,width});
+            panel.width+=width;
+        } while (it!=end && panel.width<256);
+        panels.push_back(std::move(panel));
+    }
+}
 
 template<class T>
 std::vector<ChiHalfPanel<T>> chi_half_panels(const std::map<int,ChiSite<T>>& sites,
@@ -203,17 +230,7 @@ std::vector<ChiHalfPanel<T>> chi_half_panels(const std::map<int,ChiSite<T>>& sit
                 keys.insert(key(atom,g[reverse?0:1],r));
             }
         }
-        for (auto it=keys.begin();it!=keys.end();) {
-            // Bound the translation expansion of G to a panel of AO columns.
-            ChiHalfPanel<T> panel{&a,0,{}};
-            do {
-                const int width=int(ao.at((*it)[1]));
-                if (panel.width && width>256-panel.width) break;
-                panel.columns.push_back({*it++,panel.width,width});
-                panel.width+=width;
-            } while (it!=keys.end() && panel.width<256);
-            panels.push_back(std::move(panel));
-        }
+        append_chi_panels(a,keys.begin(),keys.end(),ao,panels);
     }
     return panels;
 }
@@ -239,147 +256,265 @@ void pack_chi_half(const ChiHalfPanel<T>& task,const ChiTiles<T>& gs,Cell period
     }
 }
 
-// Computes panels rank, rank+ranks, ... on the host. The tiles of every panel
-// are allocated, so the shared X route can receive the other panels in place.
-template<class T>
-ChiTiles<T> chi_half(ChiProducts<T>&,const std::vector<ChiHalfPanel<T>>& panels,const ChiTiles<T>& gs,
-                     Cell period,bool reverse,int rank=0,int ranks=1) {
-    ChiTiles<T> result;
-    std::vector<std::vector<T*>> dsts(panels.size());
-    for (std::size_t i=0;i<panels.size();++i) {
-        const auto& a=*panels[i].site;
-        for (const auto& col:panels[i].columns) {
-            const RI::Shape_Vector shape{std::size_t(a.aux),std::size_t(reverse?a.ao:col.width),
-                                         std::size_t(reverse?col.width:a.ao)};
-            dsts[i].push_back(result.try_emplace(col.key,shape).first->second.ptr());
-        }
-    }
-    std::vector<std::size_t> owned;
-    for (std::size_t i=std::size_t(rank);i<panels.size();i+=std::size_t(ranks)) owned.push_back(i);
+// Computes the listed panels on the host and writes column ci of panel i to
+// target(i,ci). X tiles are (aux, partner AO, AO) and Y tiles (aux, AO, partner AO).
+// With at least one panel per thread the threads take whole panels; with
+// fewer (a round split over many ranks) the panels run one after another on
+// the threaded BLAS, so the threads do not idle.
+template<class T,class Target>
+void chi_half_compute(const std::vector<ChiHalfPanel<T>>& panels,const std::vector<std::size_t>& tasks,
+                      const ChiTiles<T>& gs,Cell period,bool reverse,Target&& target) {
     ChiWorkerErrors errors;
-    #pragma omp parallel if(owned.size()>1)
+#ifdef _OPENMP
+    const bool by_panel=tasks.size()>1 && tasks.size()>=std::size_t(omp_get_max_threads());
+#else
+    const bool by_panel=false;
+#endif
+    #pragma omp parallel if(by_panel)
     {
         std::vector<T> panel,x;
+        ChiCharge charge;
         #pragma omp for schedule(dynamic)
-        for (std::size_t oi=0;oi<owned.size();++oi) {
+        for (std::size_t ti=0;ti<tasks.size();++ti) {
             errors.run([&] {
-                const auto& task=panels[owned[oi]];
+                const auto i=tasks[ti];
+                const auto& task=panels[i];
                 const auto& a=*task.site;
                 const int n=task.width;
                 const auto rows=count({std::size_t(a.aux),std::size_t(a.ao)});
                 pack_chi_half(task,gs,period,reverse,panel);
                 x.resize(std::size_t(rows)*n);
+                charge.set(ChiBuffer::Scratch,(panel.capacity()+x.capacity())*sizeof(T));
                 gemm(false,false,rows,n,a.width,a.left.data(),panel.data(),x.data());
                 for (std::size_t ci=0;ci<task.columns.size();++ci) {
                     const auto& col=task.columns[ci];
-                    T* dst=dsts[owned[oi]][ci];
+                    T* dst=target(i,ci);
                     if (reverse) {
                         for (int r=0;r<rows;++r)
-                            std::copy_n(x.data()+std::size_t(r)*n+col.offset,col.width,dst+r*col.width);
+                            std::copy_n(x.data()+std::size_t(r)*n+col.offset,col.width,dst+std::size_t(r)*col.width);
                     } else {
                         for (int u=0;u<a.aux;++u) for (int j=0;j<col.width;++j) for (int p=0;p<a.ao;++p)
-                            dst[(u*col.width+j)*a.ao+p]=x[(std::size_t(u)*a.ao+p)*n+col.offset+j];
+                            dst[(std::size_t(u)*col.width+j)*a.ao+p]=x[(std::size_t(u)*a.ao+p)*n+col.offset+j];
                     }
                 }
             });
         }
     }
     errors.rethrow();
+}
+
+// Computes every panel of the crossed half Y into its own (aux, AO, partner AO) tile.
+template<class T>
+ChiTiles<T> chi_half_y(const std::vector<ChiHalfPanel<T>>& panels,const ChiTiles<T>& gs,Cell period,ChiCharge& charge) {
+    ChiTiles<T> result;
+    std::vector<std::vector<T*>> dsts(panels.size());
+    std::vector<std::size_t> tasks(panels.size());
+    for (std::size_t i=0;i<panels.size();++i) {
+        tasks[i]=i;
+        const auto& a=*panels[i].site;
+        for (const auto& col:panels[i].columns) {
+            const RI::Shape_Vector shape{std::size_t(a.aux),std::size_t(a.ao),std::size_t(col.width)};
+            dsts[i].push_back(result.try_emplace(col.key,shape).first->second.ptr());
+        }
+    }
+    charge.set(ChiBuffer::Y,tile_bytes(result));
+    ChiMemoryLedger::instance().mark("y_allocated");
+    chi_half_compute(panels,tasks,gs,period,true,[&](std::size_t i,std::size_t ci) { return dsts[i][ci]; });
     return result;
 }
 
-// Host exchange for the shared X route. Every rank holds the same panels and
-// computed panels rank, rank+ranks, ...; each producer then broadcasts its
-// tiles in panel order.
-template<class T> class ChiHalfExchange {
-    std::vector<std::size_t> words_;
+// Words of T in the buffer budget named by the environment variable, given
+// in MiB (fractions allowed), or fallback_mib when it is unset. Returns 0
+// for a value that is not positive, so collective callers can agree first.
+template<class T>
+std::size_t chi_budget_words(const char* name,double fallback_mib) {
+    const char* value=std::getenv(name);
+    const double mib=value ? std::atof(value) : fallback_mib;
+    if (!(mib>0)) return 0;
+    return std::max<std::size_t>(1,std::size_t(mib*1024*1024/sizeof(T)));
+}
+
+// Panels of the direct half X, cut into rounds. The keys X_A,K(V) are split
+// at ranges of V (lexicographic over the period) whose tiles take at most
+// budget words, so every round carries a share of each output's neighbours.
+// Inside a range the panels follow chi_half_panels: by left atom, then (K,V),
+// through append_chi_panels. ends[r] is one past the last panel of round r. With a
+// single range the panels are those of chi_half_panels.
+template<class T>
+std::vector<ChiHalfPanel<T>> chi_x_panels(const std::map<int,ChiSite<T>>& sites,const ChiTiles<T>& gs,
+        const std::set<int>& active,const Basis& ao,Cell period,std::size_t budget,
+        std::vector<std::size_t>& ends) {
+    std::map<int,std::vector<Key>> next;
+    for (const auto& [g,t]:gs) next[g[0]].push_back(g);
+    const std::size_t cells=std::size_t(period[0])*period[1]*period[2];
+    auto flat=[&](const Key& k) {
+        std::size_t f=0;
+        for (int d=0;d<3;++d) f=f*std::size_t(period[d])+std::size_t(k[2+d]+period[d]/2);
+        return f;
+    };
+    std::map<int,std::vector<std::vector<Key>>> keys;
+    std::vector<std::size_t> words(cells,0);
+    for (int atom:active) {
+        const auto& a=sites.at(atom);
+        std::set<Key> mine;
+        for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]])
+            mine.insert(key(atom,g[1],displacement(cell(e.key),cell(g),{},period)));
+        auto& by_cell=keys[atom];
+        by_cell.resize(cells);
+        for (const auto& k:mine) {
+            by_cell[flat(k)].push_back(k);
+            words[flat(k)]+=std::size_t(a.aux)*a.ao*ao.at(k[1]);
+        }
+    }
+    std::vector<std::size_t> cuts{0};
+    std::size_t held=0;
+    for (std::size_t f=0;f<cells;++f) {
+        if (held && held+words[f]>budget) { cuts.push_back(f); held=0; }
+        held+=words[f];
+    }
+    cuts.push_back(cells);
+    std::vector<ChiHalfPanel<T>> panels;
+    ends.clear();
+    for (std::size_t r=0;r+1<cuts.size();++r) {
+        for (int atom:active) {
+            const auto& a=sites.at(atom);
+            std::vector<Key> in;
+            for (std::size_t f=cuts[r];f<cuts[r+1];++f)
+                in.insert(in.end(),keys[atom][f].begin(),keys[atom][f].end());
+            std::sort(in.begin(),in.end());
+            append_chi_panels(a,in.begin(),in.end(),ao,panels);
+        }
+        if (ends.empty() ? !panels.empty() : ends.back()<panels.size()) ends.push_back(panels.size());
+    }
+    return panels;
+}
+
+// Holds one round of direct X tiles. Panel i of a round is computed by rank
+// i % ranks (counted from the round's first panel) into that rank's segment;
+// the segments follow rank order, so one in-place MPI_Allgatherv completes
+// the round on every rank. Each rank thus receives every X tile once, as
+// before, but holds only the largest round instead of all of X.
+template<class T> class ChiXRounds {
+    std::vector<ChiHalfPanel<T>> panels_;
+    std::vector<std::size_t> ends_,column_,mine_;
     std::vector<T> buffer_;
-    template<class F>
-    static void columns(const std::vector<ChiHalfPanel<T>>& panels,int producer,int ranks,F&& visit) {
-        for (std::size_t i=std::size_t(producer);i<panels.size();i+=std::size_t(ranks)) {
-            const auto& a=*panels[i].site;
-            for (const auto& col:panels[i].columns) visit(col.key,std::size_t(a.aux)*a.ao*col.width);
-        }
+    std::vector<int> counts_,displs_;
+    std::vector<std::pair<Key,std::size_t>> index_;
+    ChiCharge charge_;
+    std::size_t words(std::size_t i) const {
+        const auto& a=*panels_[i].site;
+        return std::size_t(a.aux)*a.ao*panels_[i].width;
     }
+    std::size_t first(std::size_t r) const { return r ? ends_[r-1] : 0; }
 public:
-    // Allocate before the failure agreement so that run() cannot fail locally.
-    void plan(const std::vector<ChiHalfPanel<T>>& panels,int ranks) {
-        words_.assign(std::size_t(ranks),0);
-        for (int r=0;r<ranks;++r) columns(panels,r,ranks,[&](const Key&,std::size_t n) { words_[r]+=n; });
-        buffer_.resize(*std::max_element(words_.begin(),words_.end()));
-    }
-    // Collective over comm. Returns false when an MPI call failed on this rank.
-    bool run(const std::vector<ChiHalfPanel<T>>& panels,ChiTiles<T>& tiles,MPI_Comm comm,int rank,int ranks) {
-        bool ok=true;
-        for (int producer=0;producer<ranks;++producer) {
-            const auto words=words_[std::size_t(producer)];
-            if (!words) continue;
-            T* next=buffer_.data();
-            if (producer==rank)
-                columns(panels,producer,ranks,[&](const Key& k,std::size_t n) {
-                    next=std::copy_n(tiles.find(k)->second.ptr(),n,next);
-                });
-            for (std::size_t done=0;done<words;) {
-                const int chunk=int(std::min<std::size_t>(words-done,INT_MAX));
-                ok=MPI_Bcast(buffer_.data()+done,chunk,datatype<T>(),producer,comm)==MPI_SUCCESS && ok;
-                done+=std::size_t(chunk);
-            }
-            if (producer!=rank)
-                columns(panels,producer,ranks,[&](const Key& k,std::size_t n) {
-                    std::copy_n(next,n,tiles.find(k)->second.ptr());
-                    next+=n;
-                });
+    std::size_t rounds() const { return ends_.size(); }
+    std::size_t panels() const { return panels_.size(); }
+    std::size_t capacity_bytes() const { return buffer_.size()*sizeof(T); }
+    // Allocates the largest round up front so that later steps cannot fail locally.
+    void plan(std::vector<ChiHalfPanel<T>> panels,std::vector<std::size_t> ends,int ranks) {
+        panels_=std::move(panels);
+        ends_=std::move(ends);
+        std::size_t most=0;
+        for (std::size_t r=0;r<ends_.size();++r) {
+            std::size_t n=0;
+            for (std::size_t i=first(r);i<ends_[r];++i) n+=words(i);
+            most=std::max(most,n);
         }
-        return ok;
+        if (most>std::size_t(INT_MAX)) throw std::length_error("Periodic chi0 X round exceeds MPI counts");
+        buffer_.resize(most);
+        charge_.set(ChiBuffer::XRound,buffer_.size()*sizeof(T));
+        counts_.assign(std::size_t(ranks),0);
+        displs_.assign(std::size_t(ranks),0);
+    }
+    // Lays out round r and computes this rank's panels into its segment.
+    void produce(std::size_t r,const ChiTiles<T>& gs,Cell period,int rank,int ranks) {
+        const std::size_t lo=first(r),hi=ends_[r];
+        std::fill(counts_.begin(),counts_.end(),0);
+        for (std::size_t i=lo;i<hi;++i) counts_[(i-lo)%std::size_t(ranks)]+=int(words(i));
+        for (int p=1;p<ranks;++p) displs_[p]=displs_[p-1]+counts_[p-1];
+        column_.clear(); mine_.clear(); index_.clear();
+        std::vector<std::size_t> next(displs_.begin(),displs_.end());
+        std::vector<std::size_t> start(hi-lo+1,0);
+        for (std::size_t i=lo;i<hi;++i) {
+            const auto producer=(i-lo)%std::size_t(ranks);
+            const auto& a=*panels_[i].site;
+            start[i-lo]=column_.size();
+            for (const auto& col:panels_[i].columns) {
+                column_.push_back(next[producer]);
+                index_.push_back({col.key,next[producer]});
+                next[producer]+=std::size_t(a.aux)*a.ao*col.width;
+            }
+            if (int(producer)==rank) mine_.push_back(i);
+        }
+        std::sort(index_.begin(),index_.end());
+        chi_half_compute(panels_,mine_,gs,period,false,[&](std::size_t i,std::size_t ci) {
+            return buffer_.data()+column_[start[i-lo]+ci];
+        });
+    }
+    // Collective over comm. Returns false when the MPI call failed on this rank.
+    bool exchange(MPI_Comm comm) {
+        return MPI_Allgatherv(MPI_IN_PLACE,0,MPI_DATATYPE_NULL,buffer_.data(),counts_.data(),
+                              displs_.data(),datatype<T>(),comm)==MPI_SUCCESS;
+    }
+    const T* find(const Key& k) const {
+        const auto it=std::lower_bound(index_.begin(),index_.end(),k,
+                                       [](const auto& e,const Key& key) { return e.first<key; });
+        return it!=index_.end() && it->first==k ? buffer_.data()+it->second : nullptr;
     }
 };
 
-template<class T>
-const T* chi_direct_input(const Key& k,const ChiNeighbor& e,Cell period,const ChiTiles<T>& x) {
-    const auto z=x.find(key(k[0],e.key[1],displacement(cell(k),cell(e.key),{},period)));
-    return z==x.end() ? nullptr : z->second.ptr();
-}
+// Thread-private closure buffers, kept for the whole call.
+template<class T> struct ChiCloseScratch {
+    std::vector<T> f,right;
+    ChiCharge charge;
+};
 
-template<class T>
-bool pack_chi_direct(const Key& k,const ChiSite<T>& a,const ChiSite<T>& b,
-                     Cell period,const ChiTiles<T>& x,T* left,bool clear_missing=false) {
-    bool any=false;
-    for (const auto& e:b.neighbors) {
-        const T* src=chi_direct_input(k,e,period,x);
-        if (src) {
-            any=true;
-            for (int u=0;u<a.aux;++u)
-                std::copy_n(src+std::size_t(u)*e.width*a.ao,std::size_t(e.width)*a.ao,
-                            left+(std::size_t(u)*b.width+e.offset)*a.ao);
-        } else if (clear_missing) {
-            for (int u=0;u<a.aux;++u)
-                std::fill_n(left+(std::size_t(u)*b.width+e.offset)*a.ao,
-                            std::size_t(e.width)*a.ao,T(0));
-        }
-    }
-    return any;
-}
-
-// Each output owner closes both signs locally. F is scratch for this (A,B,R) only.
-template<class T>
-bool chi_close(ChiProducts<T>& blas,const Key& k,const ChiSite<T>& a,const ChiSite<T>& b,Cell period,
-               const ChiTiles<T>& x,const ChiTiles<T>& y,const ChiTiles<T>& g,RI::Tensor<T>& out,bool add) {
-    bool have=add;
-    auto direct=g.find(k);
-    if (direct!=g.end()) {
-        auto rows=count({std::size_t(a.aux),std::size_t(b.width)});
-        std::vector<T> left(std::size_t(rows)*a.ao);
-        if (pack_chi_direct(k,a,b,period,x,left.data())) {
-            blas.direct(a.aux,a.ao,b.aux,b.ao,b.width,left.data(),direct->second.ptr(),
-                        b.right.data(),out.ptr(),have);
+// Adds the terms of output k=(A,B,R) whose X tiles find() returns.
+// Direct: every neighbour C_B,J(T') with X_A,J(R+T') gives F = X G_AB(R),
+// (aux_A x ao_J ao_B), and out += F C_B,J(T')^T. The right C is a column
+// window of b.right when the site keeps it, else gathered from b.left. The
+// scratch is one neighbour wide, so it no longer grows with the cell count.
+// Crossed: out += X_A,B(R) Y_B,A(-R)^T. Returns whether out holds a value.
+template<class T,class Find>
+bool chi_close(const Key& k,const ChiSite<T>& a,const ChiSite<T>& b,Cell period,Find&& find,
+               const T* g,const T* y,T* out,bool have,ChiCloseScratch<T>& s) {
+    const int u=a.aux,p=a.ao,v=b.aux,q=b.ao;
+    if (g) {
+        const std::size_t stride=std::size_t(b.width)*q;
+        for (const auto& e:b.neighbors) {
+            const T* x=find(key(k[0],e.key[1],displacement(cell(k),cell(e.key),{},period)));
+            if (!x) continue;
+            const std::size_t w=std::size_t(e.width);
+            const int inner=count({w,std::size_t(q)});
+            const std::size_t f_words=std::size_t(u)*inner,right_words=b.right.empty()?std::size_t(v)*inner:0;
+            if (s.f.size()<f_words || s.right.size()<right_words) {
+                s.f.resize(std::max(s.f.size(),f_words));
+                s.right.resize(std::max(s.right.size(),right_words));
+                s.charge.set(ChiBuffer::Scratch,(s.f.size()+s.right.size())*sizeof(T));
+            }
+            gemm(false,false,count({std::size_t(u),w}),q,p,x,g,s.f.data());
+            const T* c=nullptr;
+            int ldc=int(stride);
+            if (!b.right.empty()) {
+                c=b.right.data()+std::size_t(e.offset)*q;
+            } else {
+                for (int r=0;r<v;++r) for (int t=0;t<q;++t) {
+                    const T* src=b.left.data()+(std::size_t(r)*q+t)*b.width+std::size_t(e.offset);
+                    T* dst=s.right.data()+std::size_t(r)*inner+t;
+                    for (std::size_t i=0;i<w;++i) dst[i*std::size_t(q)]=src[i];
+                }
+                c=s.right.data();
+                ldc=inner;
+            }
+            RI::Blas_Interface::gemm('N','T',u,v,inner,T(1),s.f.data(),inner,c,ldc,have?T(1):T(0),out,v);
             have=true;
         }
     }
-    auto l=x.find(k),r=y.find(key(k[1],k[0],displacement({},{},cell(k),period)));
-    if (l!=x.end() && r!=y.end()) {
-        auto width=count({std::size_t(a.ao),std::size_t(b.ao)});
-        blas.multiply(a.aux,b.aux,width,l->second.ptr(),r->second.ptr(),out.ptr(),true,have);
-        have=true;
+    if (y) {
+        if (const T* x=find(k)) {
+            gemm(false,true,u,v,count({std::size_t(p),std::size_t(q)}),x,y,out,have);
+            have=true;
+        }
     }
     return have;
 }
@@ -397,13 +532,17 @@ class ChiDeviceClosures {
         std::size_t size() const { return std::size_t(a->aux)*b->aux; }
     };
     using Sites=std::map<int,ChiSite<T>>;
-    static constexpr std::size_t output_limit=256*1024*1024/sizeof(T);
+    // Cap on the device words for the outputs of one call
+    // (LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB, default 1024); the arena holds
+    // only the outputs a rank owns.
+    const std::size_t output_limit=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB",1024);
     static constexpr std::size_t scratch_limit=128*1024*1024/sizeof(T);
     static constexpr std::size_t batch_limit=64;
 
     ChiProducts<T>& blas_;
     gpu::Queue queue_;
     ddla::vector<T> output_,left_,tmp_;
+    ChiCharge output_charge_,scratch_charge_;
     BatchGemm<T> first_,second_;
     std::vector<T> host_left_;
     std::vector<Output> outputs_;
@@ -422,6 +561,7 @@ public:
         if (pending_) (void)ddla::ddlaSynchronize(queue_);
     }
     bool begin(const std::vector<Key>& local,const Sites& sites) {
+        if (!output_limit) throw std::invalid_argument("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB must be positive");
         std::size_t size=0;
         for (const auto& k:local) {
             Output out{&k,&sites.at(k[0]),&sites.at(k[1]),size};
@@ -430,6 +570,7 @@ public:
             size+=out.size();
         }
         output_.resize(size);
+        output_charge_.set(ChiBuffer::DeviceOut,size*sizeof(T));
         if (size) {
             pending_=true;
             ddla::DDLA_CHECK(ddla::ddlaMemset(queue_,output_.data(),0,gpu::bytes<T>(size)));

@@ -33,6 +33,7 @@ public:
 template<class T>
 class ChiResidentField {
     ddla::vector<T> data_;
+    ChiCharge charge_;
 public:
     struct Layout {
         std::map<Key,std::size_t> offsets;
@@ -52,8 +53,8 @@ public:
         }
     };
 
-    explicit ChiResidentField(gpu::Queue queue) : data_(queue) {}
-    void allocate(std::size_t words) { data_.resize(words); }
+    ChiResidentField(gpu::Queue queue,ChiBuffer kind) : data_(queue),charge_(kind,0) {}
+    void allocate(std::size_t words) { data_.resize(words); charge_.set(words*sizeof(T)); }
     T* data() { return data_.data(); }
     T* find(const Layout& layout,const Key& key) {
         const auto it=layout.offsets.find(key);
@@ -67,15 +68,34 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         const std::set<int>& right,const Basis& ao,Cell period,const ChiTiles<T>& inner,
         const ChiTiles<T>& outer,bool stream_y,MPI_Comm shared_x) {
     static_assert(sizeof(T)==4 || sizeof(T)==8 || sizeof(T)==16,"Unsupported chi0 GPU scalar");
-    constexpr std::size_t budget=std::size_t(2)*1024*1024*1024/sizeof(T);
     using Layout=typename ChiResidentField<T>::Layout;
     using Panels=std::vector<ChiHalfPanel<T>>;
     const bool share_x=shared_x!=MPI_COMM_NULL;
     int rank=0,ranks=1;
+    // The X and Y arenas together hold at most this many words
+    // (LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB, default 2048); ranks sharing X agree on it.
+    unsigned long long arena=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB",2048);
+    // Words of the largest crossed group of one right atom: the Y arena that
+    // every X batch leaves free. Ranks sharing X agree on the largest.
+    unsigned long long y_reserve=0;
+    if (share_x && stream_y) {
+        std::map<std::pair<int,int>,unsigned long long> pair_words;
+        for (const auto& out:outputs_)
+            pair_words[{(*out.key)[0],(*out.key)[1]}]+=
+                (unsigned long long)out.b->aux*out.b->ao*out.a->ao;
+        for (const auto& [pair,words]:pair_words) y_reserve=std::max(y_reserve,words);
+    }
     if (share_x) {
         MPI_Comm_rank(shared_x,&rank);
         MPI_Comm_size(shared_x,&ranks);
+        MPI_Allreduce(MPI_IN_PLACE,&arena,1,MPI_UNSIGNED_LONG_LONG,MPI_MIN,shared_x);
+        MPI_Allreduce(MPI_IN_PLACE,&y_reserve,1,MPI_UNSIGNED_LONG_LONG,MPI_MAX,shared_x);
     }
+    if (!arena) throw std::invalid_argument("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB must be positive");
+    // Arena offsets and transport counts are int.
+    const std::size_t budget=std::size_t(std::min<unsigned long long>(arena,INT_MAX));
+    // X batches of a shared, streamed-Y sign leave room for the Y of their outputs.
+    const std::size_t x_budget=budget>y_reserve ? budget-std::size_t(y_reserve) : 0;
     struct YGroup {
         Panels panels;
         Layout layout;
@@ -83,6 +103,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     };
     struct XBatch {
         std::size_t first=0,last=0;
+        std::set<int> partners;  // atoms K of its X_{A,K}; empty means all
         Panels panels;
         Layout layout;
         std::vector<int> offsets;
@@ -92,7 +113,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     auto crossed_key=[&](const Key& k) {
         return key(k[1],k[0],displacement({},{},cell(k),period));
     };
-    ChiResidentField<T> x(queue_),y(queue_);
+    ChiResidentField<T> x(queue_,ChiBuffer::DeviceX),y(queue_,ChiBuffer::DeviceY);
     std::size_t x_peak=0,y_peak=0;
     auto plan_crossed=[&](XBatch& batch) {
         if (batch.layout.words==0) return true;
@@ -124,24 +145,53 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         if (share_x) {
             // Both closures only read X for their output's left atom. Keep
             // the global panel-to-rank mapping, but recycle the arena by atom.
+            // An atom whose X exceeds the arena runs in consecutive panel
+            // ranges. Ranges end where the partner atom K changes: the closure
+            // walks an output's neighbours in (J,T') order, so a batch holding
+            // whole partner blocks feeds every output whole runs of neighbours.
+            // Only a partner block larger than the arena is cut by panels; its
+            // V=R+T' ranges then leave some reduction slices partly empty.
             std::size_t panel=0,output=0;
+            auto panel_words=[&](std::size_t i) {
+                return std::size_t(panels[i].site->aux)*panels[i].site->ao*panels[i].width;
+            };
             for (int atom:left) {
-                auto& batch=batches.emplace_back();
-                batch.first=output;
+                const std::size_t first=output;
                 while (output<outputs_.size() && (*outputs_[output].key)[0]==atom) ++output;
-                batch.last=output;
-                std::vector<Panels> owned(ranks);
-                while (panel<panels.size() && panels[panel].columns.front().key[0]==atom) {
-                    owned[panel%ranks].push_back(std::move(panels[panel]));
-                    ++panel;
+                const std::size_t begin=panel;
+                while (panel<panels.size() && panels[panel].columns.front().key[0]==atom) ++panel;
+                for (std::size_t lo=begin;lo<panel || lo==begin;) {
+                    std::size_t hi=lo,words=0;
+                    while (hi<panel) {
+                        const int partner=panels[hi].columns.front().key[1];
+                        std::size_t end=hi,block=0;
+                        while (end<panel && panels[end].columns.front().key[1]==partner) block+=panel_words(end++);
+                        if (words+block<=x_budget) {
+                            words+=block;
+                            hi=end;
+                            continue;
+                        }
+                        if (hi>lo) break;
+                        while (hi<end && (hi==lo || words+panel_words(hi)<=x_budget)) words+=panel_words(hi++);
+                        break;
+                    }
+                    auto& batch=batches.emplace_back();
+                    batch.first=first;
+                    batch.last=output;
+                    for (std::size_t i=lo;i<hi;++i)
+                        for (const auto& col:panels[i].columns) batch.partners.insert(col.key[1]);
+                    std::vector<Panels> owned(ranks);
+                    for (std::size_t i=lo;i<hi;++i) owned[i%ranks].push_back(std::move(panels[i]));
+                    batch.offsets.push_back(0);
+                    for (const auto& producer:owned) {
+                        if (!batch.layout.append(producer,budget)) return false;
+                        batch.offsets.push_back(int(batch.layout.words));
+                    }
+                    batch.panels=std::move(owned[rank]);
+                    x_peak=std::max(x_peak,batch.layout.words);
+                    if (hi==lo) break;
+                    lo=hi;
                 }
-                batch.offsets.push_back(0);
-                for (const auto& producer:owned) {
-                    if (!batch.layout.append(producer,budget)) return false;
-                    batch.offsets.push_back(int(batch.layout.words));
-                }
-                batch.panels=std::move(owned[rank]);
-                x_peak=std::max(x_peak,batch.layout.words);
             }
         } else {
             auto& batch=batches.emplace_back();
@@ -174,7 +224,23 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         allocate_half();
     }
 
-    ChiCopyBatch copies(queue_);
+    ChiCopyBatch copies(queue_),transposes(queue_);
+    // The right layout (aux, partner AO, AO) of the closing site, transposed
+    // on the device from its resident left panel when the site changes.
+    auto right_of=[&](const ChiSite<T>& b) {
+        const std::size_t row=std::size_t(b.ao)*b.width;
+        auto [target,fill]=blas_.right_slot(b.left.data(),std::size_t(b.aux)*row);
+        if (!fill) return target;
+        const T* left=blas_.resident_left(b.left.data(),std::size_t(b.aux)*row);
+        pending_=true;
+        transposes.clear();
+        for (std::size_t u=0;u<std::size_t(b.aux);++u)
+            transposes.add({left+u*row,target+u*row,{std::size_t(b.width),1,1},
+                            {1,std::size_t(b.ao),1},{b.ao,b.width,1}});
+        transposes.launch(sizeof(T));
+        sync();
+        return target;
+    };
     ddla::vector<T> direct_g(queue_);
     std::vector<T> host_panel;
     std::vector<T> host_g;
@@ -261,9 +327,23 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
             const std::size_t scratch_per_column=std::size_t(a.aux)*(std::size_t(a.ao)+b.ao);
             const int slice=int(std::clamp(scratch_limit/scratch_per_column/4,std::size_t(1),std::size_t(128)));
             const int stride=count({std::size_t(b.width),std::size_t(b.ao)});
+            // Neighbours (J,T') of B read X_{A,J}. Both are ordered by J, so
+            // the partners of this batch own one column range of B; slicing
+            // from its start keeps every slice within the batch.
+            int cols_lo=0,cols_hi=b.width;
+            if (!batch.partners.empty()) {
+                cols_lo=b.width;
+                cols_hi=0;
+                for (const auto& e:b.neighbors)
+                    if (batch.partners.count(e.key[1])) {
+                        cols_lo=std::min(cols_lo,e.offset);
+                        cols_hi=std::max(cols_hi,e.offset+e.width);
+                    }
+            }
+            T* const coefficients=cols_lo<cols_hi ? right_of(b) : nullptr;
             auto neighbor=b.neighbors.begin();
-            for (int lo=0;lo<b.width;) {
-                const int width=std::min(slice,b.width-lo);
+            for (int lo=cols_lo;lo<cols_hi;) {
+                const int width=std::min(slice,cols_hi-lo);
                 const int hi=lo+width;
                 while (neighbor!=b.neighbors.end() && neighbor->offset+neighbor->width<=lo) ++neighbor;
                 auto end=neighbor;
@@ -277,6 +357,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                     const auto n=std::min(capacity,last-begin);
                     left_.resize(n*left_words);
                     tmp_.resize(n*tmp_words);
+                    scratch_charge_.set(ChiBuffer::DeviceScratch,(left_.size()+tmp_.size())*sizeof(T));
                     copies.clear();
                     active.clear();
                     for (std::size_t i=begin;i<begin+n;++i) {
@@ -306,8 +387,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                         pending_=true;
                         copies.launch(sizeof(T));
                         first_.prepare(active.size()); second_.prepare(active.size(),false,true);
-                        auto* coefficient=blas_.right_coefficient(b.right.data(),std::size_t(b.aux)*stride);
-                        coefficient+=std::size_t(lo)*b.ao;
+                        auto* coefficient=coefficients+std::size_t(lo)*b.ao;
                         for (std::size_t j=0;j<active.size();++j) {
                             const auto i=active[j];
                             auto& out=outputs_[i];
