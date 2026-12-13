@@ -20,18 +20,33 @@ answer. Treat it as a separate accuracy study.
 
 ## Periodic polarizability
 
-`PeriodicPolarizability<T>` forms intermediate products X and Y before
-accumulating χ₀. The following layouts change which products a rank computes.
-They all replicate screened inputs, so adding ranks may leave a large memory
-cost on every rank.
+`PeriodicPolarizability<T>` assigns each screened C or G tile to one MPI
+rank. All ranks hold the directory of keys and owners. In `cal_chi0s()`,
+each rank caches packed C for the sites it needs and fetches the required
+tiles of both signed G fields. These subsets can overlap across ranks.
+
+The layouts below change how ranks form the intermediate products X and Y.
+With shared X, each CPU rank assembles the full X for the current sign.
+Each GPU rank assembles X one left atom at a time.
 
 | `LIBGDLA_PERIODIC_CHI0_LAYOUT` | When to try it | Constraint or cost |
 |---|---|---|
 | `atom-pair` | Establish a reference with atom-pair ownership and no X exchange. | Ranks can repeat work. This is the GPU default without an X transport. |
 | `local-y` | Keep that ownership and form Y only for local outputs. Try this when shared X costs too much memory or communication. | X is still computed locally. |
-| `shared-x` | Spread translations across ranks when many outputs reuse X. This is the CPU default and the GPU default with `GDLA_HAS_SHARED_X=1`. | Each participating rank needs the assembled X. A GPU build without this capability rejects an explicit request at setup. |
+| `shared-x` | Spread translations across ranks when many outputs reuse X. This is the CPU default and the GPU default with `GDLA_HAS_SHARED_X=1`. | A GPU build without device transport for X rejects an explicit request at setup. |
 
-For example, compare these in separate launches of the same application.
+**GPU build.** Check for `GDLA_HAS_SHARED_X=1` in `gdla/gdla_config.h`.
+[CMake](../cmake/AtomPairGPU.cmake) checks for both `ddlaBroadcast` and
+`ddlaExchange` in the matching GPU build of LibDDLA. Two transports can
+enable shared X.
+
+- **MPI** requires `GDLA_ENABLE_GPU_AWARE_MPI=ON` and a verified device-aware
+  MPI runtime.
+- **CCL** requires `GDLA_ENABLE_NCCL=ON` (CUDA) or `GDLA_ENABLE_RCCL=ON`
+  (HIP). Build LibDDLA with `DDLA_USE_CCL=ON` and verify `DDLA_HAS_CCL=1`
+  in `ddla/ddla_config.h`.
+
+Compare `local-y` and `shared-x` in separate launches of the same application.
 Remove any explicit layout and symmetry selections in the caller first.
 
 ```bash
@@ -42,8 +57,9 @@ export LIBGDLA_PERIODIC_CHI0_LAYOUT=shared-x
 # Repeat if the build supports this layout.
 ```
 
-The corresponding API choices are `use_translation_grid(false)`,
-`use_local_crossed_half()` and `use_translation_grid(true, true)`.
+The API choices for `atom-pair`, `local-y` and `shared-x` are
+`use_translation_grid(false)`, `use_local_crossed_half()` and
+`use_translation_grid(true, true)`, respectively.
 `use_translation_grid(true)` alone distributes translations without sharing X.
 After `cal_chi0s()`, inspect `chi.last_dispatch()`. A true `translation_grid`
 can coexist with `shared_x == false`. Exchange requires multiple ranks,
@@ -52,10 +68,12 @@ Otherwise each rank computes its own X.
 
 ### When is mirroring valid?
 
-Keep `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off` (default) unless **both signs**
-satisfy the chosen relation separately, including the keys retained after
-folding and screening. Compare each block with its partner at the wrapped
-negative translation. Check representative times and diagonal blocks too.
+Keep `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off` (default) unless **each sign**
+satisfies the chosen relation at **every time point** after folding and
+screening. If input construction does not guarantee it, verify both fields
+before each contraction. Check the retained keys and block values against
+their partners at the wrapped negative translation, including blocks that
+map to themselves. Sampling a few times cannot establish this for a sweep.
 
 | Value | Required input relation for each sign | Method before setup |
 |---|---|---|
@@ -161,7 +179,13 @@ if (!gw.try_cal_Sigmas_pair("", "", {"+", "-"}, sigma)) {
 }
 ```
 
-A declined pair leaves both outputs untouched. Always check the return value.
+On `true`, the paired call writes to the caller's array in G suffix order
+and leaves `gw.Sigmas` unchanged. Read `sigma[0]` for `"+"` and `sigma[1]`
+for `"-"`. On `false`, the solver declined the pair and left both entries
+untouched. Only then fall back to ordinary calls, saving each result before
+the next call overwrites `gw.Sigmas`. Handle or propagate exceptions from
+invalid inputs or runtime failures as errors.
+
 `can_try_Sigmas_pair()` only checks setup. See the
 [paired reference test](../tests/public_dense_fixed.cpp).
 
@@ -190,9 +214,10 @@ execution from the automatic fixed-size path (`dense_fixed=1`).
 `GDLA_TEST_TRIANGULAR_TERM22` and `GDLA_TEST_TRIANGULAR_H11` unset for general
 inputs. They form a chain in that order, each requiring the previous option.
 The paired route restricts these experiments to gfx906, 256 atoms, a 2 × 2
-grid and panel width 32. Independently verify block transpose symmetry of W
-and each signed G before enabling them. Hardware eligibility cannot establish
-that identity.
+grid and panel width 32. The solver does not check block transpose symmetry
+of W or either signed G. The screened fields, including diagonal blocks,
+must satisfy it at every contraction. Unless construction guarantees this,
+verify all three fields at each time point or leave the switches off.
 
 ## Checking a change
 
@@ -201,18 +226,25 @@ that identity.
    `GDLA_ENABLE_GPU_AWARE_MPI` with verified device-buffer MPI. When both
    transports are built, Γ defaults to MPI. Compare
    `GDLA_GAMMA_GPU_TRANSPORT=ccl` only with the collective backend available.
-   For periodic χ₀ check `GDLA_HAS_SHARED_X` in `gdla/gdla_config.h`.
+
+   Check the separate transport requirements for [periodic χ₀](#periodic-polarizability)
+   and [periodic GW](#periodic-gw).
 2. With tests enabled, run the [reference cases](../cmake/Contractions.cmake)
-   from a build with the same dependencies. For example, with four CPU slots:
+   from a build with the same dependencies. The following tests use up to
+   four CPU slots.
 
    ```bash
    ctest --test-dir build -R '^(contractions|periodic_chi0|periodic_gw)_cpu_(1|4)$' --output-on-failure
    ```
 
-3. In your application, compare the exact set of global output keys, unique
-   ownership, shapes and all entries against the reference. Include both
-   signs, a screened case and a second call with changed input. Reject
-   nonfinite values and apply the same absolute and relative tolerances.
+3. Check that each stored output tile has one global owner, the expected
+   shape and valid storage. Compare against the reference over the union of global
+   keys. Treat a missing tile as zero only if its interface permits omission.
+   For example, paired Γ GW drops exactly zero blocks. Require identical key
+   sets when the solver promises the same symbolic sparsity. Reject nonfinite
+   values on either side and check every entry against
+   `abs(actual - reference) <= atol + rtol * abs(reference)`. Include both
+   signs, a screened case and a second call with changed input.
 4. Disable audit and profiling flags for timing. Hold rank placement and
    inputs fixed. Compare the slowest rank's elapsed time for setup, first
    result and repeated calls, including any required transfers. Record peak
