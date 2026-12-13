@@ -1,6 +1,7 @@
 // A rank-local allocation failure during periodic GW must throw on every rank,
 // rather than leave peers waiting in an exchange, and a later call must succeed.
 #include <gdla/contractions/periodic_chi0.hpp>
+#include <gdla/contractions/periodic_loop3.hpp>
 
 #include <atomic>
 #include <cstdio>
@@ -19,6 +20,8 @@ std::atomic<bool> fail_worker{false};
 thread_local bool counting = false;
 thread_local std::size_t counted = 0;
 thread_local std::size_t fail_at = 0;
+thread_local std::size_t arm_bytes = 0;
+thread_local std::size_t arm_fail_bytes = 0;
 
 using namespace gdla::contractions;
 using Point = std::array<double, 3>;
@@ -72,6 +75,69 @@ std::vector<double> flatten(const Input& sigma) {
             out.insert(out.end(), tile.ptr(), tile.ptr() + tile.shape.get_shape_all());
     return out;
 }
+
+Input deep_copy(const Input& src) {
+    Input dst;
+    for (const auto& [a, row] : src) {
+        for (const auto& [br, tile] : row) {
+            RI::Tensor<double> copy(tile.shape);
+            std::copy_n(tile.ptr(), tile.shape.get_shape_all(), copy.ptr());
+            dst[a].emplace(br, std::move(copy));
+        }
+    }
+    return dst;
+}
+
+struct HandleGuard {
+    ddla::DdlaHandle_t handle = nullptr;
+    ~HandleGuard() {
+        if (handle) ddla::ddlaDestroy(handle);
+    }
+};
+
+gdla::Axis make_ao_axis() {
+    int total = 0;
+    for (const auto& [_, w] : ao) total += int(w);
+    return gdla::Axis::fixed(total, 4);
+}
+
+void fill_matrix_constant(gdla::Matrix<double>& mat, double v) {
+    for (int r = 0; r < mat.rows().blocks(); ++r) {
+        for (int c = 0; c < mat.cols().blocks(); ++c) {
+            if (mat.owner(r, c) != mat.grid().rank() || !mat.stored_side(r, c)) continue;
+            auto tile = gdla::make_tile<double>(mat.physical_rows(r), mat.physical_cols(c));
+            std::fill_n(tile.ptr(), tile.data->size(), v);
+            mat.set_tile_by_id(mat.rows().id(r), mat.cols().id(c), tile);
+        }
+    }
+}
+
+std::vector<double> read_matrix_local_flat(const gdla::Matrix<double>& mat) {
+    std::vector<double> out;
+    for (int r = 0; r < mat.rows().blocks(); ++r) {
+        for (int c = 0; c < mat.cols().blocks(); ++c) {
+            if (mat.owner(r, c) != mat.grid().rank() || !mat.stored_side(r, c)) continue;
+            auto tile = mat.local_tile(r, c);
+            for (int i = 0; i < mat.rows().width(r); ++i)
+                for (int j = 0; j < mat.cols().width(c); ++j)
+                    out.push_back(tile(i, j));
+        }
+    }
+    return out;
+}
+
+double max_abs_diff(const std::vector<double>& a, const std::vector<double>& b) {
+    if (a.size() != b.size()) return 1e30;
+    double err = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) err = std::max(err, std::abs(a[i] - b[i]));
+    return err;
+}
+
+double max_abs_vec(const std::vector<double>& a) {
+    double v = 0.0;
+    for (double x : a) v = std::max(v, std::abs(x));
+    return v;
+}
 } // namespace
 
 void* operator new(std::size_t count) {
@@ -88,6 +154,10 @@ void* operator new(std::size_t count) {
     if (count && fail_bytes.compare_exchange_strong(armed, 0)) {
         failed = true;
         throw std::bad_alloc();
+    }
+    if (arm_bytes && count == arm_bytes) {
+        arm_bytes = 0;
+        fail_bytes = arm_fail_bytes;
     }
     if (void* p = std::malloc(count ? count : 1)) return p;
     throw std::bad_alloc();
@@ -119,7 +189,7 @@ int main(int argc, char** argv) {
             const auto expected = flatten(gw.Sigmas);
 #if DDLA_HAS_GPU
             if (!mode.empty())
-                check_setup_failure(gw, sizeof(periodic_detail::PeriodicDevice<double>), rank);
+                check_setup_failure(gw, sizeof(periodic_detail::PeriodicLoop3Device<double>), rank);
 #endif
             require_all(flatten(gw.Sigmas) == expected, "Failed setup changed the previous Sigma");
             // Tile payload sizes of the inputs, intermediates and Sigma.
@@ -201,19 +271,29 @@ int main(int argc, char** argv) {
                     std::printf("Periodic GW allocation sweep passed (CPU, %llu of %llu allocations)\n",
                                 swept, total);
             } else {
-                // The GPU route clears Sigma before it runs. The last host
-                // allocation of a cal_Sigmas builds a downloaded Sigma block. A
-                // failure there on one rank must throw on every rank and leave
-                // every rank without a Sigma, and a later call must succeed.
+                // The GPU route clears Sigma before it runs. Target the middle
+                // of the Sigma download allocations so minor host allocation
+                // jitter inside async GPU event/driver runtimes cannot overshoot
+                // the download phase. A failure there on one rank must throw on
+                // every rank and leave every rank without a Sigma, and a later
+                // call must succeed.
                 require_all(!expected.empty(), "Every rank must own Sigma blocks");
                 for (int victim = 0; victim < ranks; ++victim) {
+                    gw.cal_Sigmas_device(names);
+                    counted = 0;
+                    counting = rank == victim;
+                    gw.download_Sigmas();
+                    counting = false;
+                    const std::size_t dl_allocs = counted;
+                    require_all(rank != victim || dl_allocs > 0, "Sigma download performed no host allocations");
                     counted = 0;
                     counting = rank == victim;
                     gw.cal_Sigmas(names);
                     counting = false;
                     const std::size_t last = counted;
+                    const std::size_t target = last > dl_allocs / 2 ? last - dl_allocs / 2 : last;
                     failed = false;
-                    if (rank == victim) fail_at = last;
+                    if (rank == victim) fail_at = target;
                     bool caught = false;
                     try { gw.cal_Sigmas(names); }
                     catch (const std::exception&) { caught = true; }
@@ -222,6 +302,87 @@ int main(int argc, char** argv) {
                                 "A Sigma download failure did not reach every rank or left a Sigma");
                     gw.cal_Sigmas(names);
                     require_all(flatten(gw.Sigmas) == expected, "Recomputed Sigma differs after a download failure");
+                }
+                // P1-3 regression: rank-local allocation failure inside PeriodicGW::download_Sigmas()
+                // must throw collectively without splitting host Sigma availability, so an immediate
+                // export_Sigmas(cpu_mat) rejects collectively without deadlock or sentinel mutation,
+                // and a subsequent download_Sigmas() + export_Sigmas(cpu_mat) succeeds.
+                {
+                    HandleGuard cpu_guard;
+                    ddla::DDLA_CHECK(ddla::ddlaInit(cpu_guard.handle, ddla::DdlaBackend::CPU));
+                    ddla::DDLA_CHECK(ddla::ddlaSet(cpu_guard.handle, MPI_COMM_WORLD, 1, ranks));
+                    const gdla::Grid cpu_grid(cpu_guard.handle);
+                    const gdla::Axis ao_ax = make_ao_axis();
+                    gdla::Matrix<double> cpu_s(cpu_grid, gdla::Storage::Dense, gdla::Partition::Fixed, ao_ax, ao_ax);
+
+                    gw.cal_Sigmas(names);
+                    gw.export_Sigmas(cpu_s, Cell{0, 0, 0});
+                    const auto cpu_ref_flat = read_matrix_local_flat(cpu_s);
+                    double local_max = max_abs_vec(cpu_ref_flat), global_max = 0.0;
+                    MPI_Allreduce(&local_max, &global_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                    require_all(global_max > 1e-3, "Reference CPU Sigma Matrix must be nonzero");
+
+                    for (int victim = 0; victim < ranks; ++victim) {
+                        gw.cal_Sigmas_device(names);
+                        counted = 0;
+                        counting = rank == victim;
+                        gw.download_Sigmas();
+                        counting = false;
+                        unsigned long long dl_allocs = counted;
+                        MPI_Bcast(&dl_allocs, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                        require_all(dl_allocs > 0, "download_Sigmas performed no host allocations");
+
+                        const std::array<unsigned long long, 3> fail_points{
+                            1ULL, std::max(1ULL, dl_allocs / 2ULL), dl_allocs
+                        };
+                        for (unsigned long long k : fail_points) {
+                            gw.cal_Sigmas_device(names);
+                            fill_matrix_constant(cpu_s, 9.25);
+                            const auto sentinel_flat = read_matrix_local_flat(cpu_s);
+
+                            failed = false;
+                            if (rank == victim) fail_at = static_cast<std::size_t>(k);
+                            bool dl_caught = false;
+                            try { gw.download_Sigmas(); }
+                            catch (const std::exception&) { dl_caught = true; }
+                            fail_at = 0;
+                            require_all(dl_caught && failed == (rank == victim) && gw.Sigmas.empty(),
+                                        "download_Sigmas rank-local failure broke agreement or published partial Sigmas");
+
+                            bool exp_rejected = false;
+                            try { gw.export_Sigmas(cpu_s, Cell{0, 0, 0}); }
+                            catch (const std::logic_error&) { exp_rejected = true; }
+                            require_all(exp_rejected && read_matrix_local_flat(cpu_s) == sentinel_flat,
+                                        "export_Sigmas after failed download_Sigmas did not reject collectively or mutated sentinel");
+
+                            gw.download_Sigmas();
+                            require_all(flatten(gw.Sigmas) == expected,
+                                        "Retry download_Sigmas mismatched expected Sigma");
+                            gw.export_Sigmas(cpu_s, Cell{0, 0, 0});
+                            require_all(max_abs_diff(read_matrix_local_flat(cpu_s), cpu_ref_flat) <= 1e-11 * (1.0 + global_max),
+                                        "export_Sigmas after retry download_Sigmas mismatched reference");
+                        }
+                    }
+
+                    // Genuine empty contraction: export_Sigmas(cpu_s) rejects before download_Sigmas(),
+                    // and exports zero after download_Sigmas().
+                    const std::string empty_w_name = "empty_w";
+                    const std::array<std::string, 3> empty_w_names{"c", "empty_w", "g"};
+                    gw.set_Ws(Input{}, 0.0, empty_w_name);
+                    gw.cal_Sigmas_device(empty_w_names);
+                    fill_matrix_constant(cpu_s, 9.25);
+                    const auto sentinel_flat = read_matrix_local_flat(cpu_s);
+                    bool exp_rejected = false;
+                    try { gw.export_Sigmas(cpu_s, Cell{0, 0, 0}); }
+                    catch (const std::logic_error&) { exp_rejected = true; }
+                    require_all(exp_rejected && read_matrix_local_flat(cpu_s) == sentinel_flat,
+                                "Empty device-only Sigma must reject CPU export before download_Sigmas");
+                    gw.download_Sigmas();
+                    require_all(gw.Sigmas.empty(), "Empty contraction download_Sigmas must leave Sigmas empty");
+                    gw.export_Sigmas(cpu_s, Cell{0, 0, 0});
+                    require_all(max_abs_vec(read_matrix_local_flat(cpu_s)) == 0.0,
+                                "Empty contraction export_Sigmas after download_Sigmas must zero CPU Matrix");
+                    gw.free_Ws(empty_w_name);
                 }
                 if (!rank) std::printf("Periodic GW download failure and retry passed (GPU)\n");
             }
@@ -340,6 +501,406 @@ int main(int argc, char** argv) {
             require_all(chi.last_dispatch().shared_x && flatten(chi.chi0s) == expected,
                         "Recomputed shared-X chi0 differs after failures");
             if (!rank) std::printf("Periodic chi0 shared-X failure agreement passed (CPU, %d failures)\n", fired + 1);
+        }
+        {
+            // PeriodicLoop3 failure injection covering P1-2, P1-6, P1-7, P1-8, P1-9.
+            using Pattern = PeriodicLoop3<double>::Pattern;
+            using Link = PeriodicLoop3<double>::Link;
+            const std::vector<Pattern> pats{Pattern::a0b0_a2b2, Pattern::a0b0_a1b1};
+
+            PeriodicLoop3<double> loop3(ao, aux, 2);
+            loop3.use_gpu(!mode.empty());
+            loop3.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+            const auto c_in = fixture(0, rank, ranks);
+            const auto w_in = fixture(1, rank, ranks);
+            const auto g_in = fixture(2, rank, ranks);
+            loop3.set_AB(c_in, 0.0);
+            loop3.set_tensor(Link::a0b0, w_in, 0.0);
+            loop3.set_tensor(Link::a1b1, g_in, 0.0);
+            loop3.set_tensor(Link::a2b2, g_in, 0.0);
+
+            const Input base = loop3.cal_loop3(Pattern::a0b0_a2b2);
+            const auto base_flat = flatten(base);
+            Input expected_sum = deep_copy(base);
+            loop3.cal_loop3(pats, expected_sum, 0.5);
+            const auto expected_sum_flat = flatten(expected_sum);
+            require_all(expected_sum_flat != base_flat, "Loop3 accumulation must change the output");
+
+            if (mode.empty()) {
+                // P1-9: Full allocation sweep of distribute_shaped via set_tensor on CPU.
+                // Build std::string outside the armed region so old libstdc++ ABI never fails in the caller.
+                const std::string w_tmp_name = "w_tmp";
+                const std::array<std::string, 4> w_tmp_probe{"", "", "w_tmp", ""};
+                const std::map<Link, std::string> empty_names{};
+                unsigned long long set_swept = 0, set_total = 0;
+                for (int victim = 0; victim < ranks; ++victim) {
+                    counted = 0;
+                    counting = rank == victim;
+                    loop3.set_tensor(Link::a0b0, w_in, 0.0, w_tmp_name);
+                    counting = false;
+                    loop3.free_tensor(Link::a0b0, w_tmp_name);
+                    unsigned long long allocs = counted;
+                    MPI_Bcast(&allocs, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                    set_total += allocs;
+                    for (unsigned long long k = 1; k <= allocs; ++k) {
+                        failed = false;
+                        if (rank == victim) fail_at = k;
+                        bool caught = false;
+                        try { loop3.set_tensor(Link::a0b0, w_in, 0.0, w_tmp_name); }
+                        catch (const std::exception&) { caught = true; }
+                        fail_at = 0;
+                        int any = failed;
+                        MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                        require_all(caught == bool(any), "A set_tensor/distribute_shaped failure did not reach every rank");
+                        bool missing = false;
+                        try { (void)loop3.cal_loop3(Pattern::a0b0_a2b2, w_tmp_probe); }
+                        catch (const std::logic_error&) { missing = true; }
+                        require_all(missing, "Failed set_tensor leaked field onto some rank");
+                        set_swept += any;
+                    }
+                }
+                require_all(set_swept == set_total && set_total > 0, "Not every set_tensor allocation failed");
+                loop3.set_tensor(Link::a0b0, w_in, 0.0, w_tmp_name);
+                loop3.free_tensor(Link::a0b0, w_tmp_name);
+
+                // P1-6: Full allocation sweep of accumulating cal_loop3 on CPU with shared-buffer alias check.
+                unsigned long long acc_swept = 0, acc_total = 0;
+                for (int victim = 0; victim < ranks; ++victim) {
+                    Input probe = deep_copy(base);
+                    counted = 0;
+                    counting = rank == victim;
+                    loop3.cal_loop3(pats, probe, 0.5, empty_names);
+                    counting = false;
+                    unsigned long long allocs = counted;
+                    MPI_Bcast(&allocs, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                    acc_total += allocs;
+                    for (unsigned long long k = 1; k <= allocs; ++k) {
+                        Input acc = deep_copy(base);
+                        Input alias = acc; // Shares RI::Tensor data pointers with acc.
+                        failed = false;
+                        if (rank == victim) fail_at = k;
+                        bool caught = false;
+                        try { loop3.cal_loop3(pats, acc, 0.5, empty_names); }
+                        catch (const std::exception&) { caught = true; }
+                        fail_at = 0;
+                        int any = failed;
+                        MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                        require_all(caught == bool(any) &&
+                                    flatten(acc) == base_flat &&
+                                    flatten(alias) == base_flat,
+                                    "CPU accumulating Loop3 failure broke agreement or mutated acc/alias");
+                        acc_swept += any;
+                    }
+                }
+                require_all(acc_swept == acc_total && acc_total > 0, "Not every Loop3 accumulation allocation failed");
+                Input acc = deep_copy(base);
+                Input alias = acc;
+                loop3.cal_loop3(pats, acc, 0.5);
+                require_all(flatten(acc) == expected_sum_flat && flatten(alias) == base_flat,
+                            "CPU accumulating Loop3 retry mismatched or mutated shared alias");
+                if (!rank)
+                    std::printf("Periodic Loop3 allocation sweep passed (CPU, %llu set_tensor + %llu accum allocations)\n",
+                                set_swept, acc_swept);
+            } else {
+                // P1-7: Cold build_gpu_plan allocation failure on rank 0 must throw collectively
+                // without leaving split-brain cached plan state across ranks.
+                {
+                    PeriodicLoop3<double> cold(ao, aux, 2);
+                    cold.use_gpu(true);
+                    cold.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+                    cold.set_AB(c_in, 0.0);
+                    cold.set_tensor(Link::a0b0, w_in, 0.0);
+                    cold.set_tensor(Link::a1b1, g_in, 0.0);
+                    cold.set_tensor(Link::a2b2, g_in, 0.0);
+                    // Inject failures in early host-only planning / build_gpu_plan allocations before GPU calls.
+                    for (std::size_t k : {std::size_t(1), std::size_t(10), std::size_t(30), std::size_t(60)}) {
+                        failed = false;
+                        if (rank == 0) fail_at = k;
+                        bool caught = false;
+                        try { cold.cal_loop3_device(pats); }
+                        catch (const std::exception&) { caught = true; }
+                        fail_at = 0;
+                        require_all(caught && failed == (rank == 0),
+                                    "GPU build_gpu_plan failure did not reach every rank");
+                    }
+                    // Retry must succeed collectively without split-brain hang.
+                    cold.cal_loop3_device(pats);
+                    Input rep_ref = cold.download_result();
+                    require_all(!flatten(rep_ref).empty(), "GPU cold retry produced empty result");
+                }
+
+                // P1-6 & P1-2: GPU accumulating cal_loop3 tail download/commit failure + alias protection.
+                // Trigger arm_bytes on output_arena->download()'s host buffer allocation, then fail
+                // on the largest local tile allocation inside commit_host_output (strictly after GPU sync).
+                auto max_tile_bytes = [](const Input& m) {
+                    std::size_t best = 0;
+                    for (const auto& [a, row] : m)
+                        for (const auto& [br, tile] : row)
+                            best = std::max(best, tile.shape.get_shape_all() * sizeof(double));
+                    return best;
+                };
+                const std::map<Link, std::string> empty_names{};
+                const PeriodicLoop3<double>::RoleNames empty_role_names{};
+                const std::size_t acc_tile_bytes = max_tile_bytes(base);
+                require_all(!expected_sum_flat.empty() && expected_sum_flat.size() == base_flat.size() && acc_tile_bytes > 0,
+                            "Every rank must own Loop3 accumulation blocks");
+                for (int victim = 0; victim < ranks; ++victim) {
+                    {
+                        Input warm = deep_copy(base);
+                        loop3.cal_loop3(pats, warm, 0.5, empty_names);
+                        require_all(flatten(warm) == expected_sum_flat,
+                                    "GPU accumulating Loop3 warm-up mismatched");
+                    }
+
+                    Input acc = deep_copy(base);
+                    Input alias = acc;
+                    failed = false;
+                    if (rank == victim) {
+                        arm_bytes = expected_sum_flat.size() * sizeof(double);
+                        arm_fail_bytes = acc_tile_bytes;
+                    }
+                    bool caught = false;
+                    try { loop3.cal_loop3(pats, acc, 0.5, empty_names); }
+                    catch (const std::exception&) { caught = true; }
+                    arm_bytes = 0;
+                    arm_fail_bytes = 0;
+                    fail_bytes = 0;
+                    require_all(caught && failed == (rank == victim) &&
+                                flatten(acc) == base_flat &&
+                                flatten(alias) == base_flat,
+                                "GPU accumulating Loop3 download failure broke agreement or mutated acc/alias");
+                    bool dl_rejected = false;
+                    try { (void)loop3.download_result(); }
+                    catch (const std::logic_error&) { dl_rejected = true; }
+                    require_all(dl_rejected, "Failed GPU accumulating Loop3 left valid device result");
+
+                    loop3.cal_loop3(pats, acc, 0.5, empty_names);
+                    require_all(flatten(acc) == expected_sum_flat && flatten(alias) == base_flat,
+                                "GPU accumulating Loop3 retry mismatched or mutated alias");
+                    dl_rejected = false;
+                    try { (void)loop3.download_result(); }
+                    catch (const std::logic_error&) { dl_rejected = true; }
+                    require_all(dl_rejected, "Accumulating GPU Loop3 must keep device result invalid");
+                }
+
+                // P1-2: GPU non-accumulating cal_loop3_replace tail download failure must not publish result_arena_.
+                for (int victim = 0; victim < ranks; ++victim) {
+                    loop3.cal_loop3_device(pats, empty_names);
+                    const Input dev_ref = loop3.download_result();
+                    const auto dev_expected = flatten(dev_ref);
+                    const std::size_t rep_tile_bytes = max_tile_bytes(dev_ref);
+                    require_all(!dev_expected.empty() && rep_tile_bytes > 0, "Every rank must own Loop3 replace blocks");
+                    {
+                        Input warm = deep_copy(base);
+                        loop3.cal_loop3_replace(pats.data(), pats.size(), warm, empty_role_names);
+                        require_all(flatten(warm) == dev_expected,
+                                    "GPU cal_loop3_replace warm-up mismatched");
+                    }
+
+                    Input rep = deep_copy(base);
+                    failed = false;
+                    if (rank == victim) {
+                        arm_bytes = dev_expected.size() * sizeof(double);
+                        arm_fail_bytes = rep_tile_bytes;
+                    }
+                    bool caught = false;
+                    try { loop3.cal_loop3_replace(pats.data(), pats.size(), rep, empty_role_names); }
+                    catch (const std::exception&) { caught = true; }
+                    arm_bytes = 0;
+                    arm_fail_bytes = 0;
+                    fail_bytes = 0;
+                    require_all(caught && failed == (rank == victim) && flatten(rep) == base_flat,
+                                "GPU cal_loop3_replace download failure broke agreement or mutated rep");
+                    bool dl_rejected = false;
+                    try { (void)loop3.download_result(); }
+                    catch (const std::logic_error&) { dl_rejected = true; }
+                    require_all(dl_rejected, "Failed GPU cal_loop3_replace published device result prematurely");
+
+                    loop3.cal_loop3_replace(pats.data(), pats.size(), rep, empty_role_names);
+                    require_all(flatten(rep) == dev_expected &&
+                                flatten(loop3.download_result()) == dev_expected,
+                                "GPU cal_loop3_replace retry did not restore host and device results");
+                }
+
+#if DDLA_HAS_GPU
+                // P1-1 regression: warm-cache-miss build_gpu_plan() failure after a committed
+                // nonzero device result must preserve all 3 device accessors (download_result,
+                // for_each_device_result, export_result(gpu_mat)) intact, while failures inside
+                // run_gpu_plan() collectively invalidate all 3 accessors and preserve gpu_mat sentinel.
+                {
+                    HandleGuard gpu_guard;
+                    ddla::DDLA_CHECK(ddla::ddlaInit(gpu_guard.handle, ddla::DdlaBackend::GPU));
+                    ddla::DDLA_CHECK(ddla::ddlaSet(gpu_guard.handle, MPI_COMM_WORLD, 1, ranks));
+                    const gdla::Grid gpu_grid(gpu_guard.handle);
+                    const gdla::Axis ao_ax = make_ao_axis();
+                    gdla::Matrix<double> gpu_mat(gpu_grid, gdla::Storage::Dense, gdla::Partition::Fixed, ao_ax, ao_ax);
+
+                    Input w_reduced;
+                    for (const auto& [a, row] : w_in) {
+                        if (a != 3) continue;
+                        for (const auto& [br, tile] : row) {
+                            RI::Tensor<double> copy(tile.shape);
+                            std::copy_n(tile.ptr(), tile.shape.get_shape_all(), copy.ptr());
+                            w_reduced[a].emplace(br, std::move(copy));
+                        }
+                    }
+
+                    // Capture fresh reference for reduced W support.
+                    PeriodicLoop3<double> red_ref_eng(ao, aux, 2);
+                    red_ref_eng.use_gpu(true);
+                    red_ref_eng.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+                    red_ref_eng.set_AB(c_in, 0.0);
+                    red_ref_eng.set_tensor(Link::a0b0, w_reduced, 0.0);
+                    red_ref_eng.set_tensor(Link::a1b1, g_in, 0.0);
+                    red_ref_eng.set_tensor(Link::a2b2, g_in, 0.0);
+                    const PeriodicLoop3<double>::RoleNames rn_full{};
+                    red_ref_eng.cal_loop3_device(pats.data(), pats.size(), rn_full);
+                    const auto red_flat = flatten(red_ref_eng.download_result());
+                    red_ref_eng.export_result(gpu_mat, Cell{0, 0, 0});
+                    const auto red_mat_flat = read_matrix_local_flat(gpu_mat);
+
+                    const std::string a_sep_str = "a_sep";
+                    const std::string b_sep_str = "b_sep";
+                    const std::string w_red_str = "w_red";
+                    PeriodicLoop3<double>::RoleNames rn_red{};
+                    rn_red[PeriodicLoop3<double>::link_index(Link::a)] = a_sep_str;
+                    rn_red[PeriodicLoop3<double>::link_index(Link::b)] = b_sep_str;
+                    rn_red[PeriodicLoop3<double>::link_index(Link::a0b0)] = w_red_str;
+
+                    const std::size_t routes_bytes =
+                        5 * sizeof(periodic_detail::PeriodicLoop3Transport<double>::Route);
+                    const std::size_t flat_panel_bytes = sizeof(periodic_detail::FlatPanel);
+                    const std::size_t arena_bytes = sizeof(periodic_detail::Loop3Arena<double>);
+
+                    for (int victim = 0; victim < ranks; ++victim) {
+                        auto make_engine = [&]() {
+                            PeriodicLoop3<double> eng(ao, aux, 2);
+                            eng.use_gpu(true);
+                            eng.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+                            eng.set_AB(c_in, 0.0);
+                            eng.set_A(c_in, 0.0, a_sep_str);
+                            eng.set_B(c_in, 0.0, b_sep_str);
+                            eng.set_tensor(Link::a0b0, w_in, 0.0);
+                            eng.set_tensor(Link::a0b0, w_reduced, 0.0, w_red_str);
+                            eng.set_tensor(Link::a1b1, g_in, 0.0);
+                            eng.set_tensor(Link::a2b2, g_in, 0.0);
+                            return eng;
+                        };
+
+                        // Establish committed nonzero device result under full W (4 input slots).
+                        auto rebuild_loop = make_engine();
+                        rebuild_loop.cal_loop3_device(pats.data(), pats.size(), rn_full);
+                        const Input prev_ref = rebuild_loop.download_result();
+                        const auto prev_flat = flatten(prev_ref);
+                        rebuild_loop.export_result(gpu_mat, Cell{0, 0, 0});
+                        const auto prev_mat_flat = read_matrix_local_flat(gpu_mat);
+                        double local_prev_max = max_abs_vec(prev_mat_flat), global_prev_max = 0.0;
+                        MPI_Allreduce(&local_prev_max, &global_prev_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                        require_all(global_prev_max > 1e-3 && !prev_flat.empty() && prev_flat != red_flat,
+                                    "Rebuild test requires distinct nonzero prior and reduced device results");
+
+                        auto verify_preserved = [&](const PeriodicLoop3<double>& eng) {
+                            require_all(flatten(eng.download_result()) == prev_flat,
+                                        "download_result() mismatch after pre-run_gpu_plan failure");
+                            std::size_t visited = 0;
+                            bool keys_match = true;
+                            eng.for_each_device_result(
+                                [&](int a, int b, Cell c, const RI::Shape_Vector& dims, const double* ptr) {
+                                    ++visited;
+                                    const auto rit = prev_ref.find(a);
+                                    if (rit == prev_ref.end()) { keys_match = false; return; }
+                                    const auto cit = rit->second.find({b, c});
+                                    bool same_shape = (cit != rit->second.end() && cit->second.shape.size() == dims.size());
+                                    for (std::size_t d = 0; same_shape && d < dims.size(); ++d)
+                                        if (cit->second.shape[d] != dims[d]) same_shape = false;
+                                    if (!same_shape || ptr == nullptr)
+                                        keys_match = false;
+                                });
+                            std::size_t expected_blocks = 0;
+                            for (const auto& [_, row] : prev_ref) expected_blocks += row.size();
+                            require_all(keys_match && visited == expected_blocks,
+                                        "for_each_device_result() mismatch after pre-run_gpu_plan failure");
+                            fill_matrix_constant(gpu_mat, 7.75);
+                            eng.export_result(gpu_mat, Cell{0, 0, 0});
+                            require_all(max_abs_diff(read_matrix_local_flat(gpu_mat), prev_mat_flat) <= 1e-11 * (1.0 + global_prev_max),
+                                        "export_result(gpu_mat) mismatch (e.g. exported zero) after build_gpu_plan failure");
+                        };
+
+                        auto verify_invalidated = [&](const PeriodicLoop3<double>& eng) {
+                            fill_matrix_constant(gpu_mat, 7.75);
+                            const auto sentinel_flat = read_matrix_local_flat(gpu_mat);
+                            bool dl_threw = false, fe_threw = false, ex_threw = false;
+                            try { (void)eng.download_result(); } catch (const std::logic_error&) { dl_threw = true; }
+                            try {
+                                eng.for_each_device_result([](int, int, Cell, const RI::Shape_Vector&, const double*) {});
+                            } catch (const std::logic_error&) { fe_threw = true; }
+                            try { eng.export_result(gpu_mat, Cell{0, 0, 0}); } catch (const std::logic_error&) { ex_threw = true; }
+                            require_all(dl_threw && fe_threw && ex_threw && read_matrix_local_flat(gpu_mat) == sentinel_flat,
+                                        "Failure inside run_gpu_plan() must invalidate all 3 device accessors and preserve gpu_mat sentinel");
+                        };
+
+                        // 1. Fail at gpu_plan_.input_routes.resize(5) inside build_gpu_plan(),
+                        // strictly after clear_gpu_plan() and gpu_plan_.out_owner reassignment.
+                        failed = false;
+                        if (rank == victim) fail_bytes = routes_bytes;
+                        bool caught = false;
+                        try { rebuild_loop.cal_loop3_device(pats.data(), pats.size(), rn_red); }
+                        catch (const std::exception&) { caught = true; }
+                        fail_bytes = 0;
+                        require_all(caught && failed == (rank == victim),
+                                    "build_gpu_plan input_routes failure did not fire or reach every rank");
+                        verify_preserved(rebuild_loop);
+
+                        // 2. Fail late in build_gpu_plan() inside build_flat_panels() after
+                        // input_routes.resize(5) succeeds and right before verdict.agree().
+                        rebuild_loop.cal_loop3_device(pats.data(), pats.size(), rn_full);
+                        failed = false;
+                        if (rank == victim) {
+                            arm_bytes = routes_bytes;
+                            arm_fail_bytes = flat_panel_bytes;
+                        }
+                        caught = false;
+                        try { rebuild_loop.cal_loop3_device(pats.data(), pats.size(), rn_red); }
+                        catch (const std::exception&) { caught = true; }
+                        arm_bytes = 0;
+                        arm_fail_bytes = 0;
+                        fail_bytes = 0;
+                        require_all(caught && failed == (rank == victim),
+                                    "build_gpu_plan FlatPanel failure did not fire or reach every rank");
+                        verify_preserved(rebuild_loop);
+
+                        // 3. Fail inside run_gpu_plan() after device_result_.clear() completes
+                        // (when allocating a Loop3Arena for halo exchange or output): all 3 device
+                        // accessors must collectively throw and preserve gpu_mat sentinel.
+                        auto run_fail_loop = make_engine();
+                        run_fail_loop.cal_loop3_device(pats.data(), pats.size(), rn_full);
+                        failed = false;
+                        if (rank == victim) {
+                            arm_bytes = routes_bytes;
+                            arm_fail_bytes = arena_bytes;
+                        }
+                        caught = false;
+                        try { run_fail_loop.cal_loop3_device(pats.data(), pats.size(), rn_red); }
+                        catch (const std::exception&) { caught = true; }
+                        arm_bytes = 0;
+                        arm_fail_bytes = 0;
+                        fail_bytes = 0;
+                        require_all(caught && failed == (rank == victim),
+                                    "run_gpu_plan Loop3Arena failure did not fire or reach every rank");
+                        verify_invalidated(run_fail_loop);
+
+                        // 4. Clean retry under reduced W must succeed and match fresh reference.
+                        run_fail_loop.cal_loop3_device(pats.data(), pats.size(), rn_red);
+                        require_all(flatten(run_fail_loop.download_result()) == red_flat,
+                                    "Retry after build_gpu_plan/run_gpu_plan failures mismatched download_result");
+                        run_fail_loop.export_result(gpu_mat, Cell{0, 0, 0});
+                        require_all(max_abs_diff(read_matrix_local_flat(gpu_mat), red_mat_flat) <= 1e-11 * (1.0 + global_prev_max),
+                                    "Retry after build_gpu_plan/run_gpu_plan failures mismatched export_result(gpu_mat)");
+                    }
+                }
+#endif
+                if (!rank) std::printf("Periodic Loop3 failure injection passed (GPU)\n");
+            }
         }
         MPI_Finalize();
         return 0;
