@@ -146,10 +146,9 @@ inline Store<T> import_matrix_cpu(MPI_Comm comm, int rank, int ranks,
                                   const Basis& row_basis, const Basis& col_basis,
                                   const Matrix<T>& matrix, double threshold,
                                   Verdict& verdict) {
-    if (matrix.on_device())
-        throw std::invalid_argument("CPU PeriodicLoop3 cannot directly import a GPU-resident Matrix");
-    if (matrix.structure() == Structure::Triangular)
-        throw std::invalid_argument("PeriodicLoop3 Matrix import requires General or Hermitian structure");
+    require(comm, !matrix.on_device(), "CPU PeriodicLoop3 cannot directly import a GPU-resident Matrix");
+    require(comm, matrix.structure() != Structure::Triangular,
+            "PeriodicLoop3 Matrix import requires General or Hermitian structure");
 
     const Cell cell = displacement(raw_cell, {0, 0, 0}, {0, 0, 0}, period);
     std::vector<int> grid_to_loop;
@@ -367,8 +366,7 @@ inline void export_matrix_cpu(MPI_Comm comm, int rank, int ranks,
                               const Basis& row_basis, const Basis& col_basis,
                               const Native<T>& result, Matrix<T>& out,
                               Verdict& verdict) {
-    if (out.on_device())
-        throw std::invalid_argument("CPU PeriodicLoop3 cannot directly export to a GPU-resident Matrix");
+    require(comm, !out.on_device(), "CPU PeriodicLoop3 cannot directly export to a GPU-resident Matrix");
     const Cell cell = displacement(raw_cell, {0, 0, 0}, {0, 0, 0}, period);
     std::vector<int> grid_to_loop;
     std::map<int, std::vector<AxisSlice>> row_slices, col_slices;
@@ -381,10 +379,10 @@ inline void export_matrix_cpu(MPI_Comm comm, int rank, int ranks,
         for (const auto& [a, inner] : result) {
             const auto rit = row_basis.find(a);
             for (const auto& [bc, tensor] : inner) {
-                if (bc.second != cell || tensor.empty()) continue;
+                if (bc.second != cell || is_absent_tile(tensor)) continue;
                 const auto cit = col_basis.find(bc.first);
                 if (rit == row_basis.end() || cit == col_basis.end() ||
-                    tensor.shape.size() != 2 || tensor.shape[0] != rit->second || tensor.shape[1] != cit->second) {
+                    !has_valid_shape_and_storage(tensor, RI::Shape_Vector{rit->second, cit->second})) {
                     shapes_valid = false;
                 } else {
                     local_keys.push_back(Key{a, bc.first, cell[0], cell[1], cell[2]});
@@ -393,7 +391,7 @@ inline void export_matrix_cpu(MPI_Comm comm, int rank, int ranks,
         }
     });
     verdict.agree();
-    require(comm, shapes_valid, "Exported periodic Native tensor shape does not match output basis");
+    require(comm, shapes_valid, "Exported periodic Native tensor shape or backing storage does not match output basis");
 
     // Gather sparse global owner directory for blocks present at target cell.
     Directory src_owners;
@@ -550,13 +548,12 @@ inline std::pair<Directory, std::unique_ptr<Loop3Arena<T>>> import_matrix_gpu(
     const Matrix<T>& matrix, double threshold,
     PeriodicLoop3Device<T>& device, PeriodicLoop3Transport<T>& transport,
     Verdict& verdict) {
-    if (!matrix.on_device())
-        throw std::invalid_argument("GPU Device-to-Device import requires a GPU-resident Matrix");
-    if (matrix.structure() == Structure::Triangular)
-        throw std::invalid_argument("PeriodicLoop3 Matrix import requires General or Hermitian structure");
+    require(comm, matrix.on_device(), "GPU Device-to-Device import requires a GPU-resident Matrix");
+    require(comm, matrix.structure() != Structure::Triangular,
+            "PeriodicLoop3 Matrix import requires General or Hermitian structure");
     if constexpr (std::is_same_v<T, std::complex<double>>) {
-        if (matrix.structure() == Structure::Hermitian)
-            throw std::invalid_argument("Complex GPU Matrix import requires Structure::General");
+        require(comm, matrix.structure() != Structure::Hermitian,
+                "Complex GPU Matrix import requires Structure::General");
     }
 
     const Cell cell = displacement(raw_cell, {0, 0, 0}, {0, 0, 0}, period);
@@ -831,8 +828,7 @@ inline void export_matrix_gpu(MPI_Comm comm, int rank, int ranks,
                               Matrix<T>& out,
                               PeriodicLoop3Device<T>& device, PeriodicLoop3Transport<T>& transport,
                               Verdict& verdict) {
-    if (!out.on_device())
-        throw std::invalid_argument("GPU Device-to-Device export requires a GPU-resident Matrix");
+    require(comm, out.on_device(), "GPU Device-to-Device export requires a GPU-resident Matrix");
     const Cell cell = displacement(raw_cell, {0, 0, 0}, {0, 0, 0}, period);
     const gpu::Queue q = device.queue();
     const bool is_dense = (out.storage() == Storage::Dense);

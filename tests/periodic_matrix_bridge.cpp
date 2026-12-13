@@ -1274,6 +1274,209 @@ void test_distributed_accumulation_and_validation(const Grid& grid, bool use_gpu
     }
 }
 
+template<class T>
+void test_backing_storage_validation(const Grid& grid, bool use_gpu) {
+    MPI_Comm comm = grid.comm();
+    int rank = 0, size = 0;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+    const int rows = (size % 2 == 0) ? 2 : 1;
+    const int cols = size / rows;
+    const int victim = (size > 1) ? (size - 1) : 0;
+
+    HandleGuard cpu_guard;
+    if (use_gpu) {
+        ddla::DDLA_CHECK(ddla::ddlaInit(cpu_guard.handle, ddla::DdlaBackend::CPU));
+        ddla::DDLA_CHECK(ddla::ddlaSet(cpu_guard.handle, comm, rows, cols));
+    }
+    const Grid cpu_grid_owned = use_gpu ? Grid(cpu_guard.handle) : grid;
+    const Grid& cpu_grid = use_gpu ? cpu_grid_owned : grid;
+
+    const Basis b{{0, 2}, {1, 3}}; // total 5
+    const std::array<Basis, 3> dims{b, b, b};
+    const std::map<int, std::array<double, 3>> pos{{0, {0.0, 0.0, 0.0}}, {1, {1.2, 0.0, 0.0}}};
+    const std::array<std::array<double, 3>, 3> lat{
+        std::array<double, 3>{4.0, 0.0, 0.0},
+        std::array<double, 3>{0.0, 4.0, 0.0},
+        std::array<double, 3>{0.0, 0.0, 4.0},
+    };
+    const Cell period{1, 1, 1}, origin{0, 0, 0};
+
+    const auto A_nat = build_native_3d<T>(b, b, b, {origin}, 3, rank);
+    const auto B_nat = build_native_3d<T>(b, b, b, {origin}, 7, rank);
+    const auto M11 = native_from_global_2d<T>(b, b, build_dense_global<T>(b, b, 11), origin, rank);
+    const auto M22 = native_from_global_2d<T>(b, b, build_dense_global<T>(b, b, 17), origin, rank);
+
+    using Pattern = typename PeriodicLoop3<T>::Pattern;
+    using Link = typename PeriodicLoop3<T>::Link;
+
+    PeriodicLoop3<T> eng(dims, dims);
+    if (use_gpu) eng.use_gpu(true);
+    eng.set_parallel(comm, pos, lat, period);
+    eng.set_A(A_nat, 0.0);
+    eng.set_B(B_nat, 0.0);
+    eng.set_tensor(Link::a1b1, M11, 0.0);
+    eng.set_tensor(Link::a2b2, M22, 0.0);
+    const auto base = eng.cal_loop3(Pattern::a1b1_a2b2);
+    const auto ref_base = gather_native_cell<T>(comm, b, b, base, origin);
+
+    auto make_bad_tiles = [](const RI::Shape_Vector& expected) {
+        std::vector<RI::Tensor<T>> bad;
+        // 1. Undersized backing storage (1 element < count(expected))
+        {
+            RI::Tensor<T> t(RI::Shape_Vector(std::vector<std::size_t>(expected.size(), 1)));
+            t.shape = expected;
+            bad.push_back(std::move(t));
+        }
+        // 2. Null backing storage with non-empty expected shape
+        {
+            RI::Tensor<T> t;
+            t.shape = expected;
+            bad.push_back(std::move(t));
+        }
+        // 3. Oversized backing storage (data->size() > count(expected))
+        {
+            RI::Tensor<T> t(RI::Shape_Vector{expected.get_shape_all() + 3});
+            t.shape = expected;
+            bad.push_back(std::move(t));
+        }
+        // 4. Empty shape with non-empty backing storage
+        {
+            RI::Tensor<T> t({2, 2});
+            t.shape = RI::Shape_Vector{};
+            bad.push_back(std::move(t));
+        }
+        return bad;
+    };
+
+    auto verify_vec_equal = [](const std::vector<T>& got, const std::vector<T>& exp, const std::string& label) {
+        require(got.size() == exp.size(), label + " size mismatch");
+        double max_err = 0.0, max_ref = 0.0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            max_err = std::max(max_err, std::abs(got[i] - exp[i]));
+            max_ref = std::max(max_ref, std::abs(exp[i]));
+        }
+        require(max_err <= 1e-11 * (1.0 + max_ref), label + " mismatch");
+    };
+
+    // 1. Native setters (set_A 3D and set_tensor 2D) reject malformed backing storage on a single non-root rank.
+    for (const auto& bad : make_bad_tiles(RI::Shape_Vector{2, 2, 2})) {
+        Native<T> bad_A;
+        if (rank == victim) bad_A[0].emplace(std::make_pair(0, origin), bad);
+        bool threw = false;
+        try { eng.set_A(bad_A, 0.0); }
+        catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "set_A must collectively reject malformed RI::Tensor backing storage");
+        const auto after = gather_native_cell<T>(comm, b, b, eng.cal_loop3(Pattern::a1b1_a2b2), origin);
+        verify_vec_equal(after, ref_base, "Failed set_A preserved previous A");
+    }
+    for (const auto& bad : make_bad_tiles(RI::Shape_Vector{2, 2})) {
+        Native<T> bad_M;
+        if (rank == victim) bad_M[0].emplace(std::make_pair(0, origin), bad);
+        bool threw = false;
+        try { eng.set_tensor(Link::a1b1, bad_M, 0.0); }
+        catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "set_tensor must collectively reject malformed RI::Tensor backing storage");
+        const auto after = gather_native_cell<T>(comm, b, b, eng.cal_loop3(Pattern::a1b1_a2b2), origin);
+        verify_vec_equal(after, ref_base, "Failed set_tensor preserved previous tensor");
+    }
+
+    // Deliberately absent RI::Tensor<T>{} tiles in Native setters must still succeed.
+    {
+        auto A_with_absent = A_nat;
+        auto M11_with_absent = M11;
+        if (rank == victim) {
+            A_with_absent[0][{1, origin}] = RI::Tensor<T>{};
+            M11_with_absent[0][{1, origin}] = RI::Tensor<T>{};
+        }
+        PeriodicLoop3<T> absent_eng(dims, dims);
+        if (use_gpu) absent_eng.use_gpu(true);
+        absent_eng.set_parallel(comm, pos, lat, period);
+        absent_eng.set_A(A_with_absent, 0.0);
+        absent_eng.set_B(B_nat, 0.0);
+        absent_eng.set_tensor(Link::a1b1, M11_with_absent, 0.0);
+        absent_eng.set_tensor(Link::a2b2, M22, 0.0);
+        const auto out = absent_eng.cal_loop3(Pattern::a1b1_a2b2);
+        // When size == 1, overwriting (0,1) on rank 0 removes that block; only compare full ref when size > 1.
+        if (size > 1) {
+            verify_vec_equal(gather_native_cell<T>(comm, b, b, out, origin), ref_base,
+                             "Absent tile on non-root rank in Native setters");
+        }
+    }
+
+    // 2. Accumulation (cal_loop3) rejects malformed backing storage on a single non-root rank
+    // without mutating existing tiles or shared aliases, while accepting absent tiles.
+    {
+        auto make_seed_acc = [&]() {
+            Native<T> acc;
+            if (rank == 0) {
+                RI::Tensor<T> seed({3, 3});
+                for (std::size_t i = 0; i < 9; ++i) seed.ptr()[i] = val<T>(91, int(i), 1);
+                acc[1].emplace(std::make_pair(1, origin), std::move(seed));
+            }
+            return acc;
+        };
+        Native<T> ref_acc = make_seed_acc();
+        const auto seed_flat = gather_native_cell<T>(comm, b, b, ref_acc, origin);
+        eng.cal_loop3({Pattern::a1b1_a2b2}, ref_acc, 0.5);
+        const auto expected_acc = gather_native_cell<T>(comm, b, b, ref_acc, origin);
+
+        for (const auto& bad : make_bad_tiles(RI::Shape_Vector{2, 2})) {
+            Native<T> bad_acc = make_seed_acc();
+            Native<T> bad_alias = bad_acc;
+            if (rank == victim) bad_acc[0].emplace(std::make_pair(0, origin), bad);
+            bool threw = false;
+            try { eng.cal_loop3({Pattern::a1b1_a2b2}, bad_acc, 0.5); }
+            catch (const std::invalid_argument&) { threw = true; }
+            require(threw, "Accumulating cal_loop3 must collectively reject malformed RI::Tensor backing storage");
+            if (rank == victim) bad_acc[0].erase({0, origin});
+            verify_vec_equal(gather_native_cell<T>(comm, b, b, bad_acc, origin), seed_flat,
+                             "Failed accumulation preserved existing acc");
+            verify_vec_equal(gather_native_cell<T>(comm, b, b, bad_alias, origin), seed_flat,
+                             "Failed accumulation preserved shared alias");
+        }
+
+        Native<T> absent_acc = make_seed_acc();
+        if (rank == victim) absent_acc[0].emplace(std::make_pair(0, origin), RI::Tensor<T>{});
+        eng.cal_loop3({Pattern::a1b1_a2b2}, absent_acc, 0.5);
+        verify_vec_equal(gather_native_cell<T>(comm, b, b, absent_acc, origin), expected_acc,
+                         "Accumulating cal_loop3 with absent tile");
+    }
+
+    // 3. Export (export_result) rejects malformed backing storage on a single non-root rank
+    // while preserving Matrix sentinel, and accepts deliberately absent tiles.
+    {
+        const Axis ax = make_axis(b, Partition::Fixed, 3);
+        Matrix<T> cpu_mat(cpu_grid, Storage::Dense, Partition::Fixed, ax, ax);
+        T sentinel_val{};
+        if constexpr (std::is_same_v<T, double>) sentinel_val = 7.25;
+        else sentinel_val = T(7.25, -1.5);
+        const std::vector<T> sentinel(25, sentinel_val);
+        fill_matrix_from_global(cpu_mat, sentinel, 5);
+
+        for (const auto& bad : make_bad_tiles(RI::Shape_Vector{2, 2})) {
+            Native<T> bad_out;
+            if (rank == victim) bad_out[0].emplace(std::make_pair(0, origin), bad);
+            bool threw = false;
+            try { eng.export_result(bad_out, cpu_mat, origin); }
+            catch (const std::invalid_argument&) { threw = true; }
+            require(threw, "export_result must collectively reject malformed RI::Tensor backing storage");
+            verify_matrix_against_global(cpu_mat, sentinel, 5, "export_result malformed storage preserved sentinel");
+        }
+
+        Native<T> valid_with_absent;
+        if (rank == 0) {
+            RI::Tensor<T> t({2, 2});
+            for (std::size_t i = 0; i < 4; ++i) t.ptr()[i] = val<T>(103, int(i), 2);
+            valid_with_absent[0].emplace(std::make_pair(0, origin), std::move(t));
+        }
+        if (rank == victim) valid_with_absent[1].emplace(std::make_pair(1, origin), RI::Tensor<T>{});
+        const auto absent_ref = gather_native_cell<T>(comm, b, b, valid_with_absent, origin);
+        eng.export_result(valid_with_absent, cpu_mat, origin);
+        verify_matrix_against_global(cpu_mat, absent_ref, 5, "export_result with absent tile");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1307,6 +1510,8 @@ int main(int argc, char** argv) {
             test_missing_inputs_and_shared_role_validation(grid, use_gpu);
             test_device_only_sigma_and_loop3_consistency(grid, use_gpu);
             test_distributed_accumulation_and_validation(grid, use_gpu);
+            test_backing_storage_validation<double>(grid, use_gpu);
+            test_backing_storage_validation<std::complex<double>>(grid, use_gpu);
         }
         ddla::DDLA_CHECK(ddla::ddlaDestroy(handle));
         if (rank == 0) {

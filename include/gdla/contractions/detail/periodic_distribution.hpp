@@ -81,6 +81,18 @@ inline int count(const RI::Shape_Vector& s) {
     }
     return n;
 }
+template<class T>
+inline bool is_absent_tile(const RI::Tensor<T>& t) noexcept {
+    return t.empty() && (!t.data || t.data->size() == 0);
+}
+template<class T>
+inline bool has_valid_shape_and_storage(const RI::Tensor<T>& t, const RI::Shape_Vector& expected) {
+    if (t.shape.size() != expected.size() ||
+        !std::equal(t.shape.begin(), t.shape.end(), expected.begin(), expected.end()))
+        return false;
+    const std::size_t n = static_cast<std::size_t>(count(expected));
+    return t.data != nullptr && t.data->size() == n;
+}
 // Cuts n items into `parts` > 0 consecutive ranges. Range b ends at
 // floor(n*(b+1)/parts). The carry keeps (n%parts)*b mod parts and is compared
 // by subtraction, so neither n*b nor carry+extra is formed, and nothing
@@ -250,7 +262,7 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
     bool valid = true;
     verdict.run([&] {
         for (const auto& [a,row] : input) for (const auto& [br,t] : row) {
-            if (t.empty()) continue;
+            if (is_absent_tile(t)) continue;
             auto k = key(a,br.first,displacement(br.second,{},{},period));
             RI::Shape_Vector expected;
             try {
@@ -262,8 +274,7 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
                 valid = false;
                 continue;
             }
-            if (t.shape.size() != expected.size() ||
-                !std::equal(t.shape.begin(),t.shape.end(),expected.begin(),expected.end())) valid=false;
+            if (!has_valid_shape_and_storage(t, expected)) valid=false;
             else aliases[k].push_back(&t);
         }
         if (valid) {
@@ -272,7 +283,7 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
         }
     });
     verdict.agree();
-    require(comm,valid,"Invalid periodic input atom or shape");
+    require(comm,valid,"Invalid periodic input atom, shape or backing storage");
     std::map<Key,std::vector<int>> senders;
     visit_keys(comm,rank,ranks,keys,[&](const Key& k,int r){
         verdict.run([&]{ senders[k].push_back(r); });

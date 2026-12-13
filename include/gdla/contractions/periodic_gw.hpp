@@ -42,7 +42,7 @@ public:
         verdict.agree();
         engine_.set_parallel(comm, positions, lattice, period);
         Sigmas.clear();
-        device_only_sigma_ = false;
+        host_sigma_valid_ = false;
     }
 
     void set_symmetry(bool active, const std::map<std::pair<int, int>, std::set<Cell>>&) {
@@ -73,10 +73,10 @@ public:
         // Sigma is cleared before running so a failure leaves every rank empty.
         if (engine_.using_gpu()) {
             Sigmas.clear();
-            device_only_sigma_ = false;
+            host_sigma_valid_ = false;
         }
         engine_.cal_loop3_replace(gw_patterns.data(), gw_patterns.size(), Sigmas, gw_role_names(suffix));
-        device_only_sigma_ = false;
+        host_sigma_valid_ = true;
     }
 
     void cal_Sigmas(Matrix<T>& out, const std::array<std::string, 3>& suffix = {"", "", ""},
@@ -93,26 +93,42 @@ public:
     // Leave the completed owner-local Sigma on the device for GPU consumers.
     void cal_Sigmas_device(const std::array<std::string, 3>& suffix = {"", "", ""}) {
         Sigmas.clear();
-        device_only_sigma_ = false;
+        host_sigma_valid_ = false;
         engine_.cal_loop3_device(gw_patterns.data(), gw_patterns.size(), gw_role_names(suffix));
-        device_only_sigma_ = true;
     }
 
     void export_Sigmas(Matrix<T>& out, Cell cell = {0, 0, 0}) const {
         if (out.on_device()) {
             engine_.export_result(out, cell);
         } else {
-            if (device_only_sigma_) {
+            const MPI_Comm comm = engine_.comm_handle();
+            if (comm == MPI_COMM_NULL) {
+                throw std::logic_error("Run periodic GW before exporting Sigma to a CPU Matrix");
+            }
+            int host_ready = host_sigma_valid_ ? 1 : 0;
+            MPI_Allreduce(MPI_IN_PLACE, &host_ready, 1, MPI_INT, MPI_LAND, comm);
+            if (!host_ready) {
                 throw std::logic_error(
-                    "Sigma is device-resident only; call download_Sigmas() before exporting to a CPU Matrix");
+                    "Host Sigma is not available; run cal_Sigmas() or download_Sigmas() before exporting to a CPU Matrix");
             }
             engine_.export_result(Sigmas, out, cell);
         }
     }
 
+    // Collective and transactional: all ranks download into a staging Native and
+    // agree before publishing Sigmas, so a rank-local allocation failure cannot
+    // split host Sigma availability across ranks.
     void download_Sigmas() {
-        Sigmas = engine_.download_result();
-        device_only_sigma_ = false;
+        const MPI_Comm comm = engine_.comm_handle();
+        if (comm == MPI_COMM_NULL) {
+            throw std::logic_error("Periodic GW needs set_parallel before downloading Sigma");
+        }
+        periodic_detail::Verdict verdict(comm);
+        Native next;
+        verdict.run([&] { next = engine_.download_result(); });
+        verdict.agree();
+        Sigmas.swap(next);
+        host_sigma_valid_ = true;
     }
 
     // Borrowed, read-only pointers. Finish external device work before the next
@@ -144,7 +160,7 @@ private:
 
     Basis ao_, aux_;
     PeriodicLoop3<T> engine_;
-    bool device_only_sigma_ = false;
+    bool host_sigma_valid_ = false;
 };
 
 } // namespace gdla::contractions
