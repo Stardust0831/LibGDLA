@@ -139,7 +139,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         return true;
     };
     auto plan_half=[&] {
-        auto panels=chi_half_panels(sites,inner,left,ao,period,false);
+        auto panels=chi_half_panels(sites,inner,left,ao,period,false,nullptr,true);
         // Without streamed Y every X batch leaves room for the whole Y.
         if (!stream_y) {
             whole_y.panels=chi_half_panels(sites,outer,right,ao,period,true);
