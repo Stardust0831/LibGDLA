@@ -42,6 +42,7 @@ public:
         verdict.agree();
         engine_.set_parallel(comm, positions, lattice, period);
         Sigmas.clear();
+        device_only_sigma_ = false;
     }
 
     void set_symmetry(bool active, const std::map<std::pair<int, int>, std::set<Cell>>&) {
@@ -70,8 +71,12 @@ public:
     void cal_Sigmas(const std::array<std::string, 3>& suffix = {"", "", ""}) {
         // On CPU a failed call keeps the previous Sigma on every rank; on GPU
         // Sigma is cleared before running so a failure leaves every rank empty.
-        if (engine_.using_gpu()) Sigmas.clear();
+        if (engine_.using_gpu()) {
+            Sigmas.clear();
+            device_only_sigma_ = false;
+        }
         engine_.cal_loop3_replace(gw_patterns.data(), gw_patterns.size(), Sigmas, gw_role_names(suffix));
+        device_only_sigma_ = false;
     }
 
     void cal_Sigmas(Matrix<T>& out, const std::array<std::string, 3>& suffix = {"", "", ""},
@@ -88,15 +93,27 @@ public:
     // Leave the completed owner-local Sigma on the device for GPU consumers.
     void cal_Sigmas_device(const std::array<std::string, 3>& suffix = {"", "", ""}) {
         Sigmas.clear();
+        device_only_sigma_ = false;
         engine_.cal_loop3_device(gw_patterns.data(), gw_patterns.size(), gw_role_names(suffix));
+        device_only_sigma_ = true;
     }
 
     void export_Sigmas(Matrix<T>& out, Cell cell = {0, 0, 0}) const {
-        if (out.on_device()) engine_.export_result(out, cell);
-        else engine_.export_result(Sigmas, out, cell);
+        if (out.on_device()) {
+            engine_.export_result(out, cell);
+        } else {
+            if (device_only_sigma_) {
+                throw std::logic_error(
+                    "Sigma is device-resident only; call download_Sigmas() before exporting to a CPU Matrix");
+            }
+            engine_.export_result(Sigmas, out, cell);
+        }
     }
 
-    void download_Sigmas() { Sigmas = engine_.download_result(); }
+    void download_Sigmas() {
+        Sigmas = engine_.download_result();
+        device_only_sigma_ = false;
+    }
 
     // Borrowed, read-only pointers. Finish external device work before the next
     // calculation, set_parallel or solver destruction. Empty ranks get no callback.
@@ -127,6 +144,7 @@ private:
 
     Basis ao_, aux_;
     PeriodicLoop3<T> engine_;
+    bool device_only_sigma_ = false;
 };
 
 } // namespace gdla::contractions

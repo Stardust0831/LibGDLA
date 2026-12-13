@@ -1,6 +1,7 @@
 // A rank-local allocation failure during periodic GW must throw on every rank,
 // rather than leave peers waiting in an exchange, and a later call must succeed.
 #include <gdla/contractions/periodic_chi0.hpp>
+#include <gdla/contractions/periodic_loop3.hpp>
 
 #include <atomic>
 #include <cstdio>
@@ -19,6 +20,8 @@ std::atomic<bool> fail_worker{false};
 thread_local bool counting = false;
 thread_local std::size_t counted = 0;
 thread_local std::size_t fail_at = 0;
+thread_local std::size_t arm_bytes = 0;
+thread_local std::size_t arm_fail_bytes = 0;
 
 using namespace gdla::contractions;
 using Point = std::array<double, 3>;
@@ -72,6 +75,18 @@ std::vector<double> flatten(const Input& sigma) {
             out.insert(out.end(), tile.ptr(), tile.ptr() + tile.shape.get_shape_all());
     return out;
 }
+
+Input deep_copy(const Input& src) {
+    Input dst;
+    for (const auto& [a, row] : src) {
+        for (const auto& [br, tile] : row) {
+            RI::Tensor<double> copy(tile.shape);
+            std::copy_n(tile.ptr(), tile.shape.get_shape_all(), copy.ptr());
+            dst[a].emplace(br, std::move(copy));
+        }
+    }
+    return dst;
+}
 } // namespace
 
 void* operator new(std::size_t count) {
@@ -88,6 +103,10 @@ void* operator new(std::size_t count) {
     if (count && fail_bytes.compare_exchange_strong(armed, 0)) {
         failed = true;
         throw std::bad_alloc();
+    }
+    if (arm_bytes && count == arm_bytes) {
+        arm_bytes = 0;
+        fail_bytes = arm_fail_bytes;
     }
     if (void* p = std::malloc(count ? count : 1)) return p;
     throw std::bad_alloc();
@@ -350,6 +369,228 @@ int main(int argc, char** argv) {
             require_all(chi.last_dispatch().shared_x && flatten(chi.chi0s) == expected,
                         "Recomputed shared-X chi0 differs after failures");
             if (!rank) std::printf("Periodic chi0 shared-X failure agreement passed (CPU, %d failures)\n", fired + 1);
+        }
+        {
+            // PeriodicLoop3 failure injection covering P1-2, P1-6, P1-7, P1-8, P1-9.
+            using Pattern = PeriodicLoop3<double>::Pattern;
+            using Link = PeriodicLoop3<double>::Link;
+            const std::vector<Pattern> pats{Pattern::a0b0_a2b2, Pattern::a0b0_a1b1};
+
+            PeriodicLoop3<double> loop3(ao, aux, 2);
+            loop3.use_gpu(!mode.empty());
+            loop3.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+            const auto c_in = fixture(0, rank, ranks);
+            const auto w_in = fixture(1, rank, ranks);
+            const auto g_in = fixture(2, rank, ranks);
+            loop3.set_AB(c_in, 0.0);
+            loop3.set_tensor(Link::a0b0, w_in, 0.0);
+            loop3.set_tensor(Link::a1b1, g_in, 0.0);
+            loop3.set_tensor(Link::a2b2, g_in, 0.0);
+
+            const Input base = loop3.cal_loop3(Pattern::a0b0_a2b2);
+            const auto base_flat = flatten(base);
+            Input expected_sum = deep_copy(base);
+            loop3.cal_loop3(pats, expected_sum, 0.5);
+            const auto expected_sum_flat = flatten(expected_sum);
+            require_all(expected_sum_flat != base_flat, "Loop3 accumulation must change the output");
+
+            if (mode.empty()) {
+                // P1-9: Full allocation sweep of distribute_shaped via set_tensor on CPU.
+                // Build std::string outside the armed region so old libstdc++ ABI never fails in the caller.
+                const std::string w_tmp_name = "w_tmp";
+                const std::array<std::string, 4> w_tmp_probe{"", "", "w_tmp", ""};
+                const std::map<Link, std::string> empty_names{};
+                unsigned long long set_swept = 0, set_total = 0;
+                for (int victim = 0; victim < ranks; ++victim) {
+                    counted = 0;
+                    counting = rank == victim;
+                    loop3.set_tensor(Link::a0b0, w_in, 0.0, w_tmp_name);
+                    counting = false;
+                    loop3.free_tensor(Link::a0b0, w_tmp_name);
+                    unsigned long long allocs = counted;
+                    MPI_Bcast(&allocs, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                    set_total += allocs;
+                    for (unsigned long long k = 1; k <= allocs; ++k) {
+                        failed = false;
+                        if (rank == victim) fail_at = k;
+                        bool caught = false;
+                        try { loop3.set_tensor(Link::a0b0, w_in, 0.0, w_tmp_name); }
+                        catch (const std::exception&) { caught = true; }
+                        fail_at = 0;
+                        int any = failed;
+                        MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                        require_all(caught == bool(any), "A set_tensor/distribute_shaped failure did not reach every rank");
+                        bool missing = false;
+                        try { (void)loop3.cal_loop3(Pattern::a0b0_a2b2, w_tmp_probe); }
+                        catch (const std::logic_error&) { missing = true; }
+                        require_all(missing, "Failed set_tensor leaked field onto some rank");
+                        set_swept += any;
+                    }
+                }
+                require_all(set_swept == set_total && set_total > 0, "Not every set_tensor allocation failed");
+                loop3.set_tensor(Link::a0b0, w_in, 0.0, w_tmp_name);
+                loop3.free_tensor(Link::a0b0, w_tmp_name);
+
+                // P1-6: Full allocation sweep of accumulating cal_loop3 on CPU with shared-buffer alias check.
+                unsigned long long acc_swept = 0, acc_total = 0;
+                for (int victim = 0; victim < ranks; ++victim) {
+                    Input probe = deep_copy(base);
+                    counted = 0;
+                    counting = rank == victim;
+                    loop3.cal_loop3(pats, probe, 0.5, empty_names);
+                    counting = false;
+                    unsigned long long allocs = counted;
+                    MPI_Bcast(&allocs, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                    acc_total += allocs;
+                    for (unsigned long long k = 1; k <= allocs; ++k) {
+                        Input acc = deep_copy(base);
+                        Input alias = acc; // Shares RI::Tensor data pointers with acc.
+                        failed = false;
+                        if (rank == victim) fail_at = k;
+                        bool caught = false;
+                        try { loop3.cal_loop3(pats, acc, 0.5, empty_names); }
+                        catch (const std::exception&) { caught = true; }
+                        fail_at = 0;
+                        int any = failed;
+                        MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                        require_all(caught == bool(any) &&
+                                    flatten(acc) == base_flat &&
+                                    flatten(alias) == base_flat,
+                                    "CPU accumulating Loop3 failure broke agreement or mutated acc/alias");
+                        acc_swept += any;
+                    }
+                }
+                require_all(acc_swept == acc_total && acc_total > 0, "Not every Loop3 accumulation allocation failed");
+                Input acc = deep_copy(base);
+                Input alias = acc;
+                loop3.cal_loop3(pats, acc, 0.5);
+                require_all(flatten(acc) == expected_sum_flat && flatten(alias) == base_flat,
+                            "CPU accumulating Loop3 retry mismatched or mutated shared alias");
+                if (!rank)
+                    std::printf("Periodic Loop3 allocation sweep passed (CPU, %llu set_tensor + %llu accum allocations)\n",
+                                set_swept, acc_swept);
+            } else {
+                // P1-7: Cold build_gpu_plan allocation failure on rank 0 must throw collectively
+                // without leaving split-brain cached plan state across ranks.
+                {
+                    PeriodicLoop3<double> cold(ao, aux, 2);
+                    cold.use_gpu(true);
+                    cold.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+                    cold.set_AB(c_in, 0.0);
+                    cold.set_tensor(Link::a0b0, w_in, 0.0);
+                    cold.set_tensor(Link::a1b1, g_in, 0.0);
+                    cold.set_tensor(Link::a2b2, g_in, 0.0);
+                    // Inject failures in early host-only planning / build_gpu_plan allocations before GPU calls.
+                    for (std::size_t k : {std::size_t(1), std::size_t(10), std::size_t(30), std::size_t(60)}) {
+                        failed = false;
+                        if (rank == 0) fail_at = k;
+                        bool caught = false;
+                        try { cold.cal_loop3_device(pats); }
+                        catch (const std::exception&) { caught = true; }
+                        fail_at = 0;
+                        require_all(caught && failed == (rank == 0),
+                                    "GPU build_gpu_plan failure did not reach every rank");
+                    }
+                    // Retry must succeed collectively without split-brain hang.
+                    cold.cal_loop3_device(pats);
+                    Input rep_ref = cold.download_result();
+                    require_all(!flatten(rep_ref).empty(), "GPU cold retry produced empty result");
+                }
+
+                // P1-6 & P1-2: GPU accumulating cal_loop3 tail download/commit failure + alias protection.
+                // Trigger arm_bytes on output_arena->download()'s host buffer allocation, then fail
+                // on the largest local tile allocation inside commit_host_output (strictly after GPU sync).
+                auto max_tile_bytes = [](const Input& m) {
+                    std::size_t best = 0;
+                    for (const auto& [a, row] : m)
+                        for (const auto& [br, tile] : row)
+                            best = std::max(best, tile.shape.get_shape_all() * sizeof(double));
+                    return best;
+                };
+                const std::map<Link, std::string> empty_names{};
+                const PeriodicLoop3<double>::RoleNames empty_role_names{};
+                const std::size_t acc_tile_bytes = max_tile_bytes(base);
+                require_all(!expected_sum_flat.empty() && expected_sum_flat.size() == base_flat.size() && acc_tile_bytes > 0,
+                            "Every rank must own Loop3 accumulation blocks");
+                for (int victim = 0; victim < ranks; ++victim) {
+                    {
+                        Input warm = deep_copy(base);
+                        loop3.cal_loop3(pats, warm, 0.5, empty_names);
+                        require_all(flatten(warm) == expected_sum_flat,
+                                    "GPU accumulating Loop3 warm-up mismatched");
+                    }
+
+                    Input acc = deep_copy(base);
+                    Input alias = acc;
+                    failed = false;
+                    if (rank == victim) {
+                        arm_bytes = expected_sum_flat.size() * sizeof(double);
+                        arm_fail_bytes = acc_tile_bytes;
+                    }
+                    bool caught = false;
+                    try { loop3.cal_loop3(pats, acc, 0.5, empty_names); }
+                    catch (const std::exception&) { caught = true; }
+                    arm_bytes = 0;
+                    arm_fail_bytes = 0;
+                    fail_bytes = 0;
+                    require_all(caught && failed == (rank == victim) &&
+                                flatten(acc) == base_flat &&
+                                flatten(alias) == base_flat,
+                                "GPU accumulating Loop3 download failure broke agreement or mutated acc/alias");
+                    bool dl_rejected = false;
+                    try { (void)loop3.download_result(); }
+                    catch (const std::logic_error&) { dl_rejected = true; }
+                    require_all(dl_rejected, "Failed GPU accumulating Loop3 left valid device result");
+
+                    loop3.cal_loop3(pats, acc, 0.5, empty_names);
+                    require_all(flatten(acc) == expected_sum_flat && flatten(alias) == base_flat,
+                                "GPU accumulating Loop3 retry mismatched or mutated alias");
+                    dl_rejected = false;
+                    try { (void)loop3.download_result(); }
+                    catch (const std::logic_error&) { dl_rejected = true; }
+                    require_all(dl_rejected, "Accumulating GPU Loop3 must keep device result invalid");
+                }
+
+                // P1-2: GPU non-accumulating cal_loop3_replace tail download failure must not publish result_arena_.
+                for (int victim = 0; victim < ranks; ++victim) {
+                    loop3.cal_loop3_device(pats, empty_names);
+                    const Input dev_ref = loop3.download_result();
+                    const auto dev_expected = flatten(dev_ref);
+                    const std::size_t rep_tile_bytes = max_tile_bytes(dev_ref);
+                    require_all(!dev_expected.empty() && rep_tile_bytes > 0, "Every rank must own Loop3 replace blocks");
+                    {
+                        Input warm = deep_copy(base);
+                        loop3.cal_loop3_replace(pats.data(), pats.size(), warm, empty_role_names);
+                        require_all(flatten(warm) == dev_expected,
+                                    "GPU cal_loop3_replace warm-up mismatched");
+                    }
+
+                    Input rep = deep_copy(base);
+                    failed = false;
+                    if (rank == victim) {
+                        arm_bytes = dev_expected.size() * sizeof(double);
+                        arm_fail_bytes = rep_tile_bytes;
+                    }
+                    bool caught = false;
+                    try { loop3.cal_loop3_replace(pats.data(), pats.size(), rep, empty_role_names); }
+                    catch (const std::exception&) { caught = true; }
+                    arm_bytes = 0;
+                    arm_fail_bytes = 0;
+                    fail_bytes = 0;
+                    require_all(caught && failed == (rank == victim) && flatten(rep) == base_flat,
+                                "GPU cal_loop3_replace download failure broke agreement or mutated rep");
+                    bool dl_rejected = false;
+                    try { (void)loop3.download_result(); }
+                    catch (const std::logic_error&) { dl_rejected = true; }
+                    require_all(dl_rejected, "Failed GPU cal_loop3_replace published device result prematurely");
+
+                    loop3.cal_loop3_replace(pats.data(), pats.size(), rep, empty_role_names);
+                    require_all(flatten(rep) == dev_expected &&
+                                flatten(loop3.download_result()) == dev_expected,
+                                "GPU cal_loop3_replace retry did not restore host and device results");
+                }
+                if (!rank) std::printf("Periodic Loop3 failure injection passed (GPU)\n");
+            }
         }
         MPI_Finalize();
         return 0;

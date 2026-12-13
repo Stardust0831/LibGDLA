@@ -512,7 +512,7 @@ public:
 
     template<class ShapeFn>
     std::unique_ptr<Loop3Arena<T>> exchange(const Route& route, const Loop3Arena<T>& local,
-                                            ShapeFn shape_fn, Verdict& verdict) {
+                                            const ShapeFn& shape_fn, Verdict& verdict) {
         std::unique_ptr<Loop3Arena<T>> halo;
         ddla::vector<T> outgoing(queue_);
         std::vector<unsigned long long> sizes, all_sizes;
@@ -618,9 +618,14 @@ public:
             verdict.agree();
             return;
         }
-        std::vector<unsigned long long> sizes(ranks_, 0), all_sizes(std::size_t(ranks_) * ranks_, 0);
-        for (int peer = 0; peer < ranks_; ++peer)
-            if (peer != rank_) sizes[peer] = static_cast<unsigned long long>(send_counts[peer]);
+        std::vector<unsigned long long> sizes, all_sizes;
+        verdict.run([&] {
+            sizes.assign(ranks_, 0);
+            all_sizes.assign(std::size_t(ranks_) * ranks_, 0);
+            for (int peer = 0; peer < ranks_; ++peer)
+                if (peer != rank_) sizes[peer] = static_cast<unsigned long long>(send_counts[peer]);
+        });
+        verdict.agree();
         MPI_Allgather(sizes.data(), ranks_, MPI_UNSIGNED_LONG_LONG,
                       all_sizes.data(), ranks_, MPI_UNSIGNED_LONG_LONG, comm_);
         exchange_packets(all_sizes, send_offsets, recv_offsets, send_buf, recv_buf, verdict);

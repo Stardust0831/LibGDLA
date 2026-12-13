@@ -242,40 +242,54 @@ struct Store {
 
 template<class T, class ShapeFn>
 Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
-                           ShapeFn shape_fn,const Native<T>& input,double threshold) {
+                           const ShapeFn& shape_fn,const Native<T>& input,double threshold) {
     using Tile = RI::Tensor<T>;
+    Verdict verdict(comm);
     std::map<Key,std::vector<const Tile*>> aliases;
-    bool valid = true;
-    for (const auto& [a,row] : input) for (const auto& [br,t] : row) {
-        if (t.empty()) continue;
-        auto k = key(a,br.first,displacement(br.second,{},{},period));
-        RI::Shape_Vector expected;
-        try {
-            expected = shape_fn(k);
-        } catch (...) {
-            valid = false;
-            continue;
-        }
-        if (t.shape.size() != expected.size() ||
-            !std::equal(t.shape.begin(),t.shape.end(),expected.begin(),expected.end())) valid=false;
-        else aliases[k].push_back(&t);
-    }
-    require(comm,valid,"Invalid periodic input atom or shape");
     std::vector<Key> keys;
-    for (const auto& it : aliases) keys.push_back(it.first);
+    bool valid = true;
+    verdict.run([&] {
+        for (const auto& [a,row] : input) for (const auto& [br,t] : row) {
+            if (t.empty()) continue;
+            auto k = key(a,br.first,displacement(br.second,{},{},period));
+            RI::Shape_Vector expected;
+            try {
+                expected = shape_fn(k);
+            } catch (const std::out_of_range&) {
+                valid = false;
+                continue;
+            } catch (const std::invalid_argument&) {
+                valid = false;
+                continue;
+            }
+            if (t.shape.size() != expected.size() ||
+                !std::equal(t.shape.begin(),t.shape.end(),expected.begin(),expected.end())) valid=false;
+            else aliases[k].push_back(&t);
+        }
+        if (valid) {
+            keys.reserve(aliases.size());
+            for (const auto& it : aliases) keys.push_back(it.first);
+        }
+    });
+    verdict.agree();
+    require(comm,valid,"Invalid periodic input atom or shape");
     std::map<Key,std::vector<int>> senders;
-    visit_keys(comm,rank,ranks,keys,[&](auto k,int r){ senders[k].push_back(r); });
-    keys.clear();
-    for (const auto& it : senders) keys.push_back(it.first);
+    visit_keys(comm,rank,ranks,keys,[&](const Key& k,int r){
+        verdict.run([&]{ senders[k].push_back(r); });
+    });
+    verdict.agree();
     auto weight = [&](const Key& k){return sizeof(T)*std::size_t(count(shape_fn(k)));};
-    auto first = place(keys,ranks,weight);
+    Directory first;
     auto post_coalesced=[&](std::map<int,std::vector<T>>& sends,std::map<int,std::vector<T>>& recvs,int tag) {
         std::vector<MPI_Request> reqs;
-        auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
-        std::size_t total_reqs=0;
-        for (const auto& [peer,buf]:recvs) total_reqs+=chunks(buf.size());
-        for (const auto& [peer,buf]:sends) total_reqs+=chunks(buf.size());
-        reqs.reserve(total_reqs);
+        verdict.run([&] {
+            auto chunks=[](std::size_t n){ return n/INT_MAX+(n%INT_MAX!=0); };
+            std::size_t total_reqs=0;
+            for (const auto& [peer,buf]:recvs) total_reqs+=chunks(buf.size());
+            for (const auto& [peer,buf]:sends) total_reqs+=chunks(buf.size());
+            reqs.reserve(total_reqs);
+        });
+        verdict.agree();
         auto post=[&](T* ptr,std::size_t n,int peer,bool is_recv) {
             while (n) {
                 const int c=static_cast<int>(std::min<std::size_t>(n,INT_MAX));
@@ -294,97 +308,115 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
         }
     };
     std::map<int,std::vector<T>> send_bufs,recv_bufs;
-    std::map<int,std::size_t> recv_sizes;
-    for (const auto& [k,contributors] : senders) {
-        int owner = first.at(k);
-        if (rank!=owner && !aliases.count(k)) continue;
-        auto dims = shape_fn(k);
-        int n = count(dims);
-        for (int r : contributors) {
-            if (rank==r) {
-                if (rank!=owner) {
-                    const auto& parts = aliases.at(k);
-                    auto& buf = send_bufs[owner];
-                    const auto off = buf.size();
-                    buf.resize(off+static_cast<std::size_t>(n));
-                    if (parts.size()==1) {
-                        std::copy_n(parts.front()->ptr(),n,buf.data()+off);
-                    } else {
-                        Tile partial(dims);
-                        for (auto part : parts) partial += *part;
-                        std::copy_n(partial.ptr(),n,buf.data()+off);
+    verdict.run([&] {
+        keys.clear();
+        keys.reserve(senders.size());
+        for (const auto& it : senders) keys.push_back(it.first);
+        first = place(keys,ranks,weight);
+        std::map<int,std::size_t> recv_sizes;
+        for (const auto& [k,contributors] : senders) {
+            int owner = first.at(k);
+            if (rank!=owner && !aliases.count(k)) continue;
+            auto dims = shape_fn(k);
+            int n = count(dims);
+            for (int r : contributors) {
+                if (rank==r) {
+                    if (rank!=owner) {
+                        const auto& parts = aliases.at(k);
+                        auto& buf = send_bufs[owner];
+                        const auto off = buf.size();
+                        buf.resize(off+static_cast<std::size_t>(n));
+                        if (parts.size()==1) {
+                            std::copy_n(parts.front()->ptr(),n,buf.data()+off);
+                        } else {
+                            Tile partial(dims);
+                            for (auto part : parts) partial += *part;
+                            std::copy_n(partial.ptr(),n,buf.data()+off);
+                        }
                     }
+                } else if (rank==owner) {
+                    recv_sizes[r] += static_cast<std::size_t>(n);
                 }
-            } else if (rank==owner) {
-                recv_sizes[r] += static_cast<std::size_t>(n);
             }
         }
-    }
-    for (const auto& [peer,tot] : recv_sizes) recv_bufs[peer].resize(tot);
+        for (const auto& [peer,tot] : recv_sizes) recv_bufs[peer].resize(tot);
+    });
     post_coalesced(send_bufs,recv_bufs,0);
-    std::map<int,std::size_t> recv_pos;
     std::map<Key,Tile> combined;
-    for (const auto& [k,contributors] : senders) {
-        int owner = first.at(k);
-        if (rank!=owner) continue;
-        auto dims = shape_fn(k);
-        int n = count(dims);
-        Tile sum(dims);
-        for (int r : contributors) {
-            if (r==rank) {
-                for (auto part : aliases.at(k)) sum += *part;
+    verdict.run([&] {
+        std::map<int,std::size_t> recv_pos;
+        for (const auto& [k,contributors] : senders) {
+            int owner = first.at(k);
+            if (rank!=owner) continue;
+            auto dims = shape_fn(k);
+            int n = count(dims);
+            Tile sum(dims);
+            for (int r : contributors) {
+                if (r==rank) {
+                    for (auto part : aliases.at(k)) sum += *part;
+                } else {
+                    const auto& buf = recv_bufs.at(r);
+                    auto& off = recv_pos[r];
+                    T* dst = sum.ptr();
+                    const T* src = buf.data()+off;
+                    for (int i=0; i<n; ++i) dst[i] += src[i];
+                    off += static_cast<std::size_t>(n);
+                }
+            }
+            if (sum.norm(std::numeric_limits<double>::max()) > threshold)
+                combined.emplace(k,std::move(sum));
+        }
+        keys.clear();
+        keys.reserve(combined.size());
+        for (const auto& it : combined) keys.push_back(it.first);
+    });
+    verdict.agree();
+    std::vector<Key> retained;
+    visit_keys(comm,rank,ranks,keys,[&](const Key& k,int){
+        verdict.run([&]{ retained.push_back(k); });
+    });
+    verdict.agree();
+    Store<T> result;
+    std::map<int,std::vector<std::pair<Key,int>>> recv_items;
+    verdict.run([&] {
+        result.owner = place(retained,ranks,weight);
+        send_bufs.clear(); recv_bufs.clear();
+        for (const auto& [k,to] : result.owner) {
+            int from = first.at(k);
+            if (rank!=from && rank!=to) continue;
+            if (from==to) {
+                result.local.insert(combined.extract(k));
+            } else if (rank==from) {
+                auto node = combined.extract(k);
+                const int n = count(node.mapped().shape);
+                auto& buf = send_bufs[to];
+                const auto off = buf.size();
+                buf.resize(off+static_cast<std::size_t>(n));
+                std::copy_n(node.mapped().ptr(),n,buf.data()+off);
             } else {
-                const auto& buf = recv_bufs.at(r);
-                auto& off = recv_pos[r];
-                T* dst = sum.ptr();
-                const T* src = buf.data()+off;
-                for (int i=0; i<n; ++i) dst[i] += src[i];
+                recv_items[from].emplace_back(k,count(shape_fn(k)));
+            }
+        }
+        for (const auto& [peer,items] : recv_items) {
+            std::size_t tot=0;
+            for (const auto& [k,n] : items) tot+=static_cast<std::size_t>(n);
+            recv_bufs[peer].resize(tot);
+        }
+    });
+    post_coalesced(send_bufs,recv_bufs,1);
+    verdict.run([&] {
+        for (const auto& [peer,items] : recv_items) {
+            const auto& buf = recv_bufs.at(peer);
+            std::size_t off=0;
+            for (const auto& [k,n] : items) {
+                Tile tile(shape_fn(k));
+                std::copy_n(buf.data()+off,n,tile.ptr());
+                result.local.emplace(k,std::move(tile));
                 off += static_cast<std::size_t>(n);
             }
         }
-        if (sum.norm(std::numeric_limits<double>::max()) > threshold)
-            combined.emplace(k,std::move(sum));
-    }
-    keys.clear();
-    for (const auto& it : combined) keys.push_back(it.first);
-    std::vector<Key> retained;
-    visit_keys(comm,rank,ranks,keys,[&](auto k,int){retained.push_back(k);});
-    Store<T> result;
-    result.owner = place(retained,ranks,weight);
-    send_bufs.clear(); recv_bufs.clear();
-    std::map<int,std::vector<std::pair<Key,int>>> recv_items;
-    for (const auto& [k,to] : result.owner) {
-        int from = first.at(k);
-        if (rank!=from && rank!=to) continue;
-        if (from==to) {
-            result.local.insert(combined.extract(k));
-        } else if (rank==from) {
-            auto node = combined.extract(k);
-            const int n = count(node.mapped().shape);
-            auto& buf = send_bufs[to];
-            const auto off = buf.size();
-            buf.resize(off+static_cast<std::size_t>(n));
-            std::copy_n(node.mapped().ptr(),n,buf.data()+off);
-        } else {
-            recv_items[from].emplace_back(k,count(shape_fn(k)));
-        }
-    }
-    for (const auto& [peer,items] : recv_items) {
-        std::size_t tot=0;
-        for (const auto& [k,n] : items) tot+=static_cast<std::size_t>(n);
-        recv_bufs[peer].resize(tot);
-    }
-    post_coalesced(send_bufs,recv_bufs,1);
-    for (const auto& [peer,items] : recv_items) {
-        const auto& buf = recv_bufs.at(peer);
-        std::size_t off=0;
-        for (const auto& [k,n] : items) {
-            Tile tile(shape_fn(k));
-            std::copy_n(buf.data()+off,n,tile.ptr());
-            result.local.emplace(k,std::move(tile));
-            off += static_cast<std::size_t>(n);
-        }
-    }
+    });
+    verdict.agree();
     return result;
 }
 

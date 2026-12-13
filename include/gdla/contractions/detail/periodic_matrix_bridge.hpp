@@ -373,27 +373,39 @@ inline void export_matrix_cpu(MPI_Comm comm, int rank, int ranks,
     std::vector<int> grid_to_loop;
     std::map<int, std::vector<AxisSlice>> row_slices, col_slices;
     std::vector<Key> local_keys;
+    bool shapes_valid = true;
     verdict.run([&] {
         grid_to_loop = translate_grid_ranks(comm, out.grid().comm(), ranks);
         row_slices = build_axis_slices(row_basis, out.rows(), out.partition());
         col_slices = build_axis_slices(col_basis, out.cols(), out.partition());
-        zero_matrix_host(out);
         for (const auto& [a, inner] : result) {
-            if (!row_basis.count(a)) continue;
+            const auto rit = row_basis.find(a);
             for (const auto& [bc, tensor] : inner) {
-                if (bc.second == cell && !tensor.empty() && col_basis.count(bc.first))
+                if (bc.second != cell || tensor.empty()) continue;
+                const auto cit = col_basis.find(bc.first);
+                if (rit == row_basis.end() || cit == col_basis.end() ||
+                    tensor.shape.size() != 2 || tensor.shape[0] != rit->second || tensor.shape[1] != cit->second) {
+                    shapes_valid = false;
+                } else {
                     local_keys.push_back(Key{a, bc.first, cell[0], cell[1], cell[2]});
+                }
             }
         }
     });
     verdict.agree();
+    require(comm, shapes_valid, "Exported periodic Native tensor shape does not match output basis");
 
     // Gather sparse global owner directory for blocks present at target cell.
     Directory src_owners;
+    bool unique_owners = true;
     visit_keys(comm, rank, ranks, local_keys, [&](const Key& k, int r) {
-        verdict.run([&] { src_owners[k] = r; });
+        verdict.run([&] {
+            auto [it, inserted] = src_owners.try_emplace(k, r);
+            if (!inserted && it->second != r) unique_owners = false;
+        });
     });
     verdict.agree();
+    require(comm, unique_owners, "Exported periodic Native result has duplicate owners across MPI ranks");
 
     struct RecvItem {
         int r_blk, c_blk, blk_r, blk_c, len_r, len_c;
@@ -404,6 +416,7 @@ inline void export_matrix_cpu(MPI_Comm comm, int rank, int ranks,
     std::vector<MPI_Request> requests;
 
     verdict.run([&] {
+        zero_matrix_host(out);
         for (const auto& [k, src_rank] : src_owners) {
             const int a = k[0], b = k[1];
             const std::size_t nc = col_basis.at(b);
@@ -629,9 +642,11 @@ inline std::pair<Directory, std::unique_ptr<Loop3Arena<T>>> import_matrix_gpu(
     std::size_t local_largest = 0;
     std::vector<PendingPack> packs;
     std::vector<PendingUnpack> unpacks;
-    std::vector<std::size_t> send_counts(ranks, 0), recv_counts(ranks, 0);
+    std::vector<std::size_t> send_counts, recv_counts;
 
     verdict.run([&] {
+        send_counts.assign(ranks, 0);
+        recv_counts.assign(ranks, 0);
         owner = place_3d(keys, ranks, [&](const Key& k) {
             return sizeof(T) * row_basis.at(k[0]) * col_basis.at(k[1]);
         });
@@ -691,8 +706,10 @@ inline std::pair<Directory, std::unique_ptr<Loop3Arena<T>>> import_matrix_gpu(
     verdict.agree();
 
     ddla::vector<T> send_buf(q), recv_buf(q);
-    std::vector<std::size_t> send_offsets(ranks, 0), recv_offsets(ranks, 0);
+    std::vector<std::size_t> send_offsets, recv_offsets;
     verdict.run([&] {
+        send_offsets.assign(ranks, 0);
+        recv_offsets.assign(ranks, 0);
         std::size_t tot_s = 0, tot_r = 0;
         for (int p = 0; p < ranks; ++p) {
             send_offsets[p] = tot_s; tot_s += send_counts[p];
@@ -838,9 +855,11 @@ inline void export_matrix_gpu(MPI_Comm comm, int rank, int ranks,
     std::size_t local_largest = 0;
     std::vector<PendingPack> packs;
     std::vector<PendingUnpack> unpacks;
-    std::vector<std::size_t> send_counts(ranks, 0), recv_counts(ranks, 0);
+    std::vector<std::size_t> send_counts, recv_counts;
 
     verdict.run([&] {
+        send_counts.assign(ranks, 0);
+        recv_counts.assign(ranks, 0);
         gpu::sync(out.grid().handle());
         device.sync();
         grid_to_loop = translate_grid_ranks(comm, out.grid().comm(), ranks);
@@ -902,8 +921,10 @@ inline void export_matrix_gpu(MPI_Comm comm, int rank, int ranks,
     verdict.agree();
 
     ddla::vector<T> send_buf(q), recv_buf(q);
-    std::vector<std::size_t> send_offsets(ranks, 0), recv_offsets(ranks, 0);
+    std::vector<std::size_t> send_offsets, recv_offsets;
     verdict.run([&] {
+        send_offsets.assign(ranks, 0);
+        recv_offsets.assign(ranks, 0);
         std::size_t tot_s = 0, tot_r = 0;
         for (int p = 0; p < ranks; ++p) {
             send_offsets[p] = tot_s; tot_s += send_counts[p];

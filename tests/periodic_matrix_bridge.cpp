@@ -905,6 +905,375 @@ void test_missing_inputs_and_shared_role_validation(const Grid& grid, bool use_g
     }
 }
 
+struct HandleGuard {
+    ddla::DdlaHandle_t handle = nullptr;
+    ~HandleGuard() {
+        if (handle) ddla::ddlaDestroy(handle);
+    }
+};
+
+// P1-1 & P1-2 regression: host/device result residency consistency across PeriodicGW and PeriodicLoop3.
+void test_device_only_sigma_and_loop3_consistency(const Grid& grid, bool use_gpu) {
+    if (!use_gpu) return;
+    MPI_Comm comm = grid.comm();
+    int rank = 0, size = 0;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+    const int rows = (size % 2 == 0) ? 2 : 1;
+    const int cols = size / rows;
+
+    HandleGuard cpu_guard;
+    ddla::DDLA_CHECK(ddla::ddlaInit(cpu_guard.handle, ddla::DdlaBackend::CPU));
+    ddla::DDLA_CHECK(ddla::ddlaSet(cpu_guard.handle, comm, rows, cols));
+    const Grid cpu_grid(cpu_guard.handle);
+
+    const Basis ao{{0, 3}, {1, 2}};  // total 5
+    const Basis aux{{0, 2}, {1, 3}}; // total 5
+    const std::map<int, std::array<double, 3>> pos{{0, {0.0, 0.0, 0.0}}, {1, {1.2, 0.0, 0.0}}};
+    const std::array<std::array<double, 3>, 3> lat{
+        std::array<double, 3>{4.0, 0.0, 0.0},
+        std::array<double, 3>{0.0, 4.0, 0.0},
+        std::array<double, 3>{0.0, 0.0, 4.0},
+    };
+    const Cell period{1, 1, 1}, origin{0, 0, 0};
+
+    const auto C_nat = build_native_3d<double>(aux, ao, ao, {origin}, 11, rank);
+    const auto W_nat = native_from_global_2d<double>(aux, aux, build_dense_global<double>(aux, aux, 23), origin, rank);
+    const auto G_nat = native_from_global_2d<double>(ao, ao, build_dense_global<double>(ao, ao, 37), origin, rank);
+
+    // P1-1: PeriodicGW::cal_Sigmas_device() -> export_Sigmas(cpu_mat) must throw until download_Sigmas().
+    {
+        PeriodicGW<double> gw(ao, aux);
+        gw.use_gpu(true);
+        gw.set_parallel(comm, pos, lat, period);
+        gw.set_Cs(C_nat, 0.0);
+        gw.set_Ws(W_nat, 0.0);
+        gw.set_Gs(G_nat, 0.0);
+        gw.cal_Sigmas_device();
+
+        const Axis ao_ax = make_axis(ao, Partition::Fixed, 3);
+        Matrix<double> cpu_s(cpu_grid, Storage::Dense, Partition::Fixed, ao_ax, ao_ax);
+        const std::vector<double> sentinel(25, 9.25);
+        fill_matrix_from_global(cpu_s, sentinel, 5);
+
+        bool threw = false;
+        try {
+            gw.export_Sigmas(cpu_s, origin);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        require(threw, "PeriodicGW::export_Sigmas(cpu_mat) must throw after cal_Sigmas_device() without download");
+        verify_matrix_against_global(cpu_s, sentinel, 5, "PeriodicGW device-only export sentinel preserved");
+
+        gw.download_Sigmas();
+        const auto sigma_ref = gather_native_cell<double>(comm, ao, ao, gw.Sigmas, origin);
+        gw.export_Sigmas(cpu_s, origin);
+        verify_matrix_against_global(cpu_s, sigma_ref, 5, "PeriodicGW export_Sigmas(cpu_mat) after download");
+    }
+
+    // P1-2: PeriodicLoop3 device result invalidation on fac_add != 1.0 or accumulation, restored by replace/device.
+    {
+        using Pattern = PeriodicLoop3<double>::Pattern;
+        using Link = PeriodicLoop3<double>::Link;
+        const std::array<Basis, 3> dims{aux, ao, ao};
+        PeriodicLoop3<double> eng(dims, dims);
+        eng.use_gpu(true);
+        eng.set_parallel(comm, pos, lat, period);
+        eng.set_AB(C_nat, 0.0);
+        eng.set_tensor(Link::a0b0, W_nat, 0.0);
+        eng.set_tensor(Link::a2b2, G_nat, 0.0);
+
+        const Axis ao_ax = make_axis(ao, Partition::AtomPair, 3);
+        Matrix<double> gpu_out(grid, Storage::Tiled, Partition::AtomPair, ao_ax, ao_ax);
+        Matrix<double> cpu_out(cpu_grid, Storage::Tiled, Partition::AtomPair, ao_ax, ao_ax);
+
+        eng.cal_loop3_device(Pattern::a0b0_a2b2);
+        const auto dev_dl = eng.download_result();
+        const auto ref_glob = gather_native_cell<double>(comm, ao, ao, dev_dl, origin);
+        std::size_t visited = 0;
+        eng.for_each_device_result([&](int, int, Cell, const RI::Shape_Vector&, const double*) { ++visited; });
+        int total_visited = 0, local_visited = int(visited);
+        MPI_Allreduce(&local_visited, &total_visited, 1, MPI_INT, MPI_SUM, comm);
+        require(total_visited > 0, "for_each_device_result must visit blocks after cal_loop3_device");
+        eng.export_result(gpu_out, origin);
+        verify_matrix_against_global(gpu_out, ref_glob, 5, "Loop3 device export after cal_loop3_device");
+
+        auto require_device_invalid = [&](const std::string& ctx) {
+            bool dl_threw = false, fe_threw = false, ex_threw = false;
+            try { (void)eng.download_result(); } catch (const std::logic_error&) { dl_threw = true; }
+            try {
+                eng.for_each_device_result([](int, int, Cell, const RI::Shape_Vector&, const double*) {});
+            } catch (const std::logic_error&) { fe_threw = true; }
+            try { eng.export_result(gpu_out, origin); } catch (const std::logic_error&) { ex_threw = true; }
+            require(dl_threw && fe_threw && ex_threw, ctx + ": stale device result must be rejected");
+        };
+
+        // fac_add != 1.0 must invalidate device result.
+        Native<double> host_res;
+        eng.cal_loop3({Pattern::a0b0_a2b2}, host_res, 2.0);
+        std::vector<double> ref_2x(ref_glob.size());
+        for (std::size_t i = 0; i < ref_glob.size(); ++i) ref_2x[i] = 2.0 * ref_glob[i];
+        eng.export_result(host_res, cpu_out, origin);
+        verify_matrix_against_global(cpu_out, ref_2x, 5, "Loop3 host_res with fac_add=2.0");
+        require_device_invalid("fac_add=2.0");
+
+        // Accumulating into non-empty host_res with fac_add == 1.0 must also invalidate device result.
+        eng.cal_loop3({Pattern::a0b0_a2b2}, host_res, 1.0);
+        std::vector<double> ref_3x(ref_glob.size());
+        for (std::size_t i = 0; i < ref_glob.size(); ++i) ref_3x[i] = 3.0 * ref_glob[i];
+        eng.export_result(host_res, cpu_out, origin);
+        verify_matrix_against_global(cpu_out, ref_3x, 5, "Loop3 accumulated host_res=3x");
+        require_device_invalid("accumulate fac_add=1.0");
+
+        // cal_loop3_replace restores device_result_valid_ = true.
+        const Pattern pat = Pattern::a0b0_a2b2;
+        eng.cal_loop3_replace(&pat, 1, host_res);
+        const auto restored = gather_native_cell<double>(comm, ao, ao, eng.download_result(), origin);
+        eng.export_result(gpu_out, origin);
+        verify_matrix_against_global(gpu_out, ref_glob, 5, "Loop3 device export restored by cal_loop3_replace");
+        for (std::size_t i = 0; i < ref_glob.size(); ++i)
+            require(std::abs(restored[i] - ref_glob[i]) <= 1e-11 * (1.0 + std::abs(ref_glob[i])),
+                    "Restored download_result mismatch");
+
+        // Empty-pattern call with fac_add != 1.0 invalidates device result; empty cal_loop3_device keeps empty valid.
+        eng.set_tensor(Link::a2b2, Native<double>{}, 0.0);
+        eng.cal_loop3({Pattern::a0b0_a2b2}, host_res, 2.0);
+        require_device_invalid("empty pattern fac_add=2.0");
+        eng.cal_loop3_device(Pattern::a0b0_a2b2);
+        require(eng.download_result().empty(), "Empty cal_loop3_device download_result must be empty");
+    }
+}
+
+// P1-3, P1-4, P1-5 regression: collective accumulation agreement, single-owner preservation,
+// shape validation (including same element count 2x6 vs 3x4), last_out basis preservation,
+// and export_matrix_cpu validation.
+void test_distributed_accumulation_and_validation(const Grid& grid, bool use_gpu) {
+    MPI_Comm comm = grid.comm();
+    int rank = 0, size = 0;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+    const int rows = (size % 2 == 0) ? 2 : 1;
+    const int cols = size / rows;
+
+    HandleGuard cpu_guard;
+    const Grid* cpu_grid_ptr = &grid;
+    if (use_gpu) {
+        ddla::DDLA_CHECK(ddla::ddlaInit(cpu_guard.handle, ddla::DdlaBackend::CPU));
+        ddla::DDLA_CHECK(ddla::ddlaSet(cpu_guard.handle, comm, rows, cols));
+        cpu_grid_ptr = nullptr;
+    }
+    const Grid cpu_grid_owned = use_gpu ? Grid(cpu_guard.handle) : grid;
+    const Grid& cpu_grid = use_gpu ? cpu_grid_owned : *cpu_grid_ptr;
+
+    const std::map<int, std::array<double, 3>> pos{
+        {0, {0.0, 0.0, 0.0}}, {1, {1.2, 0.0, 0.0}}, {2, {0.0, 1.3, 0.0}},
+    };
+    const std::array<std::array<double, 3>, 3> lat{
+        std::array<double, 3>{4.0, 0.0, 0.0},
+        std::array<double, 3>{0.0, 4.0, 0.0},
+        std::array<double, 3>{0.0, 0.0, 4.0},
+    };
+    const Cell period{1, 1, 1}, origin{0, 0, 0};
+
+    using Pattern = PeriodicLoop3<double>::Pattern;
+    using Link = PeriodicLoop3<double>::Link;
+
+    // 1. P1-3: Partial-rank existing Native + cached GPU plan with conflicting owner -> pinned single-owner sum.
+    {
+        const Basis b{{0, 2}, {1, 3}, {2, 2}}; // total 7
+        const std::array<Basis, 3> dims{b, b, b};
+        const auto A_full = build_native_3d<double>(b, b, b, {origin}, 5, rank);
+        const auto B_full = build_native_3d<double>(b, b, b, {origin}, 11, rank);
+        const auto M11 = native_from_global_2d<double>(b, b, build_dense_global<double>(b, b, 17), origin, rank);
+        const auto M22 = native_from_global_2d<double>(b, b, build_dense_global<double>(b, b, 23), origin, rank);
+
+        PeriodicLoop3<double> eng(dims, dims);
+        if (use_gpu) eng.use_gpu(true);
+        eng.set_parallel(comm, pos, lat, period);
+        eng.set_A(A_full, 0.0);
+        eng.set_B(B_full, 0.0);
+        eng.set_tensor(Link::a1b1, M11, 0.0);
+        eng.set_tensor(Link::a2b2, M22, 0.0);
+
+        // Warm up cached GPU plan with full support and inspect default owner of (0,0).
+        const auto full_once = eng.cal_loop3(Pattern::a1b1_a2b2);
+        const auto ref2 = gather_native_cell<double>(comm, b, b, full_once, origin);
+        int local_owner00 = (full_once.count(0) && full_once.at(0).count({0, origin}) &&
+                             !full_once.at(0).at({0, origin}).empty()) ? rank : -1;
+        int default_owner00 = -1;
+        MPI_Allreduce(&local_owner00, &default_owner00, 1, MPI_INT, MPI_MAX, comm);
+        require(default_owner00 >= 0, "Expected (0,0) block in full_once");
+
+        // Build acc with ONLY block (0,0) on a single rank that differs from default_owner00 (when size > 1),
+        // guaranteeing both partial-rank accumulation and GPU plan out_owner conflict.
+        const int pinned_owner = (size > 1) ? (default_owner00 + 1) % size : 0;
+        Native<double> acc;
+        if (rank == pinned_owner) {
+            RI::Tensor<double> seed({2, 2});
+            seed(0, 0) = 1.5; seed(0, 1) = -0.75; seed(1, 0) = 0.25; seed(1, 1) = 2.0;
+            acc[0].emplace(std::make_pair(0, origin), std::move(seed));
+        }
+        const auto ref1 = gather_native_cell<double>(comm, b, b, acc, origin);
+
+        eng.cal_loop3({Pattern::a1b1_a2b2}, acc, 0.5);
+
+        // Verify global single-owner invariant and exact pinning of (0,0) to pinned_owner.
+        for (int a = 0; a < 3; ++a) {
+            for (int c = 0; c < 3; ++c) {
+                const int has = (acc.count(a) && acc.at(a).count({c, origin}) &&
+                                 !acc.at(a).at({c, origin}).empty()) ? 1 : 0;
+                int owners = 0;
+                MPI_Allreduce(&has, &owners, 1, MPI_INT, MPI_SUM, comm);
+                require(owners == 1, "Accumulated Native must preserve global single-owner per block");
+                if (a == 0 && c == 0) {
+                    require(has == (rank == pinned_owner ? 1 : 0),
+                            "Existing block owner must remain pinned during accumulation");
+                }
+            }
+        }
+        std::vector<double> expected(ref1.size());
+        for (std::size_t i = 0; i < ref1.size(); ++i) expected[i] = ref1[i] + 0.5 * ref2[i];
+        const auto got = gather_native_cell<double>(comm, b, b, acc, origin);
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            require(std::abs(got[i] - expected[i]) <= 1e-11 * (1.0 + std::abs(expected[i])),
+                    "Distributed accumulation sum mismatch");
+
+        const Axis ax = make_axis(b, Partition::Fixed, 3);
+        Matrix<double> cpu_out(cpu_grid, Storage::Dense, Partition::Fixed, ax, ax);
+        eng.export_result(acc, cpu_out, origin);
+        verify_matrix_against_global(cpu_out, expected, 7, "Distributed accumulation export_result");
+    }
+
+    // 2. P1-4 & P1-5: Same-element-count wrong-shape (2x6 vs 3x4) rejection, last_out preservation,
+    // duplicate-owner rejection, and export_matrix_cpu validation.
+    {
+        const Basis l0{{0, 2}, {1, 2}}; // total 4
+        const Basis l1{{0, 3}, {1, 2}}; // total 5
+        const Basis l2{{0, 2}, {1, 3}}; // total 5
+        const Basis r0{{0, 6}, {1, 2}}; // total 8
+        const Basis r1{{0, 4}, {1, 2}}; // total 6
+        const Basis r2{{0, 3}, {1, 2}}; // total 5
+        const std::array<Basis, 3> left{l0, l1, l2};
+        const std::array<Basis, 3> right{r0, r1, r2};
+        const std::map<int, std::array<double, 3>> pos2{{0, {0.0, 0.0, 0.0}}, {1, {1.2, 0.0, 0.0}}};
+
+        const auto A_nat = build_native_3d<double>(l0, l1, l2, {origin}, 3, rank);
+        const auto B_nat = build_native_3d<double>(r0, r1, r2, {origin}, 7, rank);
+        const auto M00 = native_from_global_2d<double>(l0, r0, build_dense_global<double>(l0, r0, 11), origin, rank);
+        const auto M11 = native_from_global_2d<double>(l1, r1, build_dense_global<double>(l1, r1, 13), origin, rank);
+        const auto M22 = native_from_global_2d<double>(l2, r2, build_dense_global<double>(l2, r2, 19), origin, rank);
+
+        PeriodicLoop3<double> eng(left, right);
+        if (use_gpu) eng.use_gpu(true);
+        eng.set_parallel(comm, pos2, lat, period);
+        eng.set_A(A_nat, 0.0);
+        eng.set_B(B_nat, 0.0);
+        eng.set_tensor(Link::a0b0, M00, 0.0);
+        eng.set_tensor(Link::a1b1, M11, 0.0);
+        eng.set_tensor(Link::a2b2, M22, 0.0);
+
+        // Step 1: a1b1_a2b2 -> output basis (l0, r0), block (0,0) has shape {2, 6} (12 elements).
+        Native<double> acc;
+        eng.cal_loop3({Pattern::a1b1_a2b2}, acc, 1.0);
+        const auto ref_00 = gather_native_cell<double>(comm, l0, r0, acc, origin);
+
+        const Axis ax_l0 = make_axis(l0, Partition::Fixed, 2);
+        const Axis ax_r0 = make_axis(r0, Partition::Fixed, 3);
+        Matrix<double> cpu_mat(cpu_grid, Storage::Dense, Partition::Fixed, ax_l0, ax_r0);
+        eng.export_result(acc, cpu_mat, origin);
+        verify_matrix_against_global(cpu_mat, ref_00, 8, "Asymmetric initial export_result");
+
+        // Step 2: Attempt accumulating a0b0_a2b2 (wants (l1, r1) with block (0,0) shape {3, 4} == 12 elements).
+        bool threw_shape = false;
+        try {
+            eng.cal_loop3({Pattern::a0b0_a2b2}, acc, 1.0);
+        } catch (const std::invalid_argument&) {
+            threw_shape = true;
+        }
+        require(threw_shape, "Accumulating same-count wrong-shape (2x6 vs 3x4) must throw std::invalid_argument");
+        const auto after_shape = gather_native_cell<double>(comm, l0, r0, acc, origin);
+        for (std::size_t i = 0; i < ref_00.size(); ++i)
+            require(after_shape[i] == ref_00[i], "Failed shape validation must not mutate acc");
+
+        // P1-5: last_out_row_/last_out_col_ must still be (l0, r0), so export_result(acc, cpu_mat) still succeeds.
+        eng.export_result(acc, cpu_mat, origin);
+        verify_matrix_against_global(cpu_mat, ref_00, 8, "Post-failed-shape export_result preserves last_out bases");
+
+        // P1-5: Failed missing-input contraction with different free-index bases preserves last_out bases.
+        eng.free_tensor(Link::a0b0);
+        bool threw_missing = false;
+        try {
+            (void)eng.cal_loop3(Pattern::a0b0_a2b2);
+        } catch (const std::logic_error&) {
+            threw_missing = true;
+        }
+        require(threw_missing, "Missing input after free_tensor must throw std::logic_error");
+        eng.export_result(acc, cpu_mat, origin);
+        verify_matrix_against_global(cpu_mat, ref_00, 8, "Post-missing-input export_result preserves last_out bases");
+
+        // P1-3: Duplicate owner in acc must be rejected collectively.
+        if (size > 1) {
+            Native<double> dup_acc;
+            if (rank == 0 || rank == 1) {
+                RI::Tensor<double> t({2, 6});
+                std::fill_n(t.ptr(), 12, 1.0);
+                dup_acc[0].emplace(std::make_pair(0, origin), std::move(t));
+            }
+            bool threw_dup = false;
+            try {
+                eng.cal_loop3({Pattern::a1b1_a2b2}, dup_acc, 1.0);
+            } catch (const std::invalid_argument&) {
+                threw_dup = true;
+            }
+            require(threw_dup, "Duplicate owner in accumulating Native must throw std::invalid_argument");
+        }
+
+        // P1-5: export_matrix_cpu rejects wrong tile shape, unknown atom, and duplicate owners
+        // while preserving destination Matrix sentinel.
+        const std::vector<double> sentinel(4 * 8, 7.5);
+        fill_matrix_from_global(cpu_mat, sentinel, 8);
+        {
+            Native<double> bad_shape;
+            if (rank == 0) {
+                RI::Tensor<double> t({3, 4}); // 12 elements, wrong 2D shape for (l0[0]=2, r0[0]=6)
+                std::fill_n(t.ptr(), 12, 2.0);
+                bad_shape[0].emplace(std::make_pair(0, origin), std::move(t));
+            }
+            bool threw = false;
+            try { eng.export_result(bad_shape, cpu_mat, origin); }
+            catch (const std::invalid_argument&) { threw = true; }
+            require(threw, "export_result must reject wrong tile shape");
+            verify_matrix_against_global(cpu_mat, sentinel, 8, "export_result wrong-shape preserves sentinel");
+        }
+        {
+            Native<double> bad_atom;
+            if (rank == 0) {
+                RI::Tensor<double> t({2, 6});
+                std::fill_n(t.ptr(), 12, 2.0);
+                bad_atom[99].emplace(std::make_pair(0, origin), std::move(t));
+            }
+            bool threw = false;
+            try { eng.export_result(bad_atom, cpu_mat, origin); }
+            catch (const std::invalid_argument&) { threw = true; }
+            require(threw, "export_result must reject unknown atom");
+            verify_matrix_against_global(cpu_mat, sentinel, 8, "export_result unknown-atom preserves sentinel");
+        }
+        if (size > 1) {
+            Native<double> dup_out;
+            if (rank == 0 || rank == 1) {
+                RI::Tensor<double> t({2, 6});
+                std::fill_n(t.ptr(), 12, 2.0);
+                dup_out[0].emplace(std::make_pair(0, origin), std::move(t));
+            }
+            bool threw = false;
+            try { eng.export_result(dup_out, cpu_mat, origin); }
+            catch (const std::invalid_argument&) { threw = true; }
+            require(threw, "export_result must reject duplicate block owners");
+            verify_matrix_against_global(cpu_mat, sentinel, 8, "export_result duplicate-owner preserves sentinel");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -936,6 +1305,8 @@ int main(int argc, char** argv) {
             test_threshold_screening<std::complex<double>>(grid, use_gpu);
             test_plan_cache_transitions(grid, use_gpu);
             test_missing_inputs_and_shared_role_validation(grid, use_gpu);
+            test_device_only_sigma_and_loop3_consistency(grid, use_gpu);
+            test_distributed_accumulation_and_validation(grid, use_gpu);
         }
         ddla::DDLA_CHECK(ddla::ddlaDestroy(handle));
         if (rank == 0) {

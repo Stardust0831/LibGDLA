@@ -292,7 +292,7 @@ public:
     // into result, sharing intermediates and device halos across patterns.
     void cal_loop3(const std::vector<Pattern>& labels, Native& result, double fac_add = 1.0,
                    const std::map<Link, std::string>& names = {}) {
-        execute(labels.data(), labels.size(), to_role_names(names), fac_add, !result.empty(), true, &result);
+        execute(labels.data(), labels.size(), to_role_names(names), fac_add, true, true, &result);
     }
 
     // Zero-allocation entry point that replaces result atomically on success.
@@ -327,8 +327,8 @@ public:
     void export_result(Matrix<T>& out, Cell cell = {0, 0, 0}) const {
 #if DDLA_HAS_GPU
         if (device_) {
-            if (!comm_ || !last_out_row_ || !last_out_col_)
-                throw std::logic_error("Run periodic Loop3 before exporting device result to Matrix");
+            if (!comm_ || !last_out_row_ || !last_out_col_ || !device_result_valid_)
+                throw std::logic_error("Run periodic Loop3 with device-consistent output before exporting device result to Matrix");
             periodic_detail::Verdict verdict(comm_->value);
             if (result_arena_) {
                 periodic_detail::export_matrix_gpu(
@@ -398,15 +398,10 @@ public:
     Native download_result() const {
 #if DDLA_HAS_GPU
         if (device_) {
-            Native out;
-            if (!result_arena_) return out;
-            auto data = result_arena_->download();
-            for (const auto& [k, b] : result_arena_->blocks) {
-                Tile tile(b.dims);
-                std::copy_n(data.data() + b.offset, b.size, tile.ptr());
-                out[k[0]].emplace(std::make_pair(k[1], periodic_detail::cell(k)), std::move(tile));
-            }
-            return out;
+            if (!device_result_valid_)
+                throw std::logic_error("No device-consistent periodic Loop3 result is available to download");
+            if (!result_arena_) return {};
+            return download_arena(*result_arena_);
         }
 #endif
         throw std::logic_error("Select periodic Loop3 device residency before downloading result");
@@ -416,6 +411,8 @@ public:
     void for_each_device_result(Visit visit) const {
 #if DDLA_HAS_GPU
         if (device_) {
+            if (!device_result_valid_)
+                throw std::logic_error("No device-consistent periodic Loop3 result is available");
             if (!result_arena_) return;
             for (const auto& [k, b] : result_arena_->blocks)
                 visit(k[0], k[1], periodic_detail::cell(k), b.dims,
@@ -579,19 +576,34 @@ private:
     }
 
 #if DDLA_HAS_GPU
+    Native download_arena(const periodic_detail::Loop3Arena<T>& arena) const {
+        Native out;
+        auto data = arena.download();
+        for (const auto& [k, b] : arena.blocks) {
+            Tile tile(b.dims);
+            std::copy_n(data.data() + b.offset, b.size, tile.ptr());
+            out[k[0]].emplace(std::make_pair(k[1], periodic_detail::cell(k)), std::move(tile));
+        }
+        return out;
+    }
     void invalidate_arena(const periodic_detail::Loop3Arena<T>* arena) {
         halo_cache_.erase(arena);
     }
-    void clear_device_cache() {
-        halo_cache_.clear();
-        result_arena_.reset();
+    void clear_gpu_plan() noexcept {
         gpu_plan_.valid = false;
+        gpu_plan_.labels.clear();
         gpu_plan_.requested_roles.clear();
         gpu_plan_.slots.clear();
         gpu_plan_.input_routes.clear();
         gpu_plan_.patterns.clear();
         gpu_plan_.interms.clear();
         gpu_plan_.out_owner.clear();
+    }
+    void clear_device_cache() {
+        halo_cache_.clear();
+        result_arena_.reset();
+        device_result_valid_ = false;
+        clear_gpu_plan();
     }
 #endif
 
@@ -601,7 +613,7 @@ private:
     }
 
     void execute(const Pattern* labels, std::size_t nlabels_sz, const RoleNames& names,
-                 double fac_add, bool accumulate_into_result, bool download, Native* out_host) {
+                 double fac_add, bool may_accumulate, bool download, Native* out_host) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
 
@@ -631,10 +643,31 @@ private:
         require(comm_->value, valid_tags && tags == root_tags && fac_add == root_fac,
                 "Invalid or inconsistent periodic Loop3 labels or factor");
 
-#if DDLA_HAS_GPU
-        if (device_) result_arena_.reset();
-#endif
+        // Agree collectively on accumulation mode so ranks with zero local prior
+        // blocks participate identically in ownership pinning and host commit.
+        bool accumulate_into_result = false;
+        if (may_accumulate && out_host) {
+            int has_existing = 0;
+            for (const auto& [a, row] : *out_host) {
+                for (const auto& [br, tile] : row) {
+                    if (!tile.empty()) {
+                        has_existing = 1;
+                        break;
+                    }
+                }
+                if (has_existing) break;
+            }
+            MPI_Allreduce(MPI_IN_PLACE, &has_existing, 1, MPI_INT, MPI_LOR, comm_->value);
+            accumulate_into_result = (has_existing != 0);
+        }
+
         if (nlabels_sz == 0) {
+#if DDLA_HAS_GPU
+            if (device_) {
+                result_arena_.reset();
+                device_result_valid_ = false;
+            }
+#endif
             if (out_host && !accumulate_into_result) out_host->clear();
             return;
         }
@@ -670,10 +703,56 @@ private:
         verdict.agree();
         require(comm_->value, basis_match, "Periodic Loop3 labels in one batch must share output bases");
         require(comm_->value, all_present, "Missing periodic Loop3 input field");
-        last_out_row_ = out_row;
-        last_out_col_ = out_col;
+
+        // When accumulating into an existing distributed Native result, validate
+        // existing tile bases/shapes and collect global single-owner assignments.
+        Directory existing_owner;
+        if (accumulate_into_result) {
+            std::vector<Key> local_existing_keys;
+            bool existing_valid = true;
+            verdict.run([&] {
+                for (const auto& [a, row] : *out_host) {
+                    const auto ra = out_row->find(a);
+                    for (const auto& [br, tile] : row) {
+                        if (tile.empty()) continue;
+                        const auto cb = out_col->find(br.first);
+                        if (ra == out_row->end() || cb == out_col->end() ||
+                            br.second != displacement(br.second, {}, {}, period_) ||
+                            tile.shape.size() != 2 ||
+                            tile.shape[0] != ra->second || tile.shape[1] != cb->second) {
+                            existing_valid = false;
+                            break;
+                        }
+                        local_existing_keys.push_back(key(a, br.first, br.second));
+                    }
+                    if (!existing_valid) break;
+                }
+            });
+            verdict.agree();
+            require(comm_->value, existing_valid,
+                    "Existing periodic Loop3 accumulation result has incompatible atom, cell or tile shape");
+            bool single_owner = true;
+            visit_keys(comm_->value, rank_, ranks_, local_existing_keys, [&](const Key& k, int owner) {
+                verdict.run([&] {
+                    auto [it, inserted] = existing_owner.try_emplace(k, owner);
+                    if (!inserted) single_owner = false;
+                });
+            });
+            verdict.agree();
+            require(comm_->value, single_owner,
+                    "Existing periodic Loop3 accumulation result must have a single owner per block");
+        }
+
         if (patterns.empty()) {
+#if DDLA_HAS_GPU
+            if (device_) {
+                result_arena_.reset();
+                device_result_valid_ = (!accumulate_into_result && fac_add == 1.0);
+            }
+#endif
             if (out_host && !accumulate_into_result) out_host->clear();
+            last_out_row_ = out_row;
+            last_out_col_ = out_col;
             return;
         }
 
@@ -682,13 +761,24 @@ private:
 #if DDLA_HAS_GPU
         if (device_) {
             std::vector<const Input*> current_inputs;
-            bool matched = false;
+            std::vector<std::uint64_t> req_ids;
+            int matched = 0;
             verdict.run([&] {
-                matched = gpu_plan_matches(labels, nlabels_sz, names, current_inputs);
+                matched = gpu_plan_matches(
+                    labels, nlabels_sz, names,
+                    accumulate_into_result ? &existing_owner : nullptr,
+                    current_inputs, req_ids) ? 1 : 0;
             });
             verdict.agree();
+            MPI_Allreduce(MPI_IN_PLACE, &matched, 1, MPI_INT, MPI_LAND, comm_->value);
             if (matched) {
+                for (std::size_t i = 0; i < gpu_plan_.requested_roles.size(); ++i)
+                    gpu_plan_.requested_roles[i].last_id = req_ids[i];
+                for (std::size_t s = 0; s < gpu_plan_.slots.size(); ++s)
+                    gpu_plan_.slots[s].last_id = current_inputs[s]->id;
                 run_gpu_plan(current_inputs, fac_add, accumulate_into_result, download, out_host, verdict);
+                last_out_row_ = out_row;
+                last_out_col_ = out_col;
                 return;
             }
         }
@@ -861,13 +951,37 @@ private:
                                 });
                 }
             }
-            out_owner = place_stage(outputs, [&](const Key& k) {
-                return sizeof(T) * std::size_t(count(out_shape(k)));
-            });
+            if (!accumulate_into_result || existing_owner.empty()) {
+                out_owner = place_stage(outputs, [&](const Key& k) {
+                    return sizeof(T) * std::size_t(count(out_shape(k)));
+                });
+            } else {
+                std::vector<Key> new_outputs;
+                new_outputs.reserve(outputs.size());
+                for (const Key& k : outputs) {
+                    const auto it = existing_owner.find(k);
+                    if (it != existing_owner.end()) out_owner.emplace(k, it->second);
+                    else new_outputs.push_back(k);
+                }
+                if (!new_outputs.empty()) {
+                    Directory placed = place_stage(new_outputs, [&](const Key& k) {
+                        return sizeof(T) * std::size_t(count(out_shape(k)));
+                    });
+                    out_owner.merge(placed);
+                }
+            }
         });
         verdict.agree();
         if (outputs.empty()) {
+#if DDLA_HAS_GPU
+            if (device_) {
+                result_arena_.reset();
+                device_result_valid_ = (!accumulate_into_result && fac_add == 1.0);
+            }
+#endif
             if (out_host && !accumulate_into_result) out_host->clear();
+            last_out_row_ = out_row;
+            last_out_col_ = out_col;
             return;
         }
         outputs.clear();
@@ -877,11 +991,15 @@ private:
             std::vector<const Input*> current_inputs;
             build_gpu_plan(labels, nlabels_sz, names, patterns, interms, out_owner, out_shape, current_inputs, verdict);
             run_gpu_plan(current_inputs, fac_add, accumulate_into_result, download, out_host, verdict);
+            last_out_row_ = out_row;
+            last_out_col_ = out_col;
             return;
         }
 #endif
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
                     out_host, verdict);
+        last_out_row_ = out_row;
+        last_out_col_ = out_col;
     }
 
     static Stage closure_stage(Topology topo) {
@@ -895,53 +1013,89 @@ private:
         return Stage::Close11;
     }
 
-    void write_output_host(Store& result_store, double fac_add, bool accumulate_into_result,
-                           Native* out_host, periodic_detail::Verdict& verdict) const {
+    template<class ProduceFn>
+    void commit_host_output(ProduceFn&& produce, double fac_add, bool accumulate_into_result,
+                            Native* out_host, periodic_detail::Verdict& verdict) const {
         if (!out_host) {
             verdict.agree();
             return;
         }
-        // A failed call keeps the previous result on every rank: each rank swaps
-        // in its new result only after all ranks have assembled theirs.
+        const T scale = T(fac_add);
+        // A failed call keeps the previous result on every rank: each rank commits
+        // only after all ranks have assembled and agreed.
         if (!accumulate_into_result) {
             Native fresh;
             verdict.run([&] {
-                const T scale = T(fac_add);
-                for (auto& [k, tile] : result_store.local) {
+                produce([&](const Key& k, Tile&& tile) {
                     if (fac_add != 1.0) {
                         const int n = periodic_detail::count(tile.shape);
                         T* p = tile.ptr();
                         for (int i = 0; i < n; ++i) p[i] *= scale;
                     }
                     fresh[k[0]].emplace(std::make_pair(k[1], periodic_detail::cell(k)), std::move(tile));
-                }
+                });
             });
             verdict.agree();
             out_host->swap(fresh);
             return;
         }
+        Native staged_new_rows;
+        std::map<int, std::map<std::pair<int, Cell>, Tile>> staged_existing_rows;
+        std::vector<std::pair<Tile*, Tile>> replacements;
         verdict.run([&] {
-            const T scale = T(fac_add);
-            for (auto& [k, tile] : result_store.local) {
+            produce([&](const Key& k, Tile&& tile) {
                 const auto br = std::make_pair(k[1], periodic_detail::cell(k));
-                auto& row = (*out_host)[k[0]];
-                auto it = row.find(br);
-                if (it == row.end() || it->second.empty()) {
+                const int n = periodic_detail::count(tile.shape);
+                auto row_it = out_host->find(k[0]);
+                if (row_it == out_host->end()) {
                     if (fac_add != 1.0) {
-                        const int n = periodic_detail::count(tile.shape);
                         T* p = tile.ptr();
                         for (int i = 0; i < n; ++i) p[i] *= scale;
                     }
-                    row.insert_or_assign(br, std::move(tile));
-                } else {
-                    const int n = periodic_detail::count(tile.shape);
-                    T* dst = it->second.ptr();
-                    const T* src = tile.ptr();
-                    for (int i = 0; i < n; ++i) dst[i] += scale * src[i];
+                    staged_new_rows[k[0]].emplace(br, std::move(tile));
+                    return;
                 }
-            }
+                auto col_it = row_it->second.find(br);
+                if (col_it == row_it->second.end()) {
+                    if (fac_add != 1.0) {
+                        T* p = tile.ptr();
+                        for (int i = 0; i < n; ++i) p[i] *= scale;
+                    }
+                    staged_existing_rows[k[0]].emplace(br, std::move(tile));
+                    return;
+                }
+                if (col_it->second.empty()) {
+                    if (fac_add != 1.0) {
+                        T* p = tile.ptr();
+                        for (int i = 0; i < n; ++i) p[i] *= scale;
+                    }
+                    replacements.emplace_back(&col_it->second, std::move(tile));
+                    return;
+                }
+                if (col_it->second.shape.size() != tile.shape.size() ||
+                    !std::equal(col_it->second.shape.begin(), col_it->second.shape.end(),
+                                tile.shape.begin(), tile.shape.end())) {
+                    throw std::invalid_argument("Incompatible tile shape during periodic Loop3 accumulation");
+                }
+                Tile updated(tile.shape);
+                const T* old_p = col_it->second.ptr();
+                const T* add_p = tile.ptr();
+                T* dst_p = updated.ptr();
+                for (int i = 0; i < n; ++i) dst_p[i] = old_p[i] + scale * add_p[i];
+                replacements.emplace_back(&col_it->second, std::move(updated));
+            });
         });
         verdict.agree();
+        for (auto& [dst, next] : replacements) *dst = std::move(next);
+        for (auto& [a, cols] : staged_existing_rows) out_host->at(a).merge(cols);
+        out_host->merge(staged_new_rows);
+    }
+
+    void write_output_host(Store& result_store, double fac_add, bool accumulate_into_result,
+                           Native* out_host, periodic_detail::Verdict& verdict) const {
+        commit_host_output([&](auto&& emit) {
+            for (auto& [k, tile] : result_store.local) emit(k, std::move(tile));
+        }, fac_add, accumulate_into_result, out_host, verdict);
     }
 
     void execute_cpu(const std::vector<ActivePattern>& patterns,
@@ -1270,17 +1424,27 @@ private:
 #if DDLA_HAS_GPU
     bool gpu_plan_matches(const Pattern* labels, std::size_t nlabels,
                           const RoleNames& names,
-                          std::vector<const Input*>& current_inputs) {
+                          const Directory* existing_owner,
+                          std::vector<const Input*>& current_inputs,
+                          std::vector<std::uint64_t>& req_ids) const {
         if (!gpu_plan_.valid || gpu_plan_.labels.size() != nlabels ||
             !std::equal(gpu_plan_.labels.begin(), gpu_plan_.labels.end(), labels))
             return false;
+        if (existing_owner) {
+            for (const auto& [k, owner] : gpu_plan_.out_owner) {
+                const auto it = existing_owner->find(k);
+                if (it != existing_owner->end() && it->second != owner) return false;
+            }
+        }
         std::vector<const Input*> req_inputs(gpu_plan_.requested_roles.size(), nullptr);
+        req_ids.resize(gpu_plan_.requested_roles.size());
         for (std::size_t i = 0; i < gpu_plan_.requested_roles.size(); ++i) {
             const auto& rr = gpu_plan_.requested_roles[i];
             const Input* in = find_input(rr.role, names);
             if (!in) return false;
             if (in->id != rr.last_id && in->store.owner != rr.owner) return false;
             req_inputs[i] = in;
+            req_ids[i] = in->id;
         }
         // Verify full role-aliasing equivalence classes (both merges and splits invalidate the plan).
         for (std::size_t i = 0; i < req_inputs.size(); ++i) {
@@ -1308,10 +1472,6 @@ private:
         for (std::size_t i = 0; i < current_inputs.size(); ++i)
             for (std::size_t j = i + 1; j < current_inputs.size(); ++j)
                 if (current_inputs[i] == current_inputs[j]) return false;
-        for (std::size_t i = 0; i < gpu_plan_.requested_roles.size(); ++i)
-            gpu_plan_.requested_roles[i].last_id = req_inputs[i]->id;
-        for (std::size_t s = 0; s < gpu_plan_.slots.size(); ++s)
-            gpu_plan_.slots[s].last_id = current_inputs[s]->id;
         return true;
     }
 
@@ -1327,7 +1487,7 @@ private:
         constexpr std::size_t max_cached_stage_terms = 65536;
         const Directory empty;
 
-        gpu_plan_.valid = false;
+        clear_gpu_plan();
         verdict.run([&] {
             gpu_plan_.labels.assign(labels, labels + nlabels);
             gpu_plan_.requested_roles.clear();
@@ -1513,10 +1673,15 @@ private:
                             });
                 build_flat_panels(pp.work, pp.panels, pp.streaming);
             }
-            ++gpu_plan_gen_;
-            gpu_plan_.valid = true;
         });
-        verdict.agree();
+        try {
+            verdict.agree();
+        } catch (...) {
+            clear_gpu_plan();
+            throw;
+        }
+        ++gpu_plan_gen_;
+        gpu_plan_.valid = true;
     }
 
     void run_gpu_plan(const std::vector<const Input*>& current_inputs,
@@ -1526,6 +1691,8 @@ private:
         using Arena = Loop3Arena<T>;
         const Directory empty;
 
+        result_arena_.reset();
+        device_result_valid_ = false;
         auto zero_arena = [&](const Directory& owner, const std::function<RI::Shape_Vector(const Key&)>& sf) {
             auto arena = std::make_unique<Arena>(device_->queue());
             for (const auto& [k, r] : owner)
@@ -1537,6 +1704,7 @@ private:
             return arena;
         };
 
+        std::unique_ptr<Arena> output_arena;
         try {
             // Exchange input halos once per distinct slot (O(1) cache hit when plan_gen matches).
             std::vector<Arena*> input_halos;
@@ -1569,8 +1737,6 @@ private:
                 }
                 input_halos[s] = entry.halo.get();
             }
-
-            std::unique_ptr<Arena> output_arena;
             const std::size_t n_interms = gpu_plan_.interms.size();
             std::vector<std::unique_ptr<Arena>> interm_local, interm_halo;
             // Declared after arenas so unwind syncs in-flight GPU work before freeing arena memory.
@@ -1676,12 +1842,19 @@ private:
                 interm_halo[id] = transport_->exchange(pi.route, *interm_local[id], pi.shape_fn, verdict);
             };
 
-            auto release_interm_gpu = [&](int id) {
-                if (id < 0) return;
-                if (--remaining_uses[id] == 0) {
-                    device_->sync();
-                    interm_halo[id].reset();
-                    interm_local[id].reset();
+            auto release_interms_gpu = [&](std::initializer_list<int> ids) {
+                std::array<int, 3> to_free{};
+                std::size_t n_free = 0;
+                for (int id : ids) {
+                    if (id >= 0 && --remaining_uses[id] == 0)
+                        to_free[n_free++] = id;
+                }
+                if (n_free == 0) return;
+                verdict.run([&] { device_->sync(); });
+                verdict.agree();
+                for (std::size_t i = 0; i < n_free; ++i) {
+                    interm_halo[to_free[i]].reset();
+                    interm_local[to_free[i]].reset();
                 }
             };
 
@@ -1735,63 +1908,32 @@ private:
                                       });
                     }
                 });
-                release_interm_gpu(pp.left_id);
-                release_interm_gpu(pp.right_id);
-                release_interm_gpu(pp.pair_id);
+                release_interms_gpu({pp.left_id, pp.right_id, pp.pair_id});
             }
             verdict.run([&] { device_->sync(); });
             verdict.agree();
             sync_guard.dev = nullptr;
-            result_arena_ = std::move(output_arena);
         } catch (...) {
             clear_device_cache();
             throw;
         }
 
         if (download && out_host) {
-            if (!accumulate_into_result) {
-                Native fresh;
-                verdict.run([&] {
-                    fresh = download_result();
-                    if (fac_add != 1.0) {
-                        const T scale = T(fac_add);
-                        for (auto& [a, row] : fresh) {
-                            for (auto& [br, tile] : row) {
-                                const int n = count(tile.shape);
-                                T* p = tile.ptr();
-                                for (int i = 0; i < n; ++i) p[i] *= scale;
-                            }
-                        }
-                    }
-                });
-                verdict.agree();
-                out_host->swap(fresh);
-            } else {
-                verdict.run([&] {
-                    Native downloaded = download_result();
-                    const T scale = T(fac_add);
-                    for (auto& [a, row] : downloaded) {
-                        for (auto& [br, tile] : row) {
-                            auto& dst_row = (*out_host)[a];
-                            auto it = dst_row.find(br);
-                            if (it == dst_row.end() || it->second.empty()) {
-                                if (fac_add != 1.0) {
-                                    const int n = count(tile.shape);
-                                    T* p = tile.ptr();
-                                    for (int i = 0; i < n; ++i) p[i] *= scale;
-                                }
-                                dst_row.insert_or_assign(br, std::move(tile));
-                            } else {
-                                const int n = count(tile.shape);
-                                T* dst = it->second.ptr();
-                                const T* src = tile.ptr();
-                                for (int i = 0; i < n; ++i) dst[i] += scale * src[i];
-                            }
-                        }
-                    }
-                });
-                verdict.agree();
+            commit_host_output([&](auto&& emit) {
+                auto data = output_arena->download();
+                for (const auto& [k, b] : output_arena->blocks) {
+                    Tile tile(b.dims);
+                    std::copy_n(data.data() + b.offset, b.size, tile.ptr());
+                    emit(k, std::move(tile));
+                }
+            }, fac_add, accumulate_into_result, out_host, verdict);
+            if (!accumulate_into_result && fac_add == 1.0) {
+                result_arena_ = std::move(output_arena);
+                device_result_valid_ = true;
             }
+        } else {
+            result_arena_ = std::move(output_arena);
+            device_result_valid_ = true;
         }
     }
 #endif
@@ -1861,6 +2003,7 @@ private:
     std::unique_ptr<periodic_detail::PeriodicLoop3Transport<T>> transport_;
     std::map<const periodic_detail::Loop3Arena<T>*, CachedHalo> halo_cache_;
     std::unique_ptr<periodic_detail::Loop3Arena<T>> result_arena_;
+    bool device_result_valid_ = false;
     GpuPlan gpu_plan_;
     std::uint64_t gpu_plan_gen_ = 0;
 #endif
