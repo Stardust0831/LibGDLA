@@ -5,6 +5,7 @@
 #include "detail/periodic_chi_memory.hpp"
 #include <gdla/gdla_config.h>
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <string_view>
 #include <type_traits>
@@ -107,7 +108,19 @@ public:
         if (std::is_floating_point_v<T> && mirror!=Mirror::off) mirror=Mirror::transpose;
         Verdict verdict(comm);
         std::vector<int> spec,ref;
+        std::size_t x_round_words=0,device_x_words=0,device_out_words=0;
+        bool memory_report=false;
         verdict.run([&] {
+            // Memory budgets of the active backend, in words of T. A malformed
+            // value throws here, inside the agreement.
+            if (gpu_) {
+                device_x_words=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB",2048);
+                device_out_words=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB",1024);
+            } else {
+                x_round_words=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB",1024);
+            }
+            // The memory report is collective, so every rank must agree on it.
+            memory_report=std::getenv("LIBGDLA_CHI0_MEMORY")!=nullptr;
             spec={period[0],period[1],period[2],int(gpu_)};
             for (auto n:period) ok=ok && n>0;
             for (auto [a,n]:ao_) {
@@ -119,6 +132,7 @@ public:
             spec.push_back(int(shared_x));
             spec.push_back(int(local_y));
             spec.push_back(int(mirror));
+            spec.push_back(int(memory_report));
             ref=spec;
         });
         verdict.agree();
@@ -134,6 +148,13 @@ public:
         require(comm,!(gpu_ && shared_x),
                 "This build has no device transport for periodic chi0 shared X on the GPU");
 #endif
+        // Every rank uses the smallest budget set on any rank, so ranks that
+        // share X need no reduction in each call.
+        std::array<unsigned long long,3> budgets{x_round_words,device_x_words,device_out_words};
+        MPI_Allreduce(MPI_IN_PLACE,budgets.data(),3,MPI_UNSIGNED_LONG_LONG,MPI_MIN,comm);
+        x_round_words=std::size_t(budgets[0]);
+        device_x_words=std::size_t(budgets[1]);
+        device_out_words=std::size_t(budgets[2]);
         auto next=duplicate_comm(comm,verdict);
         std::unique_ptr<ChiProducts<T>> blas;
 #if DDLA_HAS_GPU
@@ -151,6 +172,8 @@ public:
         blas_=std::move(blas); comm_=std::move(next); period_=period;
         translation_grid_=translation_grid; shared_x_=shared_x; local_y_=local_y;
         mirror_=mirror; dispatch_={};
+        x_round_words_=x_round_words; device_x_words_=device_x_words; device_out_words_=device_out_words;
+        memory_report_=memory_report;
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
         cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
         clear_site_cache();
@@ -211,8 +234,9 @@ public:
             dispatch_=route;
             return;
         }
+        // The ledger allocates nothing, so it cannot fail on one rank here.
         auto& ledger=ChiMemoryLedger::instance();
-        ledger.reset_peaks();
+        ledger.reset_peaks(memory_report_);
         ledger.mark("begin");
         Verdict verdict(comm_->value);
         try {
@@ -348,7 +372,7 @@ public:
             verdict.run([&] {
                 if (blas_->uses_gpu() && !local.empty()) {
                     auto candidate=std::make_unique<ChiDeviceClosures<T>>(*blas_);
-                    if (!candidate->begin(local,cs))
+                    if (!candidate->begin(local,cs,device_out_words_))
                         throw std::runtime_error("Periodic chi0 GPU output exceeds device budget");
                     device_closures=std::move(candidate);
                 }
@@ -367,32 +391,39 @@ public:
             }
             route.shared_x=x_comm!=MPI_COMM_NULL;
             const bool share=x_comm!=MPI_COMM_NULL;
+            const bool gpu=blas_->uses_gpu();
             // The translation grid and local-y layouts build only the crossed
             // half Y of the outputs they own.
             const bool stream_y=translation_grid_ || local_y_;
             std::set<Key> crossed;
+            Tiles sums;
+            ChiCharge out_charge;
+            std::vector<Key> keys;
+            std::vector<ChiCloseScratch<T>> scratch;
             verdict.run([&] {
                 if (stream_y)
                     for (const auto& k:local) crossed.insert(key(k[1],k[0],displacement({},{},cell(k),period_)));
+                if (gpu) return;
+                keys.assign(local.begin(),local.end());
+                scratch.resize(std::size_t(thread_count()));
             });
-            Tiles sums;
-            ChiCharge out_charge;
-            const std::vector<Key> keys(local.begin(),local.end());
-            std::vector<periodic_detail::ChiCloseScratch<T>> scratch{};
-            scratch.resize(std::size_t(thread_count()));
-            // Words of one host round of direct X (LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB,
-            // default 1024); a panel larger than a round gets a round of its own.
-            unsigned long long round_words=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB",1024);
-            if (share) MPI_Allreduce(MPI_IN_PLACE,&round_words,1,MPI_UNSIGNED_LONG_LONG,MPI_MIN,x_comm);
-            if (!round_words) throw std::invalid_argument("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB must be positive");
+            // With shared X the GPU sign routine starts with collectives, so a
+            // local failure must be agreed on first. The CPU agrees after each
+            // sign's planning, before its first exchange. Without sharing
+            // nothing below is collective until the final agreement.
+            if (share && gpu) verdict.agree();
+            // Words of one host round of direct X, at most INT_MAX for the
+            // Allgatherv counts.
+            const std::size_t round_words=std::min<std::size_t>(x_round_words_,INT_MAX);
             for (bool swapped:{false,true}) {
                 const auto& outer=swapped?neg:pos;
                 const auto& inner=swapped?pos:neg;
-                if (blas_->uses_gpu()) {
+                if (gpu) {
                     verdict.run([&] {
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
                         if (!device_closures) return;
-                        if (!device_closures->add_resident_sign(cs,left,right,ao_,period_,inner,outer,stream_y,x_comm))
+                        if (!device_closures->add_resident_sign(cs,left,right,ao_,period_,inner,outer,stream_y,x_comm,
+                                                                device_x_words_))
                             throw std::runtime_error("Periodic chi0 GPU intermediates exceed device budget");
 #else
                         throw std::runtime_error("Periodic chi0 GPU requires device-resident kernels");
@@ -407,12 +438,16 @@ public:
                 ChiXRounds<T> rounds;
                 Tiles y;
                 ChiCharge y_charge;
-                std::vector<RI::Tensor<T>*> outs(keys.size());
-                std::vector<const T*> direct_g(keys.size()),crossed_y(keys.size());
-                std::vector<char> have(keys.size(),0);
+                std::vector<RI::Tensor<T>*> outs;
+                std::vector<const T*> direct_g,crossed_y;
+                std::vector<char> have;
                 verdict.run([&] {
+                    outs.assign(keys.size(),nullptr);
+                    direct_g.assign(keys.size(),nullptr);
+                    crossed_y.assign(keys.size(),nullptr);
+                    have.assign(keys.size(),0);
                     std::vector<std::size_t> ends;
-                    auto panels=chi_x_panels(cs,inner,left,ao_,period_,std::size_t(round_words),ends);
+                    auto panels=chi_x_panels(cs,inner,left,ao_,period_,round_words,ends);
                     rounds.plan(std::move(panels),std::move(ends),share?ranks_:1);
                     {
                         ChiTimer timer(ChiPhase::YBuild);
@@ -471,11 +506,14 @@ public:
 #endif
                 for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
                 route.mirrored=add_mirrors(local,mirrors,route.conjugate,result);
-                out_charge.set(ChiBuffer::Output,2*output_bytes(local));
+                // The returned blocks, mirrors included.
+                std::size_t bytes=0;
+                for (const auto& [atom,row]:result) bytes+=tile_bytes(row);
+                out_charge.set(ChiBuffer::Output,bytes);
                 ledger.mark("mirrored");
             });
             verdict.agree();
-            ledger.report(comm_->value,"cal_chi0s");
+            if (memory_report_) ledger.report(comm_->value,"cal_chi0s");
         } catch (...) {
             clear_site_cache();
             throw;
@@ -673,6 +711,10 @@ private:
     Mirror symmetry_=Mirror::unset;       // Requested before set_parallel.
     Mirror mirror_=Mirror::off;           // Agreed in set_parallel.
     bool layout_explicit_=false;
+    // Agreed in set_parallel: budgets of the active backend in words of T
+    // (smallest over the ranks), and whether each call reports its buffers.
+    std::size_t x_round_words_=0,device_x_words_=0,device_out_words_=0;
+    bool memory_report_=false;
     Dispatch dispatch_;
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;

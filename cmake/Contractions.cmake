@@ -144,7 +144,7 @@ if(BUILD_TESTING)
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_failure_test> ${MPIEXEC_POSTFLAGS} ${flag})
         set_tests_properties(periodic_failure_${mode}_2 PROPERTIES
-            PROCESSORS 2 TIMEOUT 60 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            PROCESSORS 2 TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
     if(GDLA_TEST_GPU)
         foreach(np IN ITEMS 1 4)

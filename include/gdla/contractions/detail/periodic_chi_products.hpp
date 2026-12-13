@@ -3,8 +3,11 @@
 #include "periodic_products.hpp"
 #include "periodic_chi_memory.hpp"
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <exception>
+#include <string>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -79,7 +82,7 @@ public:
         const auto q=d.queue;
         const auto nb=std::size_t(k)*n,nc=std::size_t(m)*n;
         d.right.resize(nb); d.result.resize(nc);
-        d.scratch_charge.set(ChiBuffer::DeviceScratch,(d.right.size()+d.result.size())*sizeof(T));
+        d.scratch_charge.set(ChiBuffer::DeviceScratch,(d.right.capacity()+d.result.capacity())*sizeof(T));
         const T* left=resident_left(coefficient,std::size_t(m)*k);
         gpu::upload(nb,panel,d.right.data(),q);
         ddla::gemm(q,'N','N',n,m,k,T(1),d.right.data(),n,left,k,T(0),d.result.data(),n);
@@ -324,68 +327,89 @@ ChiTiles<T> chi_half_y(const std::vector<ChiHalfPanel<T>>& panels,const ChiTiles
 }
 
 // Words of T in the buffer budget named by the environment variable, given
-// in MiB (fractions allowed), or fallback_mib when it is unset. Returns 0
-// for a value that is not positive, so collective callers can agree first.
+// in MiB (fractions allowed), or fallback_mib when it is unset. The whole
+// value must be a finite positive number. A budget beyond 2^62 words is
+// clamped there, and any positive budget holds at least one word.
+// set_parallel parses the budgets inside its failure agreement.
 template<class T>
 std::size_t chi_budget_words(const char* name,double fallback_mib) {
-    const char* value=std::getenv(name);
-    const double mib=value ? std::atof(value) : fallback_mib;
-    if (!(mib>0)) return 0;
-    return std::max<std::size_t>(1,std::size_t(mib*1024*1024/sizeof(T)));
+    double mib=fallback_mib;
+    if (const char* value=std::getenv(name)) {
+        char* end=nullptr;
+        errno=0;
+        mib=std::strtod(value,&end);
+        if (end==value || *end!='\0' || errno==ERANGE || !std::isfinite(mib) || !(mib>0))
+            throw std::invalid_argument(std::string(name)+" must be a finite positive number of MiB");
+    }
+    constexpr double most=4611686018427387904.0;  // 2^62
+    const double words=mib*(1024.0*1024.0/double(sizeof(T)));
+    return words>=most ? std::size_t(most) : std::max<std::size_t>(1,std::size_t(words));
 }
 
-// Panels of the direct half X, cut into rounds. The keys X_A,K(V) are split
-// at ranges of V (lexicographic over the period) whose tiles take at most
-// budget words, so every round carries a share of each output's neighbours.
-// Inside a range the panels follow chi_half_panels: by left atom, then (K,V),
-// through append_chi_panels. ends[r] is one past the last panel of round r. With a
-// single range the panels are those of chi_half_panels.
+// Panels of the direct half X, cut into rounds of at most budget words. The
+// keys X_A,K(V) are grouped by translation V, in the order of the flat index
+// over the period, so every round carries a share of each output's
+// neighbours. Only translations that hold keys are visited. A translation
+// joins the current round while it fits. One larger than the budget starts a
+// round and is cut between its tiles; only a single tile larger than the
+// budget makes a round exceed it. Inside a round the panels follow
+// chi_half_panels: by left atom, then (K,V), through append_chi_panels.
+// ends[r] is one past the last panel of round r. With a single round the
+// panels are those of chi_half_panels.
 template<class T>
 std::vector<ChiHalfPanel<T>> chi_x_panels(const std::map<int,ChiSite<T>>& sites,const ChiTiles<T>& gs,
         const std::set<int>& active,const Basis& ao,Cell period,std::size_t budget,
         std::vector<std::size_t>& ends) {
     std::map<int,std::vector<Key>> next;
     for (const auto& [g,t]:gs) next[g[0]].push_back(g);
-    const std::size_t cells=std::size_t(period[0])*period[1]*period[2];
-    auto flat=[&](const Key& k) {
-        std::size_t f=0;
-        for (int d=0;d<3;++d) f=f*std::size_t(period[d])+std::size_t(k[2+d]+period[d]/2);
-        return f;
-    };
-    std::map<int,std::vector<std::vector<Key>>> keys;
-    std::vector<std::size_t> words(cells,0);
+    // Cells in lexicographic order follow the flat index, because displacement
+    // wraps every coordinate into [-n/2, n-n/2).
+    std::map<Cell,std::map<int,std::vector<Key>>> by_cell;
     for (int atom:active) {
         const auto& a=sites.at(atom);
         std::set<Key> mine;
         for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]])
             mine.insert(key(atom,g[1],displacement(cell(e.key),cell(g),{},period)));
-        auto& by_cell=keys[atom];
-        by_cell.resize(cells);
-        for (const auto& k:mine) {
-            by_cell[flat(k)].push_back(k);
-            words[flat(k)]+=std::size_t(a.aux)*a.ao*ao.at(k[1]);
-        }
+        for (const auto& k:mine) by_cell[cell(k)][atom].push_back(k);
     }
-    std::vector<std::size_t> cuts{0};
-    std::size_t held=0;
-    for (std::size_t f=0;f<cells;++f) {
-        if (held && held+words[f]>budget) { cuts.push_back(f); held=0; }
-        held+=words[f];
-    }
-    cuts.push_back(cells);
+    auto tile_words=[&](const Key& k) {
+        const auto& a=sites.at(k[0]);
+        return std::size_t(a.aux)*std::size_t(a.ao)*ao.at(k[1]);
+    };
     std::vector<ChiHalfPanel<T>> panels;
     ends.clear();
-    for (std::size_t r=0;r+1<cuts.size();++r) {
-        for (int atom:active) {
-            const auto& a=sites.at(atom);
-            std::vector<Key> in;
-            for (std::size_t f=cuts[r];f<cuts[r+1];++f)
-                in.insert(in.end(),keys[atom][f].begin(),keys[atom][f].end());
+    std::map<int,std::vector<Key>> round;
+    std::size_t held=0;
+    auto fits=[&](std::size_t words) { return held<=budget && words<=budget-held; };
+    auto close=[&] {
+        for (auto& [atom,in]:round) {
             std::sort(in.begin(),in.end());
-            append_chi_panels(a,in.begin(),in.end(),ao,panels);
+            append_chi_panels(sites.at(atom),in.begin(),in.end(),ao,panels);
         }
         if (ends.empty() ? !panels.empty() : ends.back()<panels.size()) ends.push_back(panels.size());
+        round.clear();
+        held=0;
+    };
+    for (const auto& [v,atoms]:by_cell) {
+        std::size_t words=0;
+        for (const auto& [atom,keys]:atoms) for (const auto& k:keys) words+=tile_words(k);
+        if (held && !fits(words)) close();
+        if (fits(words)) {
+            for (const auto& [atom,keys]:atoms) {
+                auto& in=round[atom];
+                in.insert(in.end(),keys.begin(),keys.end());
+            }
+            held+=words;
+            continue;
+        }
+        for (const auto& [atom,keys]:atoms) for (const auto& k:keys) {
+            const auto w=tile_words(k);
+            if (held && !fits(w)) close();
+            round[atom].push_back(k);
+            held+=w;
+        }
     }
+    close();
     return panels;
 }
 
@@ -422,7 +446,7 @@ public:
         }
         if (most>std::size_t(INT_MAX)) throw std::length_error("Periodic chi0 X round exceeds MPI counts");
         buffer_.resize(most);
-        charge_.set(ChiBuffer::XRound,buffer_.size()*sizeof(T));
+        charge_.set(ChiBuffer::XRound,buffer_.capacity()*sizeof(T));
         counts_.assign(std::size_t(ranks),0);
         displs_.assign(std::size_t(ranks),0);
     }
@@ -490,7 +514,7 @@ bool chi_close(const Key& k,const ChiSite<T>& a,const ChiSite<T>& b,Cell period,
             if (s.f.size()<f_words || s.right.size()<right_words) {
                 s.f.resize(std::max(s.f.size(),f_words));
                 s.right.resize(std::max(s.right.size(),right_words));
-                s.charge.set(ChiBuffer::Scratch,(s.f.size()+s.right.size())*sizeof(T));
+                s.charge.set(ChiBuffer::Scratch,(s.f.capacity()+s.right.capacity())*sizeof(T));
             }
             gemm(false,false,count({std::size_t(u),w}),q,p,x,g,s.f.data());
             const T* c=nullptr;
@@ -532,17 +556,13 @@ class ChiDeviceClosures {
         std::size_t size() const { return std::size_t(a->aux)*b->aux; }
     };
     using Sites=std::map<int,ChiSite<T>>;
-    // Cap on the device words for the outputs of one call
-    // (LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB, default 1024); the arena holds
-    // only the outputs a rank owns.
-    const std::size_t output_limit=chi_budget_words<T>("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB",1024);
     static constexpr std::size_t scratch_limit=128*1024*1024/sizeof(T);
     static constexpr std::size_t batch_limit=64;
 
     ChiProducts<T>& blas_;
     gpu::Queue queue_;
     ddla::vector<T> output_,left_,tmp_;
-    ChiCharge output_charge_,scratch_charge_;
+    ChiCharge output_charge_,scratch_charge_,host_charge_;
     BatchGemm<T> first_,second_;
     std::vector<T> host_left_;
     std::vector<Output> outputs_;
@@ -560,8 +580,9 @@ public:
         // Host operands and metadata must outlive pending copies on error.
         if (pending_) (void)ddla::ddlaSynchronize(queue_);
     }
-    bool begin(const std::vector<Key>& local,const Sites& sites) {
-        if (!output_limit) throw std::invalid_argument("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB must be positive");
+    // output_limit caps the device words of the outputs a rank owns
+    // (LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB). Returns false if they do not fit.
+    bool begin(const std::vector<Key>& local,const Sites& sites,std::size_t output_limit) {
         std::size_t size=0;
         for (const auto& k:local) {
             Output out{&k,&sites.at(k[0]),&sites.at(k[1]),size};
@@ -580,10 +601,11 @@ public:
 #if GDLA_HAS_CHI0_KERNELS
     bool add_resident_sign(const Sites& sites,const std::set<int>& left,const std::set<int>& right,
                            const Basis& ao,Cell period,const ChiTiles<T>& inner,const ChiTiles<T>& outer,
-                           bool stream_y,MPI_Comm shared_x);
+                           bool stream_y,MPI_Comm shared_x,std::size_t arena_words);
 #endif
     void finish(Native<T>& result) {
         host_left_.resize(output_.size());
+        host_charge_.set(ChiBuffer::Output,host_left_.capacity()*sizeof(T));
         if (!host_left_.empty()) {
             pending_=true;
             gpu::download(host_left_.size(),output_.data(),host_left_.data(),queue_);

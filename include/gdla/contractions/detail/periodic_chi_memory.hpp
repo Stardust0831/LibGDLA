@@ -1,19 +1,22 @@
-// Byte ledger for the periodic chi0 buffers. It counts the bytes each buffer
-// class holds, their high-water marks and a timeline of phase marks, so a run
-// can report peaks that a sampled node monitor misses. Counting is always on
-// and costs one relaxed atomic update per allocation; reports are printed only
-// when LIBGDLA_CHI0_MEMORY is set.
+// Byte ledger for the periodic chi0 working buffers. It counts the bytes each
+// buffer class holds, their high-water marks and a timeline of phase marks, so
+// a run can report peaks that a sampled node monitor misses. It tracks the
+// payload the solver itself holds during cal_chi0s: fetched inputs, packed C,
+// X and Y, outputs and scratch, by capacity where a buffer is reused. It is
+// not process RSS or total device memory, and it leaves out the inputs stored
+// by set_Cs and set_Gs_* and the previous chi0s. Counting is always on and
+// costs one relaxed atomic update per allocation. The solver records marks
+// and prints a report only when LIBGDLA_CHI0_MEMORY was set on every rank at
+// set_parallel. Marks and reports allocate nothing, so a diagnostic cannot
+// turn a local allocation failure into a hang.
 #pragma once
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <mpi.h>
 #include <mutex>
-#include <string>
-#include <vector>
 
 namespace gdla::contractions::periodic_detail {
 enum class ChiBuffer : int {
@@ -32,7 +35,8 @@ enum class ChiBuffer : int {
     DeviceScratch,
     Count
 };
-// Wall-time phases summed on each rank over one call.
+// Wall-time phases summed on each rank over one call. On the GPU each step
+// ends with a device synchronisation, so its wall time includes the device work.
 enum class ChiPhase : int { Pack, XProduce, XExchange, YBuild, Close, Count };
 inline const char* name(ChiPhase p) {
     static const char* names[]={"pack_c","x_produce","x_exchange","y_build","close"};
@@ -47,7 +51,9 @@ inline const char* name(ChiBuffer b) {
 class ChiMemoryLedger {
 public:
     static constexpr int n=int(ChiBuffer::Count);
-    struct Mark { std::string label; double seconds; long long host,device,host_peak,device_peak; };
+    // Labels are string literals. A call records at most max_marks marks.
+    struct Mark { const char* label; double seconds; long long host,device,host_peak,device_peak; };
+    static constexpr std::size_t max_marks=64;
     static ChiMemoryLedger& instance() { static ChiMemoryLedger ledger; return ledger; }
     void add(ChiBuffer b,long long bytes) {
         if (!bytes) return;
@@ -62,33 +68,34 @@ public:
         current_[int(b)].fetch_sub(bytes,std::memory_order_relaxed);
         (device(b) ? device_ : host_).fetch_sub(bytes,std::memory_order_relaxed);
     }
-    // Restart the high-water marks from the bytes held now.
-    void reset_peaks() {
+    // Restart the high-water marks from the bytes held now. record turns the
+    // phase marks of the coming call on or off.
+    void reset_peaks(bool record) {
         for (int i=0;i<n;++i) peak_[i].store(current_[i].load());
         host_peak_.store(host_.load()); device_peak_.store(device_.load());
         std::lock_guard<std::mutex> lock(mutex_);
-        marks_.clear();
+        recording_=record;
+        marks_used_=marks_dropped_=0;
         seconds_.fill(0.0);
         start_=std::chrono::steady_clock::now();
     }
     void mark(const char* label) {
-        if (!enabled()) return;
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!recording_) return;
+        if (marks_used_==marks_.size()) { ++marks_dropped_; return; }
         const double t=std::chrono::duration<double>(std::chrono::steady_clock::now()-start_).count();
-        marks_.push_back({label,t,host_.load(),device_.load(),host_peak_.load(),device_peak_.load()});
+        marks_[marks_used_++]={label,t,host_.load(),device_.load(),host_peak_.load(),device_peak_.load()};
     }
     void time(ChiPhase p,double seconds) {
         std::lock_guard<std::mutex> lock(mutex_);
         seconds_[int(p)]+=seconds;
     }
-    static bool enabled() {
-        static const bool on=std::getenv("LIBGDLA_CHI0_MEMORY")!=nullptr;
-        return on;
-    }
-    // Collective over comm. Rank 0 prints per-class maxima over ranks, and
-    // the mark timeline of the rank with the largest host peak.
+    long long current(ChiBuffer b) const { return current_[int(b)].load(); }
+    long long peak(ChiBuffer b) const { return peak_[int(b)].load(); }
+    // Collective over comm, so every rank or none calls it. Rank 0 prints the
+    // per-class maxima and minima over the ranks, and the rank with the
+    // largest host peak prints its own mark timeline.
     void report(MPI_Comm comm,const char* label) {
-        if (!enabled()) return;
         int rank=0,ranks=1;
         MPI_Comm_rank(comm,&rank); MPI_Comm_size(comm,&ranks);
         std::array<long long,n+2> mine{},high{},low{};
@@ -117,22 +124,16 @@ public:
         if (!rank) for (int i=0;i<phases;++i) if (most[i]>0)
             std::fprintf(stderr,"CHI0_MEMORY %s phase=%s seconds max=%.3f min=%.3f\n",
                          label,name(ChiPhase(i)),most[i],least[i]);
-        // Send the timeline of the rank with the largest host peak to rank 0.
-        std::string text;
         if (rank==who.r) {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (const auto& m:marks_) {
-                char line[256];
-                std::snprintf(line,sizeof line,"CHI0_MEMORY %s rank=%d t=%.3f mark=%s host_gib=%.3f host_peak_gib=%.3f dev_gib=%.3f dev_peak_gib=%.3f\n",
-                              label,rank,m.seconds,m.label.c_str(),m.host/gib,m.host_peak/gib,m.device/gib,m.device_peak/gib);
-                text+=line;
+            for (std::size_t i=0;i<marks_used_;++i) {
+                const auto& m=marks_[i];
+                std::fprintf(stderr,"CHI0_MEMORY %s rank=%d t=%.3f mark=%s host_gib=%.3f host_peak_gib=%.3f dev_gib=%.3f dev_peak_gib=%.3f\n",
+                             label,rank,m.seconds,m.label,m.host/gib,m.host_peak/gib,m.device/gib,m.device_peak/gib);
             }
+            if (marks_dropped_)
+                std::fprintf(stderr,"CHI0_MEMORY %s rank=%d marks_dropped=%zu\n",label,rank,marks_dropped_);
         }
-        int len=int(text.size());
-        MPI_Bcast(&len,1,MPI_INT,who.r,comm);
-        text.resize(std::size_t(len));
-        MPI_Bcast(text.data(),len,MPI_CHAR,who.r,comm);
-        if (!rank) std::fputs(text.c_str(),stderr);
         std::fflush(stderr);
     }
 private:
@@ -144,7 +145,9 @@ private:
     std::array<std::atomic<long long>,n> current_{},peak_{};
     std::atomic<long long> host_{0},device_{0},host_peak_{0},device_peak_{0};
     std::mutex mutex_;
-    std::vector<Mark> marks_;
+    bool recording_=false;
+    std::array<Mark,max_marks> marks_{};
+    std::size_t marks_used_=0,marks_dropped_=0;
     std::array<double,int(ChiPhase::Count)> seconds_{};
     std::chrono::steady_clock::time_point start_=std::chrono::steady_clock::now();
 };

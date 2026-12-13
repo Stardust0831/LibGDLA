@@ -2,8 +2,11 @@
 #include <gdla/gdla_config.h>
 #include <RI/physics/RPA.h>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
+#include <string>
 
 namespace {
 using namespace gdla::contractions;
@@ -125,6 +128,26 @@ Input<T> real_part(Input<T> input) {
     return input;
 }
 
+// Every per-call buffer is released when cal_chi0s returns. The last output
+// charge is the returned blocks, mirrors included, so the output peak covers
+// them. On the CPU without mirrors the peak is the candidate blocks, below
+// twice the returned ones in these fixtures, so a double charge shows.
+template<class T>
+int ledger_bad(const Input<T>& chi0s,bool gpu,bool mirror) {
+    using periodic_detail::ChiBuffer;
+    const auto& ledger=periodic_detail::ChiMemoryLedger::instance();
+    long long held=0;
+    for (auto b:{ChiBuffer::CFetch,ChiBuffer::G,ChiBuffer::XRound,ChiBuffer::Y,ChiBuffer::Output,
+                 ChiBuffer::Scratch,ChiBuffer::DeviceX,ChiBuffer::DeviceY,ChiBuffer::DeviceOut})
+        held+=ledger.current(b);
+    long long bytes[2]={0,ledger.peak(ChiBuffer::Output)};
+    for (const auto& [a,row]:chi0s) bytes[0]+=(long long)periodic_detail::tile_bytes(row);
+    int bad=held!=0 || bytes[1]<bytes[0];
+    MPI_Allreduce(MPI_IN_PLACE,bytes,2,MPI_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+    if (!gpu && !mirror && bytes[0]>0 && bytes[1]>=2*bytes[0]) bad=1;
+    return bad;
+}
+
 // shared: 1 requires the X exchange on every rank, 0 forbids it, -1 accepts either.
 template<class T>
 void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symmetry,int shared=-1) {
@@ -157,6 +180,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     unsetenv(symmetry_env);
     solver.set_Cs(field(0),.15,"c"); solver.set_Gs_pos(field(1),.15,"w"); solver.set_Gs_neg(field(2),.15,"g");
     solver.cal_chi0s({"c","w","g"});
+    int ledger=ledger_bad<T>(solver.chi0s,gpu,expect_mirror);
     Input<T> ref;
     if (!rank) {
         RI::RPA<int,int,3,T> original;
@@ -215,6 +239,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     solver.set_Cs(changed,.30,"c");
     auto first=std::move(solver.chi0s);
     solver.cal_chi0s({"c","w","g"});
+    ledger=ledger || ledger_bad<T>(solver.chi0s,gpu,expect_mirror);
     for (const auto& [a,row]:first) for (const auto& [br,t]:row) {
         const auto& again=solver.chi0s.at(a).at(br);
         for (std::size_t i=0;i<t.shape.get_shape_all();++i)
@@ -225,13 +250,187 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     if (!solver.chi0s.empty()) bad=1;
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&route_bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&ledger,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"LibRI chi0 reference ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]
                         <<" scalar_bytes="<<sizeof(T)<<" layout="<<name(layout)
                         <<" symmetry="<<name(symmetry)<<" route_grid="<<route.translation_grid
                         <<" route_shared_x="<<shared_min<<" route_transpose="<<route.transpose_symmetry
                         <<" route_conjugate="<<route.conjugate<<" mirrored="<<mirrored<<" max_abs="<<error<<" bad="<<bad
-                        <<" route_bad="<<route_bad<<std::endl;
-    if (bad || route_bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
+                        <<" route_bad="<<route_bad<<" ledger_bad="<<ledger<<std::endl;
+    if (bad || route_bad || ledger || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
+#if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
+// Without shared X the GPU also cuts X into batches. A run with the default
+// arena gives this rank's X and Y peaks. An arena of that Y plus room halfway
+// between the largest X panel here (512 words) and the default X must then
+// hold X to batches within that room and still match the reference. Each
+// atom's X is 708 words at 59x2 and 1416 at 59x4, in two partner blocks.
+template<class T>
+void verify_small_arena(int rank,int ranks,Cell period,Layout layout,Symmetry symmetry) {
+    using periodic_detail::ChiBuffer;
+    const auto& ledger=periodic_detail::ChiMemoryLedger::instance();
+    constexpr long long word=sizeof(T),panel=512;
+    verify<T>(rank,ranks,period,true,layout,symmetry,0);
+    const long long x=ledger.peak(ChiBuffer::DeviceX)/word,y=ledger.peak(ChiBuffer::DeviceY)/word;
+    const long long room=std::max(panel,(x+panel)/2);
+    char value[64];
+    std::snprintf(value,sizeof value,"%.17g",double((y+room)*word)/(1024.0*1024.0));
+    setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB",value,1);
+    verify<T>(rank,ranks,period,true,layout,symmetry,0);
+    unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
+    const long long small=ledger.peak(ChiBuffer::DeviceX)/word;
+    int bad=small>room,batched=small<x;
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&batched,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"Non-shared GPU X batches layout="<<name(layout)<<" period="<<period[0]<<"x"<<period[1]
+                        <<" rank0_x_words="<<x<<"->"<<small<<" room="<<room<<" batched="<<batched<<" bad="<<bad<<std::endl;
+    if (bad || !batched) MPI_Abort(MPI_COMM_WORLD,2);
+}
+#endif
+
+// chi_x_panels cuts X into rounds of at most the budget and splits a
+// translation between its tiles; only a single tile larger than the budget
+// makes a larger round. Every X key lands in one round, an empty cell of a
+// huge period costs nothing, and a budget that holds everything gives the
+// panels of chi_half_panels.
+void check_rounds(int rank) {
+    using namespace periodic_detail;
+    // Left atom 0 (3 aux, 2 AO) is its own only neighbour, so X_0,K(V) has
+    // the key of G_0,K(V). Partners 1 to 4 have 4 AO: each X tile is 24 words.
+    const Basis basis{{0,2},{1,4},{2,4},{3,4},{4,4}};
+    std::map<int,ChiSite<double>> sites;
+    auto& a=sites[0];
+    a.aux=3; a.ao=2; a.width=2;
+    a.neighbors={{key(0,0,{0,0,0}),0,2}};
+    const std::set<int> active{0};
+    int bad=0;
+    auto run=[&](Cell period,const std::vector<Cell>& cells,std::size_t budget,std::vector<std::size_t> expect) {
+        ChiTiles<double> gs;
+        for (const auto& v:cells) for (int k=1;k<=4;++k) gs.emplace(key(0,k,v),RI::Tensor<double>({1,1}));
+        std::vector<std::size_t> ends,words;
+        const auto panels=chi_x_panels(sites,gs,active,basis,period,budget,ends);
+        std::set<Key> seen;
+        std::size_t first=0,columns=0;
+        for (auto end:ends) {
+            std::size_t w=0;
+            for (std::size_t i=first;i<end;++i) {
+                w+=std::size_t(a.aux)*a.ao*panels[i].width;
+                for (const auto& col:panels[i].columns) { seen.insert(col.key); ++columns; }
+            }
+            words.push_back(w);
+            first=end;
+        }
+        const bool ok=first==panels.size() && columns==gs.size() && seen.size()==gs.size() &&
+                      std::all_of(seen.begin(),seen.end(),[&](const Key& k){ return gs.count(k)>0; }) &&
+                      (expect.empty() || words==expect);
+        if (!ok) bad=1;
+        return panels;
+    };
+    // One translation of four tiles (96 words) is cut into rounds of 48.
+    run({5,1,1},{{0,0,0}},48,{48,48});
+    // Two translations, each larger than a 60-word budget.
+    run({5,1,1},{{0,0,0},{1,0,0}},60,{48,48,48,48});
+    // A tile larger than the budget gets a round of its own.
+    run({5,1,1},{{0,0,0},{2,0,0}},10,std::vector<std::size_t>(8,24));
+    // A sparse period of about 8e15 cells holds three translations.
+    run({200001,200001,200001},{{0,0,0},{100000,-100000,5},{-7,3,99999}},72,{72,24,72,24,72,24});
+    // A budget that holds everything reproduces chi_half_panels.
+    const std::vector<Cell> cells{{0,0,0},{1,0,0},{-2,0,0}};
+    const auto whole=run({5,1,1},cells,1000,{288});
+    ChiTiles<double> gs;
+    for (const auto& v:cells) for (int k=1;k<=4;++k) gs.emplace(key(0,k,v),RI::Tensor<double>({1,1}));
+    const auto plain=chi_half_panels(sites,gs,active,basis,Cell{5,1,1},false);
+    bool same=plain.size()==whole.size();
+    for (std::size_t i=0;same && i<plain.size();++i) {
+        same=plain[i].width==whole[i].width && plain[i].columns.size()==whole[i].columns.size();
+        for (std::size_t c=0;same && c<plain[i].columns.size();++c)
+            same=plain[i].columns[c].key==whole[i].columns[c].key && plain[i].columns[c].width==whole[i].columns[c].width;
+    }
+    if (!same) bad=1;
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"X round planner bad="<<bad<<std::endl;
+    if (bad) MPI_Abort(MPI_COMM_WORLD,3);
+}
+
+// Sets (or, with nullptr, clears) one variable for its lifetime, then restores it.
+class EnvValue {
+public:
+    EnvValue(const char* name,const char* value) : name_(name) {
+        if (const char* old=std::getenv(name)) { had_=true; old_=old; }
+        if (value) setenv(name,value,1);
+        else unsetenv(name);
+    }
+    EnvValue(const EnvValue&)=delete;
+    EnvValue& operator=(const EnvValue&)=delete;
+    ~EnvValue() {
+        if (had_) setenv(name_,old_.c_str(),1);
+        else unsetenv(name_);
+    }
+private:
+    const char* name_;
+    bool had_=false;
+    std::string old_;
+};
+
+std::vector<double> values(const Input<double>& chi0s) {
+    std::vector<double> out;
+    for (const auto& [a,row]:chi0s) for (const auto& [key,t]:row)
+        out.insert(out.end(),t.ptr(),t.ptr()+t.shape.get_shape_all());
+    return out;
+}
+
+// A budget of the active backend must be a finite positive number of MiB. A
+// bad value on one rank fails set_parallel on every rank and keeps the
+// previous result. The other backend's budgets are not read.
+// LIBGDLA_CHI0_MEMORY must be set on every rank or on none. Variables set
+// for the whole run are restored afterwards.
+void rejects_budgets(int rank,int ranks,bool gpu) {
+    const Cell period{3,2,1};
+    PeriodicPolarizability<double> solver(ao,aux);
+    solver.use_gpu(gpu);
+    auto run=[&] {
+        solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        solver.set_Cs(fixture<double>(0,rank,ranks,period,true),.15,"c");
+        solver.set_Gs_pos(fixture<double>(1,rank,ranks,period,true),.15,"w");
+        solver.set_Gs_neg(fixture<double>(2,rank,ranks,period,true),.15,"g");
+        solver.cal_chi0s({"c","w","g"});
+    };
+    run();
+    const auto previous=values(solver.chi0s);
+    const char* active[]={"LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB",nullptr};
+    const char* device[]={"LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB"};
+    const char* const* names=gpu ? device : active;
+    const char* inactive=gpu ? "LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB" : "LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB";
+    int failures=0,cases=0;
+    auto expect_failure=[&](const char* variable,const char* value,int victim) {
+        int caught=0;
+        {
+            std::optional<EnvValue> env;
+            if (rank==victim) env.emplace(variable,value);
+            try { solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period); }
+            catch (const std::exception&) { caught=1; }
+        }
+        MPI_Allreduce(MPI_IN_PLACE,&caught,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
+        int kept=values(solver.chi0s)==previous;
+        MPI_Allreduce(MPI_IN_PLACE,&kept,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
+        ++cases;
+        if (!caught || !kept) ++failures;
+    };
+    for (int i=0;i<2 && names[i];++i)
+        for (const char* value:{"1garbage","inf","nan","1e999","1e-400","0","-1"," ",""})
+            expect_failure(names[i],value,ranks-1);
+    // Flip the report on rank 0 only, whether or not the run sets it.
+    if (ranks>1) expect_failure("LIBGDLA_CHI0_MEMORY",std::getenv("LIBGDLA_CHI0_MEMORY") ? nullptr : "1",0);
+    // An inactive budget is never parsed, and the retry succeeds.
+    {
+        EnvValue env(inactive,"garbage");
+        run();
+    }
+    int same=values(solver.chi0s)==previous;
+    MPI_Allreduce(MPI_IN_PLACE,&same,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"Rejected bad budgets cases="<<cases<<" failures="<<failures<<" retry="<<same<<std::endl;
+    if (failures || !same) MPI_Abort(MPI_COMM_WORLD,3);
 }
 
 // An unknown environment value fails set_parallel on every rank.
@@ -340,6 +539,8 @@ int main(int argc,char** argv) {
     rejects_complex_c(rank,ranks,gpu);
     rejects(rank,gpu,symmetry_env);
     rejects(rank,gpu,layout_env);
+    rejects_budgets(rank,ranks,gpu);
+    check_rounds(rank);
     if (!x_transport) rejects_gpu_shared_x(rank);
     // CPU shared X. At 59x2 each atom's X spans two 256-column panels, so up
     // to four ranks each produce a panel; local-y builds only the owned Y.
@@ -364,6 +565,12 @@ int main(int argc,char** argv) {
         unsetenv("LIBGDLA_PERIODIC_CHI0_C");
         verify<double>(rank,ranks,Cell{4,2,1},gpu,Layout::automatic,Symmetry::transpose);
         unsetenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB");
+        // Every rank uses the smallest round set on any rank, here rank 0 only.
+        if (ranks>1) {
+            if (!rank) setenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB","0.0005",1);
+            verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::transpose,1);
+            unsetenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB");
+        }
     }
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
     // The sparse C fixture still spans more than 128 AO columns here.
@@ -394,9 +601,17 @@ int main(int argc,char** argv) {
                 // 1100 words less Y, so it is cut between its panels.
                 setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","0.00839",1);
                 verify<double>(rank,ranks,Cell{59,4,1},gpu,Layout::shared_x,Symmetry::transpose,1);
+                // Every rank uses the smallest arena set on any rank, here rank 0 only.
+                if (!rank) setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB","0.00595",1);
+                else unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
+                verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::shared_x,Symmetry::off,1);
                 unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
             }
+            verify_small_arena<std::complex<double>>(rank,ranks,Cell{59,2,1},Layout::local_y,Symmetry::transpose);
+            verify_small_arena<double>(rank,ranks,Cell{59,4,1},Layout::translation,Symmetry::off);
         }
+        verify_small_arena<double>(rank,ranks,Cell{59,4,1},Layout::atom_pair,Symmetry::transpose);
+        verify_small_arena<std::complex<double>>(rank,ranks,Cell{59,2,1},Layout::atom_pair,Symmetry::off);
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::atom_pair,Symmetry::hermitian);
     }
 #endif

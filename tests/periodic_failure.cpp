@@ -6,10 +6,12 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <new>
 #include <omp.h>
 #include <set>
 #include <string>
+#include <unistd.h>
 
 namespace {
 std::atomic<std::size_t> fail_bytes{0};
@@ -137,6 +139,36 @@ double max_abs_vec(const std::vector<double>& a) {
     double v = 0.0;
     for (double x : a) v = std::max(v, std::abs(x));
     return v;
+}
+
+// Discards standard error, such as the memory report of every chi0 call, for its lifetime.
+class QuietStderr {
+public:
+    QuietStderr() {
+        std::fflush(stderr);
+        saved_ = dup(2);
+        const int null = open("/dev/null", O_WRONLY);
+        dup2(null, 2);
+        close(null);
+    }
+    ~QuietStderr() {
+        std::fflush(stderr);
+        dup2(saved_, 2);
+        close(saved_);
+    }
+private:
+    int saved_;
+};
+
+// Bytes the chi0 ledger holds in the buffers that live only during a call.
+long long chi0_call_bytes() {
+    using periodic_detail::ChiBuffer;
+    const auto& ledger = periodic_detail::ChiMemoryLedger::instance();
+    long long held = 0;
+    for (auto b : {ChiBuffer::CFetch, ChiBuffer::G, ChiBuffer::XRound, ChiBuffer::Y, ChiBuffer::Output,
+                   ChiBuffer::Scratch, ChiBuffer::DeviceX, ChiBuffer::DeviceY, ChiBuffer::DeviceOut})
+        held += ledger.current(b);
+    return held;
 }
 } // namespace
 
@@ -901,6 +933,112 @@ int main(int argc, char** argv) {
 #endif
                 if (!rank) std::printf("Periodic Loop3 failure injection passed (GPU)\n");
             }
+        }
+        if (mode.empty()) {
+            // Fail each allocation of one CPU cal_chi0s on one rank in turn:
+            // planning, the work arrays of each sign, the X rounds, the
+            // closures and the memory report. Shared X runs in rounds smaller
+            // than one translation, with packed C cached (warm) and not (cold);
+            // the atom-pair layout runs without shared X. The call computes a
+            // new chi0 from a negated G-, and every rank owns blocks that
+            // change. Every rank must throw, keep the previous chi0 and release
+            // the per-call buffers, and a later call must publish the new one.
+            const Cell cells{4, 1, 1};
+            setenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB", "0.002", 1);
+            setenv("LIBGDLA_CHI0_MEMORY", "1", 1);
+            const std::array<std::string, 3> names{"", "", ""}, negated_names{"", "", "negated"};
+            for (int pass = 0; pass < 3; ++pass) {
+                const bool shared = pass < 2, cold = pass == 1;
+                if (shared && ranks == 1) continue;
+                PeriodicPolarizability<double> chi(ao, aux);
+                chi.use_translation_grid(shared, shared);
+                chi.set_parallel(MPI_COMM_WORLD, positions, lattice, cells);
+                const auto c = fixture(0, rank, ranks, cells);
+                chi.set_Cs(c, 0);
+                chi.set_Gs_pos(fixture(2, rank, ranks, cells), 0);
+                chi.set_Gs_neg(fixture(2, rank, ranks, cells), 0);
+                auto negated = fixture(2, rank, ranks, cells);
+                for (auto& row : negated)
+                    for (auto& [key, tile] : row.second)
+                        for (std::size_t i = 0; i < tile.shape.get_shape_all(); ++i) tile.ptr()[i] = -tile.ptr()[i];
+                chi.set_Gs_neg(negated, 0, "negated");
+                unsigned long long swept = 0, total = 0;
+                std::vector<double> expected, changed;
+                {
+                    QuietStderr quiet;
+                    chi.cal_chi0s(negated_names);
+                    changed = flatten(chi.chi0s);
+                    chi.cal_chi0s(names);
+                    expected = flatten(chi.chi0s);
+                    // chi0 is linear in G-, and the second call reuses the packed C.
+                    bool negated = changed.size() == expected.size() && changed != expected;
+                    for (std::size_t i = 0; negated && i < changed.size(); ++i) negated = changed[i] == -expected[i];
+                    require_all(negated, "The negated G- did not negate every rank's chi0 exactly");
+                    require_all(!shared || chi.last_dispatch().shared_x, "The sweep did not share X");
+                    for (int victim = 0; victim < ranks; ++victim) {
+                        chi.cal_chi0s(names);
+                        if (cold) chi.set_Cs(c, 0);
+                        counted = 0;
+                        counting = rank == victim;
+                        chi.cal_chi0s(negated_names);
+                        counting = false;
+                        unsigned long long allocations = counted;
+                        MPI_Bcast(&allocations, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                        total += allocations;
+                        for (unsigned long long k = 1; k <= allocations; ++k) {
+                            chi.cal_chi0s(names); // Restore the previous chi0.
+                            if (cold) chi.set_Cs(c, 0);
+                            failed = false;
+                            if (rank == victim) fail_at = k;
+                            bool caught = false;
+                            try { chi.cal_chi0s(negated_names); }
+                            catch (const std::exception&) { caught = true; }
+                            fail_at = 0;
+                            int any = failed;
+                            MPI_Allreduce(MPI_IN_PLACE, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                            require_all(caught == bool(any) && flatten(chi.chi0s) == expected && chi0_call_bytes() == 0,
+                                        "A chi0 allocation failure did not reach every rank, changed chi0 or kept buffers");
+                            swept += any;
+                        }
+                    }
+                    chi.cal_chi0s(negated_names);
+                }
+                require_all(swept == total, "Not every counted chi0 allocation failed");
+                require_all(flatten(chi.chi0s) == changed, "The retry did not publish the new chi0");
+                if (!rank)
+                    std::printf("Periodic chi0 allocation sweep passed (CPU, %s%s, %llu of %llu allocations)\n",
+                                shared ? "shared X in rounds" : "atom-pair", cold ? ", cold C" : "", swept, total);
+            }
+            unsetenv("LIBGDLA_CHI0_MEMORY");
+            unsetenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB");
+        } else {
+            // An X arena too small for any panel, set on one rank, becomes every
+            // rank's arena in set_parallel, so cal_chi0s fails on every rank,
+            // with and without shared X. Every per-call buffer is released,
+            // and a solver with the default arena succeeds.
+            for (int layout = 0; layout < 2; ++layout) {
+#if !GDLA_HAS_SHARED_X
+                if (layout == 1) continue;
+#endif
+                if (layout == 1 && ranks == 1) continue;
+                for (bool tiny : {true, false}) {
+                    PeriodicPolarizability<double> chi(ao, aux);
+                    chi.use_gpu();
+                    chi.use_translation_grid(layout == 1, layout == 1);
+                    if (tiny && rank == ranks - 1) setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB", "0.00001", 1);
+                    chi.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
+                    unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
+                    chi.set_Cs(fixture(0, rank, ranks), 0);
+                    chi.set_Gs_pos(fixture(2, rank, ranks), 0);
+                    chi.set_Gs_neg(fixture(2, rank, ranks), 0);
+                    bool caught = false;
+                    try { chi.cal_chi0s(); }
+                    catch (const std::exception&) { caught = true; }
+                    require_all(caught == tiny && (!tiny || chi.chi0s.empty()) && chi0_call_bytes() == 0,
+                                "A device arena failure did not reach every rank or kept buffers");
+                }
+            }
+            if (!rank) std::printf("Periodic chi0 device arena failure passed (GPU)\n");
         }
         MPI_Finalize();
         return 0;

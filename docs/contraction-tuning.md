@@ -28,7 +28,8 @@ tiles of both signed G fields. These subsets can overlap across ranks.
 The layouts below change how ranks form the intermediate products X and Y.
 A CPU rank holds one round of X at a time. With shared X, each rank computes
 part of every round and the ranks gather it. A GPU rank produces X in
-batches that fit its device budget. See [memory budgets](#memory-budgets).
+batches that fit its device budget, with or without shared X. See
+[memory budgets](#memory-budgets).
 
 | `LIBGDLA_PERIODIC_CHI0_LAYOUT` | When to try it | Constraint or cost |
 |---|---|---|
@@ -70,20 +71,24 @@ Otherwise each rank computes its own X.
 ### Memory budgets
 
 The MgO k888 results in the [README](../README.md#periodic-polarizability)
-used the defaults. Set each variable to the same value on every rank. Ranks
-that share X use the smallest X budget.
+used the defaults. `set_parallel` reads the budgets of the selected backend.
+Each must be a finite positive number of MiB, or `set_parallel` throws on
+every rank. Every rank uses the smallest value set on any rank.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB` | 1024 | Caps one CPU round of X. Smaller rounds lower peak memory and add exchanges. |
-| `LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB` | 2048 | Caps one GPU batch of X, including room for the largest crossed half product Y. |
+| `LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB` | 1024 | Caps one CPU round of X. A translation larger than a round is split between its tiles. Smaller rounds lower peak memory and add exchanges. |
+| `LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB` | 2048 | Caps the GPU arena of X and Y. Each X batch leaves room for Y: one atom pair's with translation-grid and local-y, the rank's whole Y with atom-pair. |
 | `LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB` | 1024 | Holds the outputs a rank owns on the device. If they do not fit, `cal_chi0s` throws on every rank. |
 | `LIBGDLA_PERIODIC_CHI0_C=left` | unset | Keeps one packed C layout on a CPU rank and gathers right-hand windows per neighbour. Saves one copy of C; MgO k888 took 2.6% longer. |
 
-A budget must be positive. To see where memory goes, set `LIBGDLA_CHI0_MEMORY`
-on every rank or on none. Each call then prints the peak bytes of each
-internal buffer class, stage times and a per-rank timeline on standard error.
-The report adds collective calls, so leave it unset for timing runs.
+To see where memory goes, set `LIBGDLA_CHI0_MEMORY` on every rank before
+`set_parallel`; `set_parallel` throws if only some ranks set it. Each call
+then prints on standard error the peak bytes of each internal buffer class
+over the ranks, stage times, and the timeline of the rank with the largest
+host peak. The ledger counts the solver's own buffers during the call, not
+process RSS or all device memory. The report adds collective calls, so
+leave it unset for timing runs.
 
 ### When is mirroring valid?
 
