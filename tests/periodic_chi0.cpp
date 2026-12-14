@@ -343,12 +343,69 @@ void verify_held_c(int rank,int ranks,bool gpu) {
         MPI_Allreduce(MPI_IN_PLACE,&batched,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     }
 #endif
+    // One solver keeps its C while G, and with it the outputs, change. Without
+    // the G of atom 0 no rank closes atom 0 as a right atom, so every rank holds
+    // it; without the G of atom 1 every rank needs atom 1 instead, and the ranks
+    // that do not close atom 0 must drop its packed C (and its device copy) on
+    // that miss. A call that packs C must then hold what a fresh solver holds,
+    // and every call must give a fresh solver's outputs.
+    int reuse_bad=0;
+    {
+        auto without=[](Input<T> g,int atom) {
+            g.erase(atom);
+            for (auto& [a,row]:g)
+                for (auto it=row.begin();it!=row.end();) it=it->first.first==atom ? row.erase(it) : std::next(it);
+            return g;
+        };
+        auto set_g=[&](PeriodicPolarizability<T>& s,int skip) {
+            for (const int f:{1,2}) {
+                auto g=symmetric<T>(fixture<T>(f,rank,ranks,period,true));
+                if (skip>=0) g=without(std::move(g),skip);
+                if (f==1) s.set_Gs_pos(std::move(g),.15,"w");
+                else s.set_Gs_neg(std::move(g),.15,"g");
+            }
+        };
+        auto same=[](const Input<T>& x,const Input<T>& y) {
+            if (x.size()!=y.size()) return false;
+            for (const auto& [a,row]:x) {
+                const auto it=y.find(a);
+                if (it==y.end() || it->second.size()!=row.size()) return false;
+                for (const auto& [k,t]:row) {
+                    const auto jt=it->second.find(k);
+                    if (jt==it->second.end() || jt->second.shape.get_shape_all()!=t.shape.get_shape_all()) return false;
+                    for (std::size_t i=0;i<t.shape.get_shape_all();++i)
+                        if (std::abs(t.ptr()[i]-jt->second.ptr()[i])>1e-12) return false;
+                }
+            }
+            return true;
+        };
+        auto start=[&](PeriodicPolarizability<T>& s) {
+            configure(s,gpu,Layout::automatic,Symmetry::transpose);
+            s.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+            s.set_Cs(fixture<T>(0,rank,ranks,period,true),.15,"c");
+        };
+        PeriodicPolarizability<T> reused(ao,aux);
+        start(reused);
+        for (const int skip:{0,1,-1}) {
+            set_g(reused,skip);
+            reused.cal_chi0s({"c","w","g"});
+            const long long mine=ledger.current(ChiBuffer::CLeft);
+            PeriodicPolarizability<T> fresh(ao,aux);
+            start(fresh);
+            set_g(fresh,skip);
+            fresh.cal_chi0s({"c","w","g"});
+            // The full call reuses the cache without packing, so it may hold more.
+            if (skip>=0 && ledger.current(ChiBuffer::CLeft)!=2*mine) reuse_bad=1;
+            if (!same(reused.chi0s,fresh.chi0s)) reuse_bad=1;
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&reuse_bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     ao=ao0; aux=aux0; positions=positions0;
     MPI_Allreduce(MPI_IN_PLACE,&held,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&full,1,MPI_LONG_LONG,MPI_MIN,MPI_COMM_WORLD);
-    const int bad=full<=0 || held>=full || !batched;
+    const int bad=full<=0 || held>=full || !batched || reuse_bad;
     if (!rank) std::cout<<"Held C ranks="<<ranks<<" scalar_bytes="<<sizeof(T)<<" c_left_bytes max="<<held
-                        <<" all="<<full<<" gpu_batched="<<batched<<" bad="<<bad<<std::endl;
+                        <<" all="<<full<<" gpu_batched="<<batched<<" reuse_bad="<<reuse_bad<<" bad="<<bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,2);
 }
 

@@ -437,26 +437,23 @@ public:
             MPI_Allreduce(MPI_IN_PLACE,&all_cached,1,MPI_INT,MPI_MIN,comm_->value);
             if (!all_cached) {
                 if (cached_c_store_!=&cs_store) clear_site_cache();
-                // Drop the packed C of atoms this rank no longer holds, so that the
-                // cache stays bounded when the held atoms change between calls.
-                verdict.run([&] {
-                    bool dropped=false;
-                    for (auto& [atom,site]:cached_sites_) {
-                        if (held.count(atom) || (site.left.empty() && site.right.empty())) continue;
-                        cached_left_bytes_-=site.left.size()*sizeof(T);
-                        cached_right_bytes_-=site.right.size()*sizeof(T);
-                        site=chi_site_shape<T>(site.aux,site.ao,c_by_atom.at(atom),ao_);
-                        dropped=true;
-                    }
-                    left_charge_.set(ChiBuffer::CLeft,cached_left_bytes_);
-                    right_charge_.set(ChiBuffer::CRight,cached_right_bytes_);
-                    // Device copies are keyed by the freed host panels.
-                    if (dropped) blas_->invalidate_coefficients();
-                });
-                verdict.agree();
-                // Fetch only the C keys of the atoms each rank holds.
+                // Fetch only the C keys of the atoms each rank holds. First drop the
+                // packed C of atoms this rank no longer holds, so that the cache stays
+                // bounded when the held atoms change between calls; one agreement
+                // covers both steps.
                 std::vector<std::set<Key>> want_c;
                 verdict.run([&] {
+                    for (auto& [atom,site]:cached_sites_) {
+                        if (held.count(atom) || (site.left.empty() && site.right.empty())) continue;
+                        auto shape=chi_site_shape<T>(site.aux,site.ao,c_by_atom.at(atom),ao_);
+                        // Device copies are keyed by the host panels freed below.
+                        blas_->invalidate_coefficients();
+                        cached_left_bytes_-=site.left.size()*sizeof(T);
+                        cached_right_bytes_-=site.right.size()*sizeof(T);
+                        site=std::move(shape);
+                        left_charge_.set(ChiBuffer::CLeft,cached_left_bytes_);
+                        right_charge_.set(ChiBuffer::CRight,cached_right_bytes_);
+                    }
                     want_c.resize(ranks_);
                     for (int r=0; r<ranks_; ++r)
                         for (int a:held_all[r])
