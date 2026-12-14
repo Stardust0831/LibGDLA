@@ -24,6 +24,11 @@ public:
         gpu_requested_ = enabled;
         if (!enabled) resident_requested_=false;
     }
+    void prefer_compact_gpu(bool enabled = true) {
+        if (grid_ || periodic_) throw std::logic_error("Select the GW layout before set_parallel");
+        prefer_compact_ = enabled;
+    }
+    bool uses_compact_gpu() const { return periodic_ && periodic_->uses_compact_gpu(); }
     void use_device_residency(bool enabled=true) {
         if (grid_ || periodic_) throw std::logic_error("Select GW device residency before set_parallel");
         if (enabled) use_gpu();
@@ -67,6 +72,7 @@ public:
                                      "Multi-k GW requires the image-resolved atom-pair layout");
             auto next=std::make_unique<PeriodicGW<double>>(ao_,aux_);
             next->use_gpu(gpu_requested_);
+            next->prefer_compact_gpu(prefer_compact_);
             next->set_parallel(comm,positions,lattice,period);
             GW_BlockCyclic::Sigmas.clear();
 #if DDLA_HAS_GPU
@@ -178,6 +184,7 @@ public:
     }
     // All ranks agree at setup. The data-dependent check follows the G setters.
     bool can_try_Sigmas_pair() const {
+        if (periodic_) return periodic_->can_try_Sigmas_pair();
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         return mpi_dense_pair_ || (block_gpu_ && uses_dense_blocks() && grid_->size() == 1);
 #else
@@ -189,6 +196,7 @@ public:
     // both outputs untouched so callers can use the ordinary signed contractions.
     bool try_cal_Sigmas_pair(const std::string& c_name, const std::string& w_name,
                              const std::array<std::string,2>& g_names, std::array<Native,2>& result) {
+        if (periodic_) return periodic_->try_cal_Sigmas_pair(c_name,w_name,g_names,result);
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (!can_try_Sigmas_pair()) return false;
         const auto& c = field("Cs_" + c_name);
@@ -255,7 +263,7 @@ public:
 private:
     std::unique_ptr<PeriodicGW<double>> periodic_;
     bool selected_ = false;
-    bool gpu_requested_ = false, resident_requested_ = false;
+    bool gpu_requested_ = false, resident_requested_ = false, prefer_compact_ = false;
     bool mpi_dense_pair_ = false;
     int edge_ = 64;
     int tiles_per_panel_ = 1;

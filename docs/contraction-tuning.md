@@ -73,6 +73,11 @@ can coexist with `shared_x == false`. Exchange requires multiple ranks,
 identical left-atom sets and, on GPU, device output buffers on every rank.
 Otherwise each rank computes its own X.
 
+On the resident GPU path, the direct closure caches the closing site's
+coefficients in (partner AO, AO, auxiliary) order. Each reduction slice
+then reads a contiguous matrix across all active outputs. The two products
+stay batched. The permutation is a plain transpose even for complex inputs.
+
 ### Memory budgets
 
 The MgO k888 results in the [README](../README.md#periodic-polarizability)
@@ -282,3 +287,76 @@ verify all three fields at each time point or leave the switches off.
    result and repeated calls, including any required transfers. Record peak
    host and device memory. Keep an optimization only if it helps the actual
    workload within its memory budget.
+
+### Memory-limited periodic GPU GW
+
+Set `LIBGDLA_PERIODIC_GW_COMPACT=1` on every MPI rank before parallel setup.
+This requires a HIP or CUDA kernel build. The default is 0. CPU GW is unchanged.
+A caller can request compact execution for a single periodic solver with
+`prefer_compact_gpu()` before `set_parallel`. For example, LibRPA can use
+compact execution for EXX while preserving the GW setting in the same
+process. An explicit environment value of 0 or 1 takes precedence. Check
+`uses_compact_gpu()` after setup for the effective layout.
+
+Compact execution stores one coefficient layout and reorders it on the DDLA
+stream using one block of scratch. CCL sends rotate over peers so the outgoing
+buffer fits the largest noncontiguous message. Temporary product panels are released before
+intermediate exchanges. The screened interaction halo is released after
+Pair11 and reacquired on the next calculation. These choices trade extra
+copies, synchronization and halo traffic for lower peak device memory.
+Compare both modes on the target system when memory permits.
+
+For a complete periodic G, compact LeftCG and RightCG can concatenate
+neighbours along K and output cells along N. This needs a panel limit of
+at least 256 terms, at least 16 local outputs and room for four AO blocks
+in each bounded panel. The two tall buffers use at most 64 MiB each.
+Sparse G and smaller panels keep the term-by-term schedule. The packed
+products change the order of floating-point additions.
+
+With CCL, complete atom-pair coverage and unsplit translation columns,
+Close22 estimates the cost of each output tile. A rank can move excess
+tiles to another rank with the same X row. This requires at least 16 outputs
+per rank on average and a predicted reduction of more than 5% in the maximum
+GEMM work. The paired estimate assumes WC reuse for every term.
+The solver rebuilds the plan when switching between single and paired calls.
+Other stages and the public output distribution keep their original owners.
+
+The [paired sign API](#gamma-gw-and-paired-signs) also supports compact
+periodic GPU GW. Both G fields must have identical nonempty screened keys
+and owners. The paired path shares two products.
+
+* **Close22** uses the same W and C for both signs. For each W key and
+  fixed atom triple, form `Y[s,j,u] = sum_v W[u,v] C[v,s,j]` once. Then
+  accumulate `sum_{j,u} X[p,j,u] Y[s,j,u]` for each sign. All transposes
+  are ordinary transposes, including for complex input. The two signs use
+  the same two slices of X keys, balanced by bytes on each owner. Each
+  slice is transposed in place with one scratch tile. The same scratch
+  then holds one transposed W tile across its GEMM batches. WC storage is
+  bounded by the panel limit, 128 terms and 192 MiB, with room for at
+  least one indivisible tile. The two signs have separate partial sums.
+* Large Close22 terms can nearly cancel Close21. At C upload, ranks
+  exchange one maximum absolute entry per screened C block. For each
+  central atom, blocks exceeding 16 times the upper median of these
+  maxima keep the original XW order. This heuristic changes the order
+  of operations only. No terms are discarded. The solver rebuilds X
+  one sign at a time for these terms and Close21, saving storage for
+  a second full X. Both Close22 contributions reach the output owner
+  before Close21 begins. The XW contribution is added to the WC result.
+* **Pair11** forms each panel of CᵀW once and contracts it with both G
+  fields. Fixing the W key and output atom guarantees disjoint H tiles
+  within a batch, allowing a direct update with beta = 1. The solver
+  keeps both local H arrays during Pair11 and exchanges one H at a time
+  for Close11.
+
+In compact mode, contiguous peer messages use the original device arena
+until the CCL transfer finishes. Only disjoint peer blocks need a separate
+packing buffer.
+
+These operations can change the order of floating-point additions.
+Set `LIBGDLA_PERIODIC_GW_PAIR=0` on every rank before `set_parallel` to
+disable pairing if device memory is tight. A mismatched G layout or a
+disabled pair returns false without changing the caller's array. Invoke
+the separate calls in that case, as in the example above.
+
+Measure both signs together and compare stage intervals on the same rank.
+Waiting for another rank can appear in the next stage's exchange.

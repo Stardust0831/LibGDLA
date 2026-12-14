@@ -66,12 +66,12 @@ void check_screening_order(int rank, int ranks) {
 }
 
 template<class T>
-Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
+Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=false,const Basis& sizes=ao) {
     Input<T> result;
     int id=0;
-    for (auto [a,p] : ao) for (auto [b,q] : ao)
+    for (auto [a,p] : sizes) for (auto [b,q] : sizes)
         for (int x=0;x<period[0];++x) for (int y=0;y<period[1];++y,++id) {
-            if ((id+f*3)%7==4) continue;
+            if (!dense && (id+f*3)%7==4) continue;
             RI::Shape_Vector shape{p,q};
             if (f==0) shape={aux.at(a),p,q};
             if (f==1) shape={aux.at(a),aux.at(b)};
@@ -80,6 +80,9 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
                 RI::Tensor<T> t(shape);
                 for (size_t i=0;i<shape.get_shape_all();++i) {
                     double re=double((id*3+i+f)%13+1)/19;
+                    if (dense) re+=.16; // Keep singleton blocks above the screening threshold.
+                    // Exercise mixed Close22 orders on moved and local outputs.
+                    if (dense && f==0 && a==b && !x && !y && i==0) re=16.;
                     if ((id+i)%3==0) re=-re;
                     if constexpr (std::is_same_v<T,double>) t.ptr()[i]=fraction*re;
                     else t.ptr()[i]=fraction*T(re,double(int((id+f*2+i)%5)-2)/11);
@@ -94,9 +97,10 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
 
 template<class T>
 void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
-            std::array<int,2> expected={-1,-1}) {
-    auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true); };
-    PeriodicGW<T> gw(ao,aux,panel);
+            std::array<int,2> expected={-1,-1},bool dense=false) {
+    const Basis sizes=dense ? Basis{{3,5},{8,4}} : ao;
+    auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true,dense,sizes); };
+    PeriodicGW<T> gw(sizes,aux,panel);
     gw.use_gpu(gpu);
     gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
     gw.set_Cs(field(0),.15,"c"); gw.set_Ws(field(1),.15,"w"); gw.set_Gs(field(2),.15,"g");
@@ -116,16 +120,16 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
         RI::GW<int,int,3,T> original;
         original.set_parallel(MPI_COMM_SELF,positions,lattice,period);
         original.set_symmetry(false,{});
-        original.set_Cs(fixture<T>(0,0,1,period,false),.15);
-        original.set_Ws(fixture<T>(1,0,1,period,false),.15);
-        original.set_Gs(fixture<T>(2,0,1,period,false),.15);
+        original.set_Cs(fixture<T>(0,0,1,period,false,dense,sizes),.15);
+        original.set_Ws(fixture<T>(1,0,1,period,false,dense,sizes),.15);
+        original.set_Gs(fixture<T>(2,0,1,period,false,dense,sizes),.15);
         original.cal_Sigmas();
         ref=std::move(original.Sigmas);
     }
     double error=0;
     int bad=0;
     std::size_t local=0;
-    for (auto [a,p] : ao) for (auto [b,q] : ao)
+    for (auto [a,p] : sizes) for (auto [b,q] : sizes)
         for (int x=-period[0]/2;x<(period[0]+1)/2;++x)
             for (int y=-period[1]/2;y<(period[1]+1)/2;++y) {
                 auto k=std::make_pair(b,Cell{x,y,0});
@@ -157,9 +161,14 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
     if (actual!=local) bad=1;
     if constexpr (std::is_same_v<T,double>) {
         GW api;
-        api.use_atom_pairs(ao,aux);
+        api.use_atom_pairs(sizes,aux);
         api.use_gpu(gpu);
+        api.prefer_compact_gpu();
         api.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        const char* override_mode=std::getenv("LIBGDLA_PERIODIC_GW_COMPACT");
+        const bool forced=override_mode && std::string_view(override_mode)=="1";
+        const bool preferred=override_mode ? forced : bool(GDLA_HAS_CHI0_KERNELS);
+        if (api.uses_compact_gpu()!=(gpu && preferred) || gw.uses_compact_gpu()!=(gpu && forced)) bad=1;
         api.set_Cs(field(0),.15); api.set_Ws(field(1),.15); api.set_Gs(field(2),.15);
         api.cal_Sigmas();
         if (api.Sigmas.size()!=gw.Sigmas.size()) bad=1;
@@ -170,6 +179,48 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
     }
     if (gpu) {
         auto previous=gw.Sigmas;
+        // Preserve the screened keys but vary the second field entry by entry.
+        auto partner=field(2);
+        for (auto& [a,row]:partner) for (auto& [br,t]:row) {
+            for (std::size_t i=0;i<t.shape.get_shape_all();++i)
+                if ((i+a+br.first)%3) t.ptr()[i]=-t.ptr()[i];
+        }
+        gw.set_Gs(partner,.15,"other");
+        const char* setting=std::getenv("LIBGDLA_PERIODIC_GW_COMPACT");
+        const bool compact=setting && std::string_view(setting)=="1";
+        std::array<Input<T>,2> result;
+        bool paired=gw.try_cal_Sigmas_pair("c","w",{"g","other"},result);
+        const char* pairing=std::getenv("LIBGDLA_PERIODIC_GW_PAIR");
+        const bool expected_pair=compact && (!pairing || std::string_view(pairing)=="1");
+        if (paired!=expected_pair || gw.can_try_Sigmas_pair()!=expected_pair) bad=1;
+        if (paired) {
+            if (gw.Sigmas.size()!=previous.size()) bad=1;
+            // Reuse the paired plan with reversed signs, then switch back to
+            // the single-sign Close22 layout on exactly the same directories.
+            std::array<Input<T>,2> reversed;
+            if (!gw.try_cal_Sigmas_pair("c","w",{"other","g"},reversed)) bad=1;
+            gw.cal_Sigmas({"c","w","other"});
+            auto check=[&](const Input<T>& actual,const Input<T>& expected) {
+                if (actual.size()!=expected.size()) bad=1;
+                for (const auto& [a,row]:expected) {
+                    if (!actual.count(a) || actual.at(a).size()!=row.size()) { bad=1; continue; }
+                    for (const auto& [br,t]:row) {
+                        if (!actual.at(a).count(br) ||
+                            !((actual.at(a).at(br)-t).norm(2)<=1e-10)) bad=1;
+                    }
+                }
+            };
+            check(result[0],previous);
+            check(result[1],gw.Sigmas);
+            check(reversed[1],previous);
+            check(reversed[0],gw.Sigmas);
+            partner.erase(3);
+            gw.set_Gs(partner,.15,"other");
+            if (gw.try_cal_Sigmas_pair("c","w",{"g","other"},result)) bad=1;
+            check(result[0],previous);
+            check(result[1],gw.Sigmas);
+        }
+        gw.free_Gs("other");
         auto g=field(2);
         for (auto& row:g) for (auto& entry:row.second) {
             auto& t=entry.second;
@@ -542,7 +593,10 @@ void streaming_panel(int rank,int ranks) {
     for (int i=rank;i<cells;i+=ranks) {
         auto key=std::make_pair(0,Cell{i,0,0});
         RI::Tensor<double> coeff({1,1,1}), scalar({1,1});
-        coeff.ptr()[0]=scalar.ptr()[0]=1;
+        // Leave one large image on the original XW path, including in
+        // streamed plans. The other 256 images share WC across signs.
+        coeff.ptr()[0]=i==0 ? 32. : 1.;
+        scalar.ptr()[0]=1.;
         c[0][key]=coeff; w[0][key]=scalar; g[0][key]=scalar;
     }
     gw.set_Cs(c,0); gw.set_Ws(w,0); gw.set_Gs(g,0);
@@ -551,11 +605,31 @@ void streaming_panel(int rank,int ranks) {
     double error=0;
     for (auto& row:gw.Sigmas) for (auto& entry:row.second) {
         ++blocks;
-        error=std::max(error,std::abs(entry.second.ptr()[0]-4.*cells*cells));
+        error=std::max(error,std::abs(entry.second.ptr()[0]-4.*(cells+31)*(cells+31)));
     }
     MPI_Allreduce(MPI_IN_PLACE,&blocks,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
     if (blocks!=cells || error!=0) MPI_Abort(MPI_COMM_WORLD,5);
+    if (gw.can_try_Sigmas_pair()) {
+        // 129 and 128 X images per slice exercise both panel tails and a
+        // streamed traversal. Keep the two signs distinguishable.
+        Native other;
+        for (const auto& [k,t]:g.at(0)) {
+            RI::Tensor<double> scalar({1,1});
+            scalar.ptr()[0]=-2;
+            other[0][k]=std::move(scalar);
+        }
+        gw.set_Gs(other,0,"other");
+        std::array<Native,2> pair;
+        if (!gw.try_cal_Sigmas_pair("","",{"","other"},pair)) MPI_Abort(MPI_COMM_WORLD,6);
+        for (int i=0;i<2;++i) {
+            if (pair[i].size()!=1 || pair[i].at(0).size()!=gw.Sigmas.at(0).size())
+                MPI_Abort(MPI_COMM_WORLD,7);
+            for (const auto& [k,t]:gw.Sigmas.at(0))
+                if (pair[i].at(0).at(k).ptr()[0]!=(i ? -2. : 1.)*t.ptr()[0])
+                    MPI_Abort(MPI_COMM_WORLD,8);
+        }
+    }
     if (!rank) std::cout<<"streaming outputs="<<blocks<<" max_abs="<<error<<std::endl;
 }
 
@@ -589,6 +663,12 @@ int main(int argc,char** argv) {
             }
         }
         if (gpu && ranks==1) streaming_panel(rank,ranks);
+        // Unequal AO/aux dimensions and 21 translations exercise both panel
+        // tails, transposed complex G and the four-rank Close22 return route.
+        if (gpu && std::getenv("LIBGDLA_PERIODIC_GW_COMPACT")) {
+            verify<double>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);
+            verify<std::complex<double>>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);
+        }
         if (gpu) {
             PeriodicGW<> gw(ao,aux);
             gw.use_gpu();

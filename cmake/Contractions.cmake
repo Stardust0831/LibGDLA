@@ -169,6 +169,14 @@ if(BUILD_TESTING)
                         ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_matrix_bridge_test> ${MPIEXEC_POSTFLAGS} --gpu)
             set_tests_properties(periodic_matrix_bridge_gpu_${np} PROPERTIES
                 PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            if(GDLA_HAS_CHI0_KERNELS)
+                add_test(NAME periodic_gw_compact_gpu_${np}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                            ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --gpu)
+                set_tests_properties(periodic_gw_compact_gpu_${np} PROPERTIES
+                    PROCESSORS ${np} TIMEOUT 300
+                    ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
+            endif()
             if((gdla_test_gamma_gpu AND np EQUAL 1) OR gdla_test_gamma_multi_gpu)
                 add_test(NAME contractions_gpu_${np}
                     COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}

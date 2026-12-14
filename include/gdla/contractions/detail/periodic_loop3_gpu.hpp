@@ -54,6 +54,9 @@ struct Loop3Arena {
     };
 
     ddla::vector<T> values;
+    // Compact CWCG permutes C in place. Only C inputs use these fields.
+    int compact_layout = 0;
+    std::set<Key> direct;
     std::array<ddla::vector<T>, 3> extra_layouts;
     std::array<bool, 3> has_layout{false, false, false};
     std::map<Key, Block> blocks;
@@ -415,6 +418,7 @@ public:
                   std::size_t jobs, Input view, Output output) {
         products_impl(stage, groups.size(), jobs,
                       [&](auto&& group_fn) {
+                          // C++17 OpenMP frontends cannot capture a structured binding.
                           for (const auto& group : groups) {
                               group_fn(group.first, group.second.size(), [&](auto&& term_fn) {
                                   for (const Term* t : group.second) term_fn(t);
@@ -505,6 +509,7 @@ public:
     PeriodicLoop3Transport(gpu::Queue q, MPI_Comm comm, int rank, int ranks)
         : queue_(q), comm_(comm), rank_(rank), ranks_(ranks) {}
 
+    PeriodicCCL* ccl() const noexcept { return ccl_.get(); }
     void initialize() {
         if (ddla::ddlaGetCommunication(queue_) == ddla::DdlaCommunication::CCL)
             ccl_.reset(create_periodic_ccl(comm_));

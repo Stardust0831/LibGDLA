@@ -333,8 +333,8 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     }
 
     ChiCopyBatch copies(queue_),transposes(queue_);
-    // The right layout (aux, partner AO, AO) of the closing site, transposed
-    // on the device from its resident left panel when the site changes.
+    // The right layout (partner AO, AO, aux) makes each slice contiguous.
+    // Transpose the resident left panel only when the closing site changes.
     auto right_of=[&](const ChiSite<T>& b) {
         const std::size_t row=std::size_t(b.ao)*b.width;
         auto [target,fill]=blas_.right_slot(b.left.data(),std::size_t(b.aux)*row);
@@ -342,9 +342,10 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         const T* left=blas_.resident_left(b.left.data(),std::size_t(b.aux)*row);
         pending_=true;
         transposes.clear();
-        for (std::size_t u=0;u<std::size_t(b.aux);++u)
-            transposes.add({left+u*row,target+u*row,{std::size_t(b.width),1,1},
-                            {1,std::size_t(b.ao),1},{b.ao,b.width,1}});
+        const auto aux=std::size_t(b.aux);
+        for (std::size_t u=0;u<aux;++u)
+            transposes.add({left+u*row,target+u,{std::size_t(b.width),1,1},
+                            {aux,std::size_t(b.ao)*aux,1},{b.ao,b.width,1}});
         transposes.launch(sizeof(T));
         sync();
         return target;
@@ -456,7 +457,6 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
             const auto& b=*outputs_[first].b;
             const std::size_t scratch_per_column=std::size_t(a.aux)*(std::size_t(a.ao)+b.ao);
             const int slice=int(std::clamp(scratch_limit/scratch_per_column/4,std::size_t(1),std::size_t(128)));
-            const int stride=count({std::size_t(b.width),std::size_t(b.ao)});
             // Neighbours (J,T') of B read X_{A,J}. Both are ordered by J, so
             // the partners of this batch own one column range of B; slicing
             // from its start keeps every slice within the batch.
@@ -516,14 +516,14 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                     if (!active.empty()) {
                         pending_=true;
                         copies.launch(sizeof(T));
-                        first_.prepare(active.size()); second_.prepare(active.size(),false,true);
-                        auto* coefficient=coefficients+std::size_t(lo)*b.ao;
+                        first_.prepare(active.size()); second_.prepare(active.size());
+                        auto* coefficient=coefficients+std::size_t(lo)*b.ao*b.aux;
                         for (std::size_t j=0;j<active.size();++j) {
                             const auto i=active[j];
                             auto& out=outputs_[i];
                             auto* tmp=tmp_.data()+j*tmp_words;
                             first_.add(rows,b.ao,a.ao,left_.data()+j*left_words,direct_g.data()+g_offsets[i],tmp);
-                            second_.add(a.aux,b.aux,k,tmp,coefficient,output_.data()+out.offset,stride);
+                            second_.add(a.aux,b.aux,k,tmp,coefficient,output_.data()+out.offset);
                             out.present=true;
                         }
                         first_.launch(); second_.launch(T(1));

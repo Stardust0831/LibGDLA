@@ -8,6 +8,7 @@
 #endif
 #if DDLA_HAS_GPU
 #include "detail/periodic_loop3_gpu.hpp"
+#include "detail/periodic_resident.hpp"
 #endif
 #include "detail/periodic_matrix_bridge.hpp"
 #include <cstdint>
@@ -127,6 +128,14 @@ public:
 
     void set_parallel(MPI_Comm comm, const std::map<int, Position>& positions,
                       const std::array<Position, 3>&, Cell period) {
+        setup(comm, positions, period, false, false);
+    }
+
+private:
+    // Only PeriodicGW can select the compact executor. All solvers share
+    // typed fields, distribution, scratch planning and Matrix import/export.
+    void setup(MPI_Comm comm, const std::map<int, Position>& positions,
+               Cell period, [[maybe_unused]] bool compact, [[maybe_unused]] bool paired) {
         using namespace periodic_detail;
         int rank, ranks;
         MPI_Comm_rank(comm, &rank);
@@ -186,12 +195,17 @@ public:
         if (context) require(comm, ranks == 1 || ddla::ddlaGetCommunication(context->queue()) == ddla::DdlaCommunication::CCL,
                              "Multi-rank periodic GPU Loop3 requires a CCL-enabled LibDDLA");
         std::unique_ptr<PeriodicLoop3Device<T>> next_device;
+        std::unique_ptr<ResidentGW<T>> next_compact;
         std::unique_ptr<PeriodicLoop3Transport<T>> next_transport;
         verdict.run([&] {
             if (context) {
                 next_device = std::make_unique<PeriodicLoop3Device<T>>(context);
                 next_transport = std::make_unique<PeriodicLoop3Transport<T>>(
                     next_device->queue(), next->value, rank, ranks);
+                if (compact)
+                    next_compact = std::make_unique<ResidentGW<T>>(
+                        next_device->queue(), *next_transport, next->value, rank, ranks,
+                        period, left_[1], left_[0], panel_terms);
             }
         });
         verdict.agree();
@@ -202,6 +216,9 @@ public:
         fields_.clear();
 #if DDLA_HAS_GPU
         clear_device_cache();
+        compact_gw_ = std::move(next_compact);
+        classify_gw_c_ = compact && paired;
+        transport_.reset();
         device_ = std::move(next_device);
         transport_ = std::move(next_transport);
 #endif
@@ -214,6 +231,7 @@ public:
         last_out_col_ = nullptr;
     }
 
+public:
     void set_tensor(Link role, const Native& values, double threshold, const std::string& name = "") {
         auto shared = make_input(role, values, threshold);
         commit_fields({role}, name, std::move(shared));
@@ -499,11 +517,17 @@ private:
                 device_->upload(host, arena->values);
                 gpu::sync(device_->queue());
                 input->device = std::move(arena);
-                input->store.local.clear();
             }
 #endif
         });
         verdict.agree();
+#if DDLA_HAS_GPU
+        if (device_) {
+            if (classify_gw_c_ && role == Link::a)
+                compact_gw_->classify_coeff(*input->device, input->store, verdict);
+            input->store.local.clear();
+        }
+#endif
         return input;
     }
 
@@ -606,6 +630,7 @@ private:
         return out;
     }
     void invalidate_arena(const periodic_detail::Loop3Arena<T>* arena) {
+        if (compact_gw_) compact_gw_->discard(arena);
         halo_cache_.erase(arena);
     }
     void clear_gpu_plan() noexcept {
@@ -631,7 +656,8 @@ private:
     }
 
     void execute(const Pattern* labels, std::size_t nlabels_sz, const RoleNames& names,
-                 double fac_add, bool may_accumulate, bool download, Native* out_host) {
+                 double fac_add, bool may_accumulate, bool download, Native* out_host,
+                 [[maybe_unused]] const Input* partner = nullptr, [[maybe_unused]] Native* other_out = nullptr) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
 
@@ -777,7 +803,36 @@ private:
         const OutShape out_shape{out_row, out_col};
 
 #if DDLA_HAS_GPU
-        if (device_) {
+        // Compact GW keeps one C layout and streams X. Both signs reuse
+        // the same Loop3 directories and the same GPU input allocations.
+        const auto& gw = patterns.front();
+        const std::array<const Store*, 5> stores{&gw.a->store, &gw.w->store, &gw.g->store};
+        auto run_compact = [&] {
+            device_result_.clear();
+            auto other = compact_gw_->run({gw.a->device.get(), gw.w->device.get(), gw.g->device.get()},
+                                          verdict, partner ? partner->device.get() : nullptr);
+            auto first = compact_gw_->take_result();
+            if (download) {
+                Native result;
+                verdict.run([&] {
+                    result = download_arena(*first);
+                    if (other_out) *other_out = download_arena(*other);
+                });
+                verdict.agree();
+                out_host->swap(result);
+            }
+            device_result_.out_row = last_out_row_ = out_row;
+            device_result_.out_col = last_out_col_ = out_col;
+            device_result_.out_owner = compact_gw_->output_owners();
+            device_result_.arena = std::move(first);
+            device_result_.valid = true;
+        };
+        if (compact_gw_) {
+            if (compact_gw_->matches(stores, partner != nullptr)) {
+                run_compact();
+                return;
+            }
+        } else if (device_) {
             std::vector<const Input*> current_inputs;
             std::vector<std::uint64_t> req_ids;
             int matched = 0;
@@ -893,6 +948,9 @@ private:
                                 [&](const Term& t) {
                                     outputs.insert(t.out);
                                     interms[p.left_id].dir.at(t.input[0]) = 0;
+                                    if (gpu_requested_ && partner)
+                                        count({left_[0].at(t.input[0][0]), right_[1].at(t.out[1]),
+                                               right_[2].at(t.input[0][1])});
                                     count({right_[p.cp.axis_b].at(t.input[2][0]),
                                            left_[1 - p.cp.axis_a].at(t.input[0][0]),
                                            right_[2].at(t.input[0][1])});
@@ -1009,6 +1067,20 @@ private:
         outputs.clear();
 
 #if DDLA_HAS_GPU
+        if (compact_gw_) {
+            // A and B share C, and all four links share G. The two left
+            // closures share one X, so there are exactly three intermediates.
+            Directory left, right, h;
+            for (auto& spec : interms) {
+                if (spec.stage == Stage::LeftCG) left = std::move(spec.dir);
+                if (spec.stage == Stage::RightCG) right = std::move(spec.dir);
+                if (spec.stage == Stage::Pair11) h = std::move(spec.dir);
+            }
+            compact_gw_->plan(stores, std::move(left), std::move(right), std::move(h),
+                              std::move(out_owner), partner != nullptr, verdict);
+            run_compact();
+            return;
+        }
         if (device_) {
             std::vector<const Input*> current_inputs;
             build_gpu_plan(labels, nlabels_sz, names, patterns, interms, out_owner, out_shape, current_inputs, verdict);
@@ -2040,6 +2112,8 @@ private:
     // while the DDLA queue context in device_ is still alive.
     std::unique_ptr<periodic_detail::PeriodicLoop3Device<T>> device_;
     std::unique_ptr<periodic_detail::PeriodicLoop3Transport<T>> transport_;
+    std::unique_ptr<periodic_detail::ResidentGW<T>> compact_gw_;
+    bool classify_gw_c_ = false;
     std::map<const periodic_detail::Loop3Arena<T>*, CachedHalo> halo_cache_;
     DeviceResult device_result_;
     GpuPlan gpu_plan_;

@@ -25,11 +25,19 @@ public:
 
     void use_gpu(bool enabled = true) { engine_.use_gpu(enabled); }
 
+    void prefer_compact_gpu(bool enabled = true) {
+        if (engine_.comm_handle() != MPI_COMM_NULL)
+            throw std::logic_error("Select the periodic layout before set_parallel");
+        prefer_compact_ = enabled;
+    }
+    bool uses_compact_gpu() const { return compact_; }
+    bool can_try_Sigmas_pair() const { return paired_; }
+
     // Kept as an alias for callers that explicitly selected device residency.
     void use_device_residency(bool enabled = true) { engine_.use_device_residency(enabled); }
 
     void set_parallel(MPI_Comm comm, const std::map<int, Position>& positions,
-                      const std::array<Position, 3>& lattice, Cell period) {
+                      const std::array<Position, 3>&, Cell period) {
         using namespace periodic_detail;
         Verdict verdict(comm);
         std::vector<int> spec;
@@ -40,7 +48,22 @@ public:
             }
         });
         verdict.agree();
-        engine_.set_parallel(comm, positions, lattice, period);
+        const char* mode = engine_.using_gpu() ? std::getenv("LIBGDLA_PERIODIC_GW_COMPACT") : nullptr;
+        const bool compact = mode ? std::string_view(mode) == "1"
+                                  : engine_.using_gpu() && prefer_compact_ && GDLA_HAS_CHI0_KERNELS;
+        require(comm, !mode || compact || std::string_view(mode) == "0",
+                "LIBGDLA_PERIODIC_GW_COMPACT must be 0 or 1");
+        require(comm, !compact || GDLA_HAS_CHI0_KERNELS, "Compact GW requires device kernels");
+        const char* pair = compact ? std::getenv("LIBGDLA_PERIODIC_GW_PAIR") : nullptr;
+        const bool paired = compact && (!pair || std::string_view(pair) == "1");
+        require(comm, !pair || paired || std::string_view(pair) == "0",
+                "LIBGDLA_PERIODIC_GW_PAIR must be 0 or 1");
+        int flags = int(compact) + 2 * int(paired), root = flags;
+        MPI_Bcast(&root, 1, MPI_INT, 0, comm);
+        require(comm, flags == root, "Inconsistent periodic GW setup across ranks");
+        engine_.setup(comm, positions, period, compact, paired);
+        compact_ = compact;
+        paired_ = paired;
         Sigmas.clear();
         host_sigma_valid_ = false;
     }
@@ -77,6 +100,26 @@ public:
         }
         engine_.cal_loop3_replace(gw_patterns.data(), gw_patterns.size(), Sigmas, gw_role_names(suffix));
         host_sigma_valid_ = true;
+    }
+
+    // A declined pair does not change either output. The screened G
+    // directories have to agree so the two signs can share every route.
+    bool try_cal_Sigmas_pair(const std::string& c, const std::string& w,
+                             const std::array<std::string, 2>& names, std::array<Native, 2>& out) {
+        if (!paired_) return false;
+        auto roles = gw_role_names(c, w, names[0]);
+        const auto* first = engine_.find_input(Link::a1b1, roles);
+        auto other = roles;
+        other[PeriodicLoop3<T>::link_index(Link::a1b1)] = names[1];
+        const auto* second = engine_.find_input(Link::a1b1, other);
+        int ok = first && second && !first->store.owner.empty() && first->store.owner == second->store.owner;
+        MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, engine_.comm_handle());
+        if (!ok) return false;
+        std::array<Native, 2> staged;
+        engine_.execute(gw_patterns.data(), gw_patterns.size(), roles, 1.0, false, true,
+                        &staged[0], second, &staged[1]);
+        out.swap(staged);
+        return true;
     }
 
     void cal_Sigmas(Matrix<T>& out, const std::array<std::string, 3>& suffix = {"", "", ""},
@@ -147,19 +190,24 @@ private:
     };
 
     static RoleNames gw_role_names(const std::array<std::string, 3>& suffix) noexcept {
+        return gw_role_names(suffix[0], suffix[1], suffix[2]);
+    }
+
+    static RoleNames gw_role_names(std::string_view c, std::string_view w, std::string_view g) noexcept {
         RoleNames names{};
-        names[PeriodicLoop3<T>::link_index(Link::a)] = suffix[0];
-        names[PeriodicLoop3<T>::link_index(Link::b)] = suffix[0];
-        names[PeriodicLoop3<T>::link_index(Link::a0b0)] = suffix[1];
-        names[PeriodicLoop3<T>::link_index(Link::a1b1)] = suffix[2];
-        names[PeriodicLoop3<T>::link_index(Link::a1b2)] = suffix[2];
-        names[PeriodicLoop3<T>::link_index(Link::a2b1)] = suffix[2];
-        names[PeriodicLoop3<T>::link_index(Link::a2b2)] = suffix[2];
+        names[PeriodicLoop3<T>::link_index(Link::a)] = c;
+        names[PeriodicLoop3<T>::link_index(Link::b)] = c;
+        names[PeriodicLoop3<T>::link_index(Link::a0b0)] = w;
+        names[PeriodicLoop3<T>::link_index(Link::a1b1)] = g;
+        names[PeriodicLoop3<T>::link_index(Link::a1b2)] = g;
+        names[PeriodicLoop3<T>::link_index(Link::a2b1)] = g;
+        names[PeriodicLoop3<T>::link_index(Link::a2b2)] = g;
         return names;
     }
 
     Basis ao_, aux_;
     PeriodicLoop3<T> engine_;
+    bool prefer_compact_ = false, compact_ = false, paired_ = false;
     bool host_sigma_valid_ = false;
 };
 
