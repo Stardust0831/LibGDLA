@@ -1,0 +1,2238 @@
+// Spatial / sparsity-graph super-atom cluster-blocked GPU contraction engine.
+// Included inside namespace gdla::contractions::detail::Pair2D in atom_pair_gpu.cpp.
+
+namespace superatom_gpu {
+
+inline int safe_int(size_t v, const char *what) {
+    if (v > static_cast<size_t>(std::numeric_limits<int>::max()))
+        throw std::length_error(std::string("Super-atom GPU dimension overflow: ") + what);
+    return static_cast<int>(v);
+}
+
+inline unsigned int grid1d(size_t count, unsigned int threads = 256) {
+    if (count == 0) return 0;
+    const size_t blocks = (count + threads - 1) / threads;
+    return static_cast<unsigned int>(std::min<size_t>(blocks, 65535u));
+}
+
+// ---------- GPU Kernels ----------
+
+__global__ void sa_copy_col_slice(const double *src, size_t rows, size_t src_cols,
+                                  size_t col_off, size_t width, double *dst) {
+    const size_t total = rows * width;
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        const size_t r = idx / width;
+        const size_t c = idx % width;
+        dst[idx] = src[r * src_cols + col_off + c];
+    }
+}
+
+__global__ void sa_pack_blocks_vert(const double *base, const size_t *src_offs,
+                                    const size_t *dst_offs, const size_t *words,
+                                    size_t nblocks, double *dst) {
+    for (size_t b = blockIdx.y; b < nblocks; b += gridDim.y) {
+        const size_t w = words[b];
+        const double *s = base + src_offs[b];
+        double *d = dst + dst_offs[b];
+        for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < w;
+             i += size_t(gridDim.x) * blockDim.x) {
+            d[i] = s[i];
+        }
+    }
+}
+
+__global__ void sa_pack_blocks_horiz(const double *base, const size_t *src_offs,
+                                     const size_t *dst_col_offs, const size_t *col_widths,
+                                     size_t nblocks, size_t nrows, size_t total_cols, double *dst) {
+    for (size_t b = blockIdx.y; b < nblocks; b += gridDim.y) {
+        const size_t w = col_widths[b];
+        const size_t total = nrows * w;
+        const double *s = base + src_offs[b];
+        const size_t col0 = dst_col_offs[b];
+        for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+             idx += size_t(gridDim.x) * blockDim.x) {
+            const size_t r = idx / w;
+            const size_t c = idx % w;
+            dst[r * total_cols + col0 + c] = s[idx];
+        }
+    }
+}
+
+__global__ void sa_scatter_add_row_blocks(const double *src, double *dst,
+                                          const size_t *src_row_offs, const size_t *dst_row_offs,
+                                          const size_t *row_counts, size_t nblocks, size_t ncols) {
+    for (size_t b = blockIdx.y; b < nblocks; b += gridDim.y) {
+        const size_t nr = row_counts[b];
+        const size_t total = nr * ncols;
+        const size_t s0 = src_row_offs[b] * ncols;
+        const size_t d0 = dst_row_offs[b] * ncols;
+        for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+             idx += size_t(gridDim.x) * blockDim.x) {
+            dst[d0 + idx] += src[s0 + idx];
+        }
+    }
+}
+
+__global__ void sa_scatter_add_col_blocks(const double *src, double *dst,
+                                          const size_t *src_col_offs, const size_t *dst_col_offs,
+                                          const size_t *col_counts, size_t nblocks,
+                                          size_t nrows, size_t src_ncols, size_t dst_ncols) {
+    for (size_t b = blockIdx.y; b < nblocks; b += gridDim.y) {
+        const size_t w = col_counts[b];
+        const size_t total = nrows * w;
+        const size_t sc0 = src_col_offs[b];
+        const size_t dc0 = dst_col_offs[b];
+        for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+             idx += size_t(gridDim.x) * blockDim.x) {
+            const size_t r = idx / w;
+            const size_t c = idx % w;
+            dst[r * dst_ncols + dc0 + c] += src[r * src_ncols + sc0 + c];
+        }
+    }
+}
+
+// Gather arbitrary columns from (nrows, src_cols) -> (nrows, dst_cols).
+__global__ void sa_gather_cols(const double *src, size_t nrows, size_t src_cols,
+                               const size_t *col_idx, size_t dst_cols, double *dst) {
+    const size_t total = nrows * dst_cols;
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        const size_t r = idx / dst_cols;
+        const size_t c = idx % dst_cols;
+        dst[idx] = src[r * src_cols + col_idx[c]];
+    }
+}
+
+// Compact + transpose C_rev[c, kappa](v_c, s_c, A_k) -> C_comp_T(s_c * A_act, v_c).
+__global__ void sa_compact_c_rev_trans(const double *src, const int *q_map,
+                                       size_t v_c, size_t s_c, size_t A_k, size_t A_act,
+                                       double *dst) {
+    const size_t total = s_c * A_act * v_c;
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        const size_t nu = idx % v_c;
+        const size_t sq = idx / v_c;
+        const size_t q_act = sq % A_act;
+        const size_t s = sq / A_act;
+        const int q_src = q_map[q_act];
+        dst[idx] = src[(nu * s_c + s) * A_k + static_cast<size_t>(q_src)];
+    }
+}
+
+// Compact C_rev[c, kappa](v_c, s_c, A_k) -> C_comp(v_c, s_c * A_act) (q_act inner).
+__global__ void sa_compact_c_rev_notrans(const double *src, const int *q_map,
+                                         size_t v_c, size_t s_c, size_t A_k, size_t A_act,
+                                         double *dst) {
+    const size_t total = v_c * s_c * A_act;
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        const size_t q_act = idx % A_act;
+        const size_t vs = idx / A_act;
+        const int q_src = q_map[q_act];
+        dst[idx] = src[vs * A_k + static_cast<size_t>(q_src)];
+    }
+}
+
+// Zero-permute, zero-fill-in Step D-a for chi0_direct:
+//   T_c[(u_rel * s_c + s) * A_act + q_act] = sum_{p} X_panel[(r_fused + mu*p_r + p)*A_k + q_map[q_act]] * gp[(r_ao + p)*A_C + c_ao_off + s]
+// Launch with blockDim=(64, 4), gridDim=(n_q_tiles * n_s_tiles, min(n_r_chunk * max_u_blocks, 65535)).
+__global__ void sa_chi0_direct_step_a(const double *X_panel, const double *gp, double *T_c,
+                                      const size_t *row_fused_off, const size_t *row_ao_off,
+                                      const size_t *row_aux_off, const int *row_aux, const int *row_ao,
+                                      size_t r_beg, size_t n_r_chunk, size_t u_off, size_t max_u_blocks,
+                                      size_t A_k, size_t A_C, size_t c_ao_off, size_t s_c,
+                                      const int *q_map, size_t A_act, size_t n_q_tiles) {
+    const size_t tx = threadIdx.x;
+    const size_t ty = threadIdx.y;
+    const size_t tid = ty * 64 + tx;
+    const size_t q_tile = blockIdx.x % n_q_tiles;
+    const size_t s_tile = blockIdx.x / n_q_tiles;
+    const size_t q_act = q_tile * 64 + tx;
+    const int q_src = (q_act < A_act) ? q_map[q_act] : -1;
+    const size_t s_base = s_tile * 16;
+    const size_t s_cnt = (s_base + 16 <= s_c) ? 16 : (s_c - s_base);
+
+    __shared__ double smem_G[32][16];
+    const size_t total_y = n_r_chunk * max_u_blocks;
+
+    for (size_t by = blockIdx.y; by < total_y; by += gridDim.y) {
+        const size_t r = r_beg + by / max_u_blocks;
+        const size_t mb = by % max_u_blocks;
+        const size_t u_r = static_cast<size_t>(row_aux[r]);
+        const size_t mu_start = mb * 16;
+        if (mu_start >= u_r) continue;
+        const size_t mu_end = (mu_start + 16 < u_r) ? (mu_start + 16) : u_r;
+        const size_t p_r = static_cast<size_t>(row_ao[r]);
+        const size_t r_fused = row_fused_off[r];
+        const size_t r_ao = row_ao_off[r];
+        const size_t u_rel_base = row_aux_off[r] - u_off;
+
+        for (size_t p_base = 0; p_base < p_r; p_base += 32) {
+            const size_t p_cnt = (p_base + 32 <= p_r) ? 32 : (p_r - p_base);
+            const size_t g_elems = p_cnt * s_cnt;
+            for (size_t idx = tid; idx < g_elems; idx += 256) {
+                const size_t dp = idx / s_cnt;
+                const size_t ds = idx % s_cnt;
+                smem_G[dp][ds] = gp[(r_ao + p_base + dp) * A_C + c_ao_off + s_base + ds];
+            }
+            __syncthreads();
+
+            if (q_src >= 0) {
+                const size_t q_src_u = static_cast<size_t>(q_src);
+                for (size_t mu = mu_start + ty; mu < mu_end; mu += 4) {
+                    double acc[16];
+                    for (size_t ds = 0; ds < s_cnt; ++ds) acc[ds] = 0.0;
+                    const double *x_ptr = X_panel + (r_fused + mu * p_r + p_base) * A_k + q_src_u;
+                    for (size_t dp = 0; dp < p_cnt; ++dp) {
+                        const double xv = x_ptr[dp * A_k];
+                        for (size_t ds = 0; ds < s_cnt; ++ds) {
+                            acc[ds] += xv * smem_G[dp][ds];
+                        }
+                    }
+                    double *t_ptr = T_c + ((u_rel_base + mu) * s_c + s_base) * A_act + q_act;
+                    if (p_base == 0) {
+                        for (size_t ds = 0; ds < s_cnt; ++ds) t_ptr[ds * A_act] = acc[ds];
+                    } else {
+                        for (size_t ds = 0; ds < s_cnt; ++ds) t_ptr[ds * A_act] += acc[ds];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Deterministic split-K LDS-tiled Step 22-b reduction (shares WC reads when NG == 2):
+//   partial_g[(ks * A_chunk + r_ao_rel + p) * s_c + s] =
+//     sum_{mu in split(ks), q_act} X_g[r, kappa](mu, p, q_map[q_act]) * WC_c(u_rel_base + mu, s, q_act)
+// Launch with blockDim=(16, 16), gridDim=(max_p_tiles * n_s_tiles, min(n_r_chunk * splitK, 65535)).
+template <int NG>
+__global__ void sa_term22_reduce_x_wc(const double *X0, const double *X1, const double *WC,
+                                      double *partial0, double *partial1,
+                                      const size_t *row_fused_off, const size_t *row_ao_off,
+                                      const size_t *row_aux_off, const int *row_aux, const int *row_ao,
+                                      size_t r_beg, size_t n_r_chunk, size_t u_off, size_t a_off, size_t A_chunk,
+                                      size_t A_k, size_t s_c, const int *q_map, size_t A_act,
+                                      size_t n_s_tiles, size_t splitK) {
+    const size_t tx = threadIdx.x;
+    const size_t ty = threadIdx.y;
+    const size_t s_tile = blockIdx.x % n_s_tiles;
+    const size_t p_tile = blockIdx.x / n_s_tiles;
+    const size_t p_base = p_tile * 16;
+    const size_t s_base = s_tile * 16;
+
+    __shared__ double smem_X0[16][17];
+    __shared__ double smem_X1[NG == 2 ? 16 : 1][17];
+    __shared__ double smem_WC[16][17];
+    __shared__ int smem_q[16];
+
+    const size_t total_y = n_r_chunk * splitK;
+    for (size_t by = blockIdx.y; by < total_y; by += gridDim.y) {
+        const size_t r = r_beg + by / splitK;
+        const size_t ks = by % splitK;
+        const size_t p_r = static_cast<size_t>(row_ao[r]);
+        if (p_base >= p_r) continue;
+        const size_t u_r = static_cast<size_t>(row_aux[r]);
+        const size_t mu_beg = (u_r * ks) / splitK;
+        const size_t mu_end = (u_r * (ks + 1)) / splitK;
+        const size_t r_fused = row_fused_off[r];
+        const size_t r_ao_rel = row_ao_off[r] - a_off;
+        const size_t u_rel_base = row_aux_off[r] - u_off;
+
+        double acc0 = 0.0;
+        double acc1 = 0.0;
+
+        for (size_t q_blk = 0; q_blk < A_act; q_blk += 16) {
+            if (ty == 0) {
+                smem_q[tx] = (q_blk + tx < A_act) ? q_map[q_blk + tx] : -1;
+            }
+            __syncthreads();
+            const int q_src = smem_q[tx];
+            const bool valid_p = (p_base + ty < p_r) && (q_src >= 0);
+            const bool valid_s = (s_base + ty < s_c) && (q_blk + tx < A_act);
+
+            for (size_t mu = mu_beg; mu < mu_end; ++mu) {
+                if (valid_p) {
+                    const size_t x_idx = (r_fused + mu * p_r + p_base + ty) * A_k + static_cast<size_t>(q_src);
+                    smem_X0[ty][tx] = X0[x_idx];
+                    if (NG == 2) smem_X1[ty][tx] = X1[x_idx];
+                } else {
+                    smem_X0[ty][tx] = 0.0;
+                    if (NG == 2) smem_X1[ty][tx] = 0.0;
+                }
+                smem_WC[ty][tx] = valid_s
+                    ? WC[((u_rel_base + mu) * s_c + s_base + ty) * A_act + q_blk + tx]
+                    : 0.0;
+                __syncthreads();
+                #pragma unroll
+                for (int dq = 0; dq < 16; ++dq) {
+                    const double wv = smem_WC[tx][dq];
+                    acc0 += smem_X0[ty][dq] * wv;
+                    if (NG == 2) acc1 += smem_X1[ty][dq] * wv;
+                }
+                __syncthreads();
+            }
+        }
+
+        if (p_base + ty < p_r && s_base + tx < s_c) {
+            const size_t pout = (ks * A_chunk + r_ao_rel + p_base + ty) * s_c + s_base + tx;
+            partial0[pout] = acc0;
+            if (NG == 2) partial1[pout] = acc1;
+        }
+    }
+}
+
+template <int NG>
+__global__ void sa_term22_sum_partial(const double *partial0, const double *partial1,
+                                      double *Sigma0, double *Sigma1,
+                                      size_t a_off, size_t A_chunk, size_t c_ao_off,
+                                      size_t s_c, size_t A_C, size_t splitK) {
+    const size_t total = A_chunk * s_c;
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += size_t(gridDim.x) * blockDim.x) {
+        double s0 = 0.0, s1 = 0.0;
+        for (size_t ks = 0; ks < splitK; ++ks) {
+            s0 += partial0[ks * total + idx];
+            if (NG == 2) s1 += partial1[ks * total + idx];
+        }
+        const size_t p_rel = idx / s_c;
+        const size_t s = idx % s_c;
+        const size_t dst_idx = (a_off + p_rel) * A_C + c_ao_off + s;
+        Sigma0[dst_idx] += s0;
+        if (NG == 2) Sigma1[dst_idx] += s1;
+    }
+}
+
+// Zero-permute, coalesced Step 11-b for CWCG LeftPartner (shares Z_a reads when NG == 2):
+//   H_g[i_dst_rows[i_rel], c_fused + nu * s_c + s] += sum_{p=0}^{p_a-1} Z_a[(p*A_ichunk + i_rel)*U_C + c_aux + nu] * G_{g,a}[p*A_C + c_ao + s]
+// Launch with blockDim=(16, 8), gridDim=(n_i_tiles * max_s_tiles, min(n_c_all * max_nu_tiles, 65535)).
+template <int NG>
+__global__ void sa_left_partner_fused_zg_to_h(const double *Z_a, const double *Ga0, const double *Ga1,
+                                              double *H0, double *H1, const size_t *i_dst_rows,
+                                              const size_t *col_aux_off, const size_t *col_ao_off,
+                                              const size_t *col_fused_off, const int *col_aux, const int *col_ao,
+                                              size_t n_c_all, size_t p_a, size_t A_ichunk,
+                                              size_t U_C, size_t A_C, size_t F_C,
+                                              size_t n_i_tiles, size_t max_nu_tiles) {
+    const size_t tx = threadIdx.x;
+    const size_t ty = threadIdx.y;
+    const size_t tid = ty * 16 + tx;
+    const size_t i_tile = blockIdx.x % n_i_tiles;
+    const size_t s_tile = blockIdx.x / n_i_tiles;
+    const size_t i_base = i_tile * 8;
+    const size_t s_base = s_tile * 16;
+
+    __shared__ double smem_G0[32][16];
+    __shared__ double smem_G1[NG == 2 ? 32 : 1][16];
+    __shared__ double smem_out[4][16][17];
+    __shared__ size_t smem_dst_row[8];
+
+    if (tid < 8) {
+        smem_dst_row[tid] = (i_base + tid < A_ichunk) ? i_dst_rows[i_base + tid] : 0;
+    }
+    __syncthreads();
+
+    const size_t total_y = n_c_all * max_nu_tiles;
+    const size_t z_stride = A_ichunk * U_C;
+
+    for (size_t by = blockIdx.y; by < total_y; by += gridDim.y) {
+        const size_t c = by / max_nu_tiles;
+        const size_t nu_tile = by % max_nu_tiles;
+        const size_t v_c = static_cast<size_t>(col_aux[c]);
+        const size_t s_c = static_cast<size_t>(col_ao[c]);
+        const size_t nu_base = nu_tile * 16;
+        if (nu_base >= v_c || s_base >= s_c) continue;
+        const size_t nu_cnt = (nu_base + 16 <= v_c) ? 16 : (v_c - nu_base);
+        const size_t s_cnt = (s_base + 16 <= s_c) ? 16 : (s_c - s_base);
+        const size_t c_aux = col_aux_off[c];
+        const size_t c_ao = col_ao_off[c];
+        const size_t c_fused = col_fused_off[c];
+
+        double acc0[16];
+        double acc1[16];
+        for (size_t ds = 0; ds < s_cnt; ++ds) {
+            acc0[ds] = 0.0;
+            if (NG == 2) acc1[ds] = 0.0;
+        }
+
+        const size_t i_rel = i_base + ty;
+        const size_t nu = nu_base + tx;
+        const bool active = (i_rel < A_ichunk) && (tx < nu_cnt);
+
+        for (size_t p_base = 0; p_base < p_a; p_base += 32) {
+            const size_t p_cnt = (p_base + 32 <= p_a) ? 32 : (p_a - p_base);
+            const size_t g_elems = p_cnt * s_cnt;
+            for (size_t idx = tid; idx < g_elems; idx += 128) {
+                const size_t dp = idx / s_cnt;
+                const size_t ds = idx % s_cnt;
+                const size_t g_idx = (p_base + dp) * A_C + c_ao + s_base + ds;
+                smem_G0[dp][ds] = Ga0[g_idx];
+                if (NG == 2) smem_G1[dp][ds] = Ga1[g_idx];
+            }
+            __syncthreads();
+
+            if (active) {
+                const double *z_base = Z_a + (p_base * A_ichunk + i_rel) * U_C + c_aux + nu;
+                for (size_t dp = 0; dp < p_cnt; ++dp) {
+                    const double zv = z_base[dp * z_stride];
+                    for (size_t ds = 0; ds < s_cnt; ++ds) {
+                        acc0[ds] += zv * smem_G0[dp][ds];
+                        if (NG == 2) acc1[ds] += zv * smem_G1[dp][ds];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        const size_t total_out = nu_cnt * s_cnt;
+        // Coalesced RMW into H0
+        for (size_t half = 0; half < 2; ++half) {
+            const size_t h_i0 = i_base + half * 4;
+            if (h_i0 >= A_ichunk) break;
+            const size_t rows_in_half = (h_i0 + 4 <= A_ichunk) ? 4 : (A_ichunk - h_i0);
+            if (ty >= half * 4 && ty < half * 4 + rows_in_half && tx < nu_cnt) {
+                const size_t r_loc = ty - half * 4;
+                for (size_t ds = 0; ds < s_cnt; ++ds) smem_out[r_loc][tx][ds] = acc0[ds];
+            }
+            __syncthreads();
+            for (size_t r_loc = 0; r_loc < rows_in_half; ++r_loc) {
+                const size_t dst_row = smem_dst_row[half * 4 + r_loc];
+                double *h_row = H0 + dst_row * F_C + c_fused;
+                for (size_t idx = tid; idx < total_out; idx += 128) {
+                    const size_t dnu = idx / s_cnt;
+                    const size_t ds = idx % s_cnt;
+                    h_row[(nu_base + dnu) * s_c + s_base + ds] += smem_out[r_loc][dnu][ds];
+                }
+            }
+            __syncthreads();
+        }
+        // Coalesced RMW into H1 when NG == 2
+        if (NG == 2) {
+            for (size_t half = 0; half < 2; ++half) {
+                const size_t h_i0 = i_base + half * 4;
+                if (h_i0 >= A_ichunk) break;
+                const size_t rows_in_half = (h_i0 + 4 <= A_ichunk) ? 4 : (A_ichunk - h_i0);
+                if (ty >= half * 4 && ty < half * 4 + rows_in_half && tx < nu_cnt) {
+                    const size_t r_loc = ty - half * 4;
+                    for (size_t ds = 0; ds < s_cnt; ++ds) smem_out[r_loc][tx][ds] = acc1[ds];
+                }
+                __syncthreads();
+                for (size_t r_loc = 0; r_loc < rows_in_half; ++r_loc) {
+                    const size_t dst_row = smem_dst_row[half * 4 + r_loc];
+                    double *h_row = H1 + dst_row * F_C + c_fused;
+                    for (size_t idx = tid; idx < total_out; idx += 128) {
+                        const size_t dnu = idx / s_cnt;
+                        const size_t ds = idx % s_cnt;
+                        h_row[(nu_base + dnu) * s_c + s_base + ds] += smem_out[r_loc][dnu][ds];
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+
+struct TileDesc {
+    size_t tile_off;
+    size_t off0;
+    size_t off1;
+    int d0;
+    int d1;
+    int d2;
+};
+
+// X(F_R, A_C) -> x_tiles[t] of shape (u_r, p_r, s_c)
+__global__ void sa_pack_x_tiles(const double *X, size_t A_C, const TileDesc *descs,
+                                size_t ntiles, double *out) {
+    for (size_t t = blockIdx.y; t < ntiles; t += gridDim.y) {
+        const TileDesc d = descs[t];
+        const size_t u = d.d0, p = d.d1, s = d.d2;
+        const size_t total = u * p * s;
+        for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+             idx += size_t(gridDim.x) * blockDim.x) {
+            const size_t si = idx % s;
+            const size_t up = idx / s;
+            out[d.tile_off + idx] = X[(d.off0 + up) * A_C + d.off1 + si];
+        }
+    }
+}
+
+// tmp[t]: (v_c, p_r, s_c) -> H(A_R, H_cols) at (r_ao_off + p, c_fused_off + nu * s_c + s)
+__global__ void sa_scatter_right_partner_h(const double *tmp, const TileDesc *descs,
+                                           size_t ntiles, double *H, size_t H_cols, int add_mode) {
+    for (size_t t = blockIdx.y; t < ntiles; t += gridDim.y) {
+        const TileDesc d = descs[t];
+        const size_t v = d.d0, p = d.d1, s = d.d2;
+        const size_t total = v * p * s;
+        for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+             idx += size_t(gridDim.x) * blockDim.x) {
+            const size_t si = idx % s;
+            const size_t vp = idx / s;
+            const size_t pi = vp % p;
+            const size_t nu = vp / p;
+            const double val = tmp[d.tile_off + idx];
+            double &dst = H[(d.off0 + pi) * H_cols + d.off1 + nu * s + si];
+            if (add_mode) dst += val;
+            else dst = val;
+        }
+    }
+}
+
+// Y(F_C_chunk, A_R) -> y_tiles[t]:
+//   transpose_sp == 0: (v_c, s_c, p_r)  [for weight_y]
+//   transpose_sp == 1: (v_c, p_r, s_c)  [for chi0_cross]
+__global__ void sa_pack_y_tiles(const double *Y, size_t A_R, const TileDesc *descs,
+                                size_t ntiles, double *out, int transpose_sp) {
+    for (size_t t = blockIdx.y; t < ntiles; t += gridDim.y) {
+        const TileDesc d = descs[t];
+        const size_t v = d.d0, p = d.d1, s = d.d2;
+        const size_t total = v * p * s;
+        for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+             idx += size_t(gridDim.x) * blockDim.x) {
+            if (!transpose_sp) {
+                const size_t pi = idx % p;
+                const size_t vs = idx / p;
+                out[d.tile_off + idx] = Y[(d.off1 + vs) * A_R + d.off0 + pi];
+            } else {
+                const size_t si = idx % s;
+                const size_t vp = idx / s;
+                const size_t pi = vp % p;
+                const size_t nu = vp / p;
+                out[d.tile_off + idx] = Y[(d.off1 + nu * s + si) * A_R + d.off0 + pi];
+            }
+        }
+    }
+}
+
+// tmp[t]: (u_r, s_c, p_r) -> T_panel(F_kappa, A_C) at (r_fused_rel + mu * p_r + p, c_ao_off + s)
+__global__ void sa_scatter_weight_y_t(const double *tmp, const TileDesc *descs,
+                                      size_t ntiles, double *T_panel, size_t A_C) {
+    for (size_t t = blockIdx.y; t < ntiles; t += gridDim.y) {
+        const TileDesc d = descs[t];
+        const size_t u = d.d0, p = d.d1, s = d.d2;
+        const size_t total = u * p * s;
+        for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+             idx += size_t(gridDim.x) * blockDim.x) {
+            const size_t pi = idx % p;
+            const size_t us = idx / p;
+            const size_t si = us % s;
+            const size_t mu = us / s;
+            T_panel[(d.off0 + mu * p + pi) * A_C + d.off1 + si] = tmp[d.tile_off + idx];
+        }
+    }
+}
+
+// ---------- BLAS Helpers ----------
+
+inline void rm_gemm(gpu::BlasHandle handle, bool ta, bool tb,
+                    size_t m, size_t n, size_t k,
+                    double alpha, const double *A, size_t lda,
+                    const double *B, size_t ldb,
+                    double beta, double *C, size_t ldc) {
+    if (m == 0 || n == 0) return;
+    if (k == 0) {
+        if (beta == 0.0 && ldc == n) {
+            check(GPU_RUNTIME(Memset)(C, 0, m * n * sizeof(double)));
+        }
+        return;
+    }
+    const auto op_a = ta ? gpu::transpose : gpu::no_transpose;
+    const auto op_b = tb ? gpu::transpose : gpu::no_transpose;
+    blas(GPU_BLAS(Dgemm)(handle, op_b, op_a,
+                         safe_int(n, "gemm n"), safe_int(m, "gemm m"), safe_int(k, "gemm k"),
+                         &alpha, B, safe_int(ldb, "gemm ldb"),
+                         A, safe_int(lda, "gemm lda"),
+                         &beta, C, safe_int(ldc, "gemm ldc")));
+}
+
+struct BatchedGemmOp {
+    const double *A;
+    const double *B;
+    double *C;
+};
+
+class BatchedGemmQueue {
+    using Key = std::array<int, 9>; // ta, tb, m, n, k, lda, ldb, ldc, beta_one
+    std::map<Key, std::vector<BatchedGemmOp>> groups_;
+    Buffer<const double *> ptr_buf_;
+    std::vector<const double *> host_ptrs_;
+
+  public:
+    void push(bool ta, bool tb, size_t m, size_t n, size_t k,
+              const double *A, size_t lda, const double *B, size_t ldb,
+              double *C, size_t ldc, bool beta_one) {
+        if (m == 0 || n == 0 || k == 0) return;
+        const Key key{int(ta), int(tb),
+                      safe_int(m, "bg m"), safe_int(n, "bg n"), safe_int(k, "bg k"),
+                      safe_int(lda, "bg lda"), safe_int(ldb, "bg ldb"), safe_int(ldc, "bg ldc"),
+                      int(beta_one)};
+        groups_[key].push_back({A, B, C});
+    }
+
+    void flush(gpu::BlasHandle handle) {
+        if (groups_.empty()) return;
+        size_t total_ptrs = 0;
+        for (const auto &kv : groups_) {
+            if (kv.second.size() > 1) total_ptrs += kv.second.size() * 3;
+        }
+        host_ptrs_.clear();
+        host_ptrs_.reserve(total_ptrs);
+        std::vector<size_t> group_offsets;
+        group_offsets.reserve(groups_.size());
+        for (const auto &kv : groups_) {
+            const auto &ops = kv.second;
+            group_offsets.push_back(host_ptrs_.size());
+            if (ops.size() > 1) {
+                for (const auto &op : ops) host_ptrs_.push_back(op.A);
+                for (const auto &op : ops) host_ptrs_.push_back(op.B);
+                for (const auto &op : ops) host_ptrs_.push_back(op.C);
+            }
+        }
+        if (!host_ptrs_.empty()) ptr_buf_.upload(host_ptrs_);
+        const double **dev_base = ptr_buf_.ptr();
+
+        size_t gidx = 0;
+        for (const auto &kv : groups_) {
+            const Key &s = kv.first;
+            const auto &ops = kv.second;
+            const bool ta = s[0] != 0, tb = s[1] != 0;
+            const int m = s[2], n = s[3], k = s[4];
+            const int lda = s[5], ldb = s[6], ldc = s[7];
+            const double one = 1.0, beta = s[8] ? 1.0 : 0.0;
+            if (ops.size() == 1) {
+                rm_gemm(handle, ta, tb, m, n, k, one, ops[0].A, lda, ops[0].B, ldb, beta, ops[0].C, ldc);
+            } else {
+                const size_t cnt = ops.size();
+                const double **ap = dev_base + group_offsets[gidx];
+                const double **bp = ap + cnt;
+                double **cp = const_cast<double **>(bp + cnt);
+                blas(GPU_BLAS(DgemmBatched)(handle,
+                                            tb ? gpu::transpose : gpu::no_transpose,
+                                            ta ? gpu::transpose : gpu::no_transpose,
+                                            n, m, k, &one, bp, ldb, ap, lda, &beta, cp, ldc,
+                                            safe_int(cnt, "bg count")));
+            }
+            ++gidx;
+        }
+        groups_.clear();
+    }
+};
+
+// ---------- MPI Redistribution ----------
+
+template <class OwnerFn>
+Map exchange_map_by_owner(const Grid &grid, const Map &src, OwnerFn owner_of) {
+    if (grid.size() == 1) return src;
+    const int nprocs = grid.size();
+    std::vector<std::vector<int>> s_meta(nprocs);
+    std::vector<std::vector<double>> s_vals(nprocs);
+
+    for (const auto &kv : src) {
+        const auto &t = kv.second;
+        if (t.empty()) continue;
+        const int dst = owner_of(kv.first.first, kv.first.second);
+        auto &m = s_meta[dst];
+        m.push_back(kv.first.first);
+        m.push_back(kv.first.second);
+        const int nd = static_cast<int>(t.shape.size());
+        m.push_back(nd);
+        for (int d = 0; d < 3; ++d) m.push_back(d < nd ? static_cast<int>(t.shape[d]) : 0);
+        const size_t words = t.shape.get_shape_all();
+        auto &v = s_vals[dst];
+        v.insert(v.end(), t.ptr(), t.ptr() + words);
+    }
+
+    std::vector<int> sc_meta(nprocs, 0), rc_meta(nprocs, 0);
+    std::vector<int> sc_vals(nprocs, 0), rc_vals(nprocs, 0);
+    for (int p = 0; p < nprocs; ++p) {
+        sc_meta[p] = safe_int(s_meta[p].size(), "mpi meta send");
+        sc_vals[p] = safe_int(s_vals[p].size(), "mpi val send");
+    }
+    MPI_Alltoall(sc_meta.data(), 1, MPI_INT, rc_meta.data(), 1, MPI_INT, grid.comm());
+    MPI_Alltoall(sc_vals.data(), 1, MPI_INT, rc_vals.data(), 1, MPI_INT, grid.comm());
+
+    std::vector<int> sd_meta(nprocs, 0), rd_meta(nprocs, 0);
+    std::vector<int> sd_vals(nprocs, 0), rd_vals(nprocs, 0);
+    size_t tot_sm = 0, tot_rm = 0, tot_sv = 0, tot_rv = 0;
+    for (int p = 0; p < nprocs; ++p) {
+        sd_meta[p] = safe_int(tot_sm, "sd_meta");
+        rd_meta[p] = safe_int(tot_rm, "rd_meta");
+        sd_vals[p] = safe_int(tot_sv, "sd_vals");
+        rd_vals[p] = safe_int(tot_rv, "rd_vals");
+        tot_sm += sc_meta[p];
+        tot_rm += rc_meta[p];
+        tot_sv += sc_vals[p];
+        tot_rv += rc_vals[p];
+    }
+
+    std::vector<int> flat_sm(tot_sm), flat_rm(tot_rm);
+    std::vector<double> flat_sv(tot_sv), flat_rv(tot_rv);
+    for (int p = 0; p < nprocs; ++p) {
+        if (sc_meta[p]) std::copy(s_meta[p].begin(), s_meta[p].end(), flat_sm.begin() + sd_meta[p]);
+        if (sc_vals[p]) std::copy(s_vals[p].begin(), s_vals[p].end(), flat_sv.begin() + sd_vals[p]);
+    }
+    MPI_Alltoallv(flat_sm.data(), sc_meta.data(), sd_meta.data(), MPI_INT,
+                  flat_rm.data(), rc_meta.data(), rd_meta.data(), MPI_INT, grid.comm());
+    MPI_Alltoallv(flat_sv.data(), sc_vals.data(), sd_vals.data(), MPI_DOUBLE,
+                  flat_rv.data(), rc_vals.data(), rd_vals.data(), MPI_DOUBLE, grid.comm());
+
+    Map out;
+    size_t vpos = 0;
+    for (size_t mpos = 0; mpos < flat_rm.size(); mpos += 6) {
+        const int a = flat_rm[mpos + 0];
+        const int b = flat_rm[mpos + 1];
+        const int nd = flat_rm[mpos + 2];
+        const Shape_Vector shape = (nd == 3)
+            ? Shape_Vector{static_cast<size_t>(flat_rm[mpos + 3]),
+                           static_cast<size_t>(flat_rm[mpos + 4]),
+                           static_cast<size_t>(flat_rm[mpos + 5])}
+            : Shape_Vector{static_cast<size_t>(flat_rm[mpos + 3]),
+                           static_cast<size_t>(flat_rm[mpos + 4])};
+        Tile t(shape);
+        const size_t words = shape.get_shape_all();
+        std::copy_n(flat_rv.data() + vpos, words, t.ptr());
+        vpos += words;
+        out.emplace(std::make_pair(a, b), std::move(t));
+    }
+    return out;
+}
+
+inline void launch_copy_col_slice(const double *src, size_t rows, size_t src_cols,
+                                  size_t col_off, size_t width, double *dst) {
+    const size_t total = rows * width;
+    if (total == 0) return;
+    GPU_LAUNCH(sa_copy_col_slice, grid1d(total), 256, 0, 0, src, rows, src_cols, col_off, width, dst);
+}
+
+inline void launch_scatter_add_rows(const double *src, double *dst,
+                                    const std::vector<size_t> &src_offs,
+                                    const std::vector<size_t> &dst_offs,
+                                    const std::vector<size_t> &counts,
+                                    size_t ncols,
+                                    Buffer<size_t> &d_src, Buffer<size_t> &d_dst, Buffer<size_t> &d_cnt) {
+    if (counts.empty() || ncols == 0) return;
+    d_src.upload(src_offs);
+    d_dst.upload(dst_offs);
+    d_cnt.upload(counts);
+    size_t max_words = 0;
+    for (size_t c : counts) max_words = std::max(max_words, c * ncols);
+    dim3 blocks(grid1d(max_words), static_cast<unsigned int>(std::min<size_t>(counts.size(), 65535u)));
+    GPU_LAUNCH(sa_scatter_add_row_blocks, blocks, 256, 0, 0,
+               src, dst, d_src.ptr(), d_dst.ptr(), d_cnt.ptr(), counts.size(), ncols);
+}
+
+inline void launch_scatter_add_cols(const double *src, double *dst,
+                                    const std::vector<size_t> &src_offs,
+                                    const std::vector<size_t> &dst_offs,
+                                    const std::vector<size_t> &counts,
+                                    size_t nrows, size_t src_ncols, size_t dst_ncols,
+                                    Buffer<size_t> &d_src, Buffer<size_t> &d_dst, Buffer<size_t> &d_cnt) {
+    if (counts.empty() || nrows == 0) return;
+    d_src.upload(src_offs);
+    d_dst.upload(dst_offs);
+    d_cnt.upload(counts);
+    size_t max_words = 0;
+    for (size_t c : counts) max_words = std::max(max_words, nrows * c);
+    dim3 blocks(grid1d(max_words), static_cast<unsigned int>(std::min<size_t>(counts.size(), 65535u)));
+    GPU_LAUNCH(sa_scatter_add_col_blocks, blocks, 256, 0, 0,
+               src, dst, d_src.ptr(), d_dst.ptr(), d_cnt.ptr(), counts.size(), nrows, src_ncols, dst_ncols);
+}
+
+} // namespace superatom_gpu
+
+struct SuperAtomCoefficients {
+    int target_cluster_size = 0;
+    int nr = 0, nc = 0, myrow = 0, mycol = 0;
+    size_t n_atoms = 0;
+    SuperAtomPartition part;
+
+    std::vector<int> row_clusters, col_clusters;
+    std::vector<int> row_cluster_pos, col_cluster_pos;
+    std::vector<int> local_row_atoms, local_col_atoms;
+    std::map<int, size_t> row_atom_pos, col_atom_pos;
+
+    std::vector<size_t> row_cl_ao_off, row_cl_aux_off, row_cl_fused_off;
+    std::vector<size_t> col_cl_ao_off, col_cl_aux_off, col_cl_fused_off;
+    size_t A_R = 0, U_R = 0, F_R = 0;
+    size_t A_C = 0, U_C = 0, F_C = 0;
+
+    std::vector<int> row_atom_ao, row_atom_aux;
+    std::vector<size_t> row_atom_ao_off, row_atom_aux_off, row_atom_fused_off;
+    std::vector<int> col_atom_ao, col_atom_aux;
+    std::vector<size_t> col_atom_ao_off, col_atom_aux_off, col_atom_fused_off;
+
+    Sizes ao_sizes, aux_sizes;
+
+    // Device copies of local row and col atom metadata (uploaded once per cache build)
+    Buffer<size_t> d_row_ao_off, d_row_aux_off, d_row_fused_off;
+    Buffer<int> d_row_aux, d_row_ao;
+    Buffer<size_t> d_col_ao_off, d_col_aux_off, d_col_fused_off;
+    Buffer<int> d_col_aux, d_col_ao;
+
+    // Resident sparse cluster-blocked C_fwd[ri, ci] (F_alpha x A_beta) and C_rev[ri, ci] (F_beta x A_alpha)
+    Buffer<double> c_fwd_data, c_rev_data;
+    std::vector<size_t> c_fwd_off, c_rev_off; // SIZE_MAX if absent
+
+    // Global row/col cluster activity flags (identical on all ranks)
+    std::vector<unsigned char> c_any_with_col; // any alpha with c_present[alpha, kappa]
+    std::vector<unsigned char> c_any_with_row; // any beta with c_present[kappa, beta]
+
+    BlasContext blas_ctx;
+
+    int num_clusters() const { return part.num_clusters(); }
+    int cluster_owner(int ca, int cb) const { return (ca % nr) * nc + (cb % nc); }
+    int atom_owner(int a, int b) const {
+        return cluster_owner(part.atom_to_cluster.at(a), part.atom_to_cluster.at(b));
+    }
+    bool c_has(int ca, int cb) const {
+        return part.c_present[size_t(ca) * num_clusters() + cb] != 0;
+    }
+
+    SuperAtomCoefficients(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                          const std::map<int, std::array<double, 3>> &positions,
+                          const Map &c, int target_size)
+        : target_cluster_size(target_size),
+          nr(grid.nrows()), nc(grid.ncols()), myrow(grid.myrow()), mycol(grid.mycol()),
+          n_atoms(grid.atoms().size()),
+          part(build_superatom_partition(grid, ao, aux, positions, c, target_size)),
+          ao_sizes(ao), aux_sizes(aux) {
+        const int M = part.num_clusters();
+        row_cluster_pos.assign(M, -1);
+        col_cluster_pos.assign(M, -1);
+        for (int cid = 0; cid < M; ++cid) {
+            if (cid % nr == myrow) {
+                row_cluster_pos[cid] = static_cast<int>(row_clusters.size());
+                row_clusters.push_back(cid);
+            }
+            if (cid % nc == mycol) {
+                col_cluster_pos[cid] = static_cast<int>(col_clusters.size());
+                col_clusters.push_back(cid);
+            }
+        }
+
+        row_cl_ao_off.push_back(0);
+        row_cl_aux_off.push_back(0);
+        row_cl_fused_off.push_back(0);
+        for (int cid : row_clusters) {
+            const auto &cl = part.clusters[cid];
+            for (int atom : cl.members) {
+                const size_t idx = local_row_atoms.size();
+                row_atom_pos.emplace(atom, idx);
+                local_row_atoms.push_back(atom);
+                const size_t na = ao.at(atom), nu = aux.at(atom);
+                row_atom_ao.push_back(static_cast<int>(na));
+                row_atom_aux.push_back(static_cast<int>(nu));
+                row_atom_ao_off.push_back(A_R + part.atom_ao_off.at(atom));
+                row_atom_aux_off.push_back(U_R + part.atom_aux_off.at(atom));
+                row_atom_fused_off.push_back(F_R + part.atom_fused_off.at(atom));
+            }
+            A_R += cl.ao_total;
+            U_R += cl.aux_total;
+            F_R += cl.fused_total;
+            row_cl_ao_off.push_back(A_R);
+            row_cl_aux_off.push_back(U_R);
+            row_cl_fused_off.push_back(F_R);
+        }
+
+        col_cl_ao_off.push_back(0);
+        col_cl_aux_off.push_back(0);
+        col_cl_fused_off.push_back(0);
+        for (int cid : col_clusters) {
+            const auto &cl = part.clusters[cid];
+            for (int atom : cl.members) {
+                const size_t idx = local_col_atoms.size();
+                col_atom_pos.emplace(atom, idx);
+                local_col_atoms.push_back(atom);
+                const size_t na = ao.at(atom), nu = aux.at(atom);
+                col_atom_ao.push_back(static_cast<int>(na));
+                col_atom_aux.push_back(static_cast<int>(nu));
+                col_atom_ao_off.push_back(A_C + part.atom_ao_off.at(atom));
+                col_atom_aux_off.push_back(U_C + part.atom_aux_off.at(atom));
+                col_atom_fused_off.push_back(F_C + part.atom_fused_off.at(atom));
+            }
+            A_C += cl.ao_total;
+            U_C += cl.aux_total;
+            F_C += cl.fused_total;
+            col_cl_ao_off.push_back(A_C);
+            col_cl_aux_off.push_back(U_C);
+            col_cl_fused_off.push_back(F_C);
+        }
+
+        if (!local_row_atoms.empty()) {
+            d_row_ao_off.upload(row_atom_ao_off);
+            d_row_aux_off.upload(row_atom_aux_off);
+            d_row_fused_off.upload(row_atom_fused_off);
+            d_row_aux.upload(row_atom_aux);
+            d_row_ao.upload(row_atom_ao);
+        }
+        if (!local_col_atoms.empty()) {
+            d_col_ao_off.upload(col_atom_ao_off);
+            d_col_aux_off.upload(col_atom_aux_off);
+            d_col_fused_off.upload(col_atom_fused_off);
+            d_col_aux.upload(col_atom_aux);
+            d_col_ao.upload(col_atom_ao);
+        }
+
+        c_any_with_col.assign(M, 0);
+        c_any_with_row.assign(M, 0);
+        for (int a = 0; a < M; ++a) {
+            for (int b = 0; b < M; ++b) {
+                if (c_has(a, b)) {
+                    c_any_with_row[a] = 1;
+                    c_any_with_col[b] = 1;
+                }
+            }
+        }
+
+        // Allocate sparse cluster-blocked host buffers for C_fwd and C_rev
+        const size_t nrc = row_clusters.size();
+        const size_t ncc = col_clusters.size();
+        c_fwd_off.assign(nrc * ncc, SIZE_MAX);
+        c_rev_off.assign(nrc * ncc, SIZE_MAX);
+        size_t fwd_words = 0, rev_words = 0;
+        for (size_t ri = 0; ri < nrc; ++ri) {
+            const int ca = row_clusters[ri];
+            for (size_t ci = 0; ci < ncc; ++ci) {
+                const int cb = col_clusters[ci];
+                if (c_has(ca, cb)) {
+                    c_fwd_off[ri * ncc + ci] = fwd_words;
+                    fwd_words += part.clusters[ca].fused_total * part.clusters[cb].ao_total;
+                }
+                if (c_has(cb, ca)) {
+                    c_rev_off[ri * ncc + ci] = rev_words;
+                    rev_words += part.clusters[cb].fused_total * part.clusters[ca].ao_total;
+                }
+            }
+        }
+
+        // Redistribute C for C_fwd (owner = (cid[a], cid[b])) and C_rev (owner = (cid[b], cid[a]))
+        const Map c_fwd_map = superatom_gpu::exchange_map_by_owner(
+            grid, c, [&](int a, int b) { return atom_owner(a, b); });
+        {
+            std::vector<double> host_fwd(fwd_words, 0.0);
+            for (const auto &kv : c_fwd_map) {
+                const auto &t = kv.second;
+                if (t.empty()) continue;
+                const int a = kv.first.first, b = kv.first.second;
+                const int ca = part.atom_to_cluster.at(a), cb = part.atom_to_cluster.at(b);
+                const int ri = row_cluster_pos[ca], ci = col_cluster_pos[cb];
+                const size_t blk_off = c_fwd_off[size_t(ri) * ncc + ci];
+                const size_t A_cb = part.clusters[cb].ao_total;
+                const size_t f_off = part.atom_fused_off.at(a);
+                const size_t q_off = part.atom_ao_off.at(b);
+                const size_t nf = t.shape[0] * t.shape[1];
+                const size_t nq = t.shape[2];
+                const double *src = t.ptr();
+                for (size_t f = 0; f < nf; ++f) {
+                    std::copy_n(src + f * nq, nq, host_fwd.data() + blk_off + (f_off + f) * A_cb + q_off);
+                }
+            }
+            if (fwd_words > 0) c_fwd_data.upload(host_fwd);
+        }
+
+        const Map c_rev_map = superatom_gpu::exchange_map_by_owner(
+            grid, c, [&](int a, int b) { return atom_owner(b, a); });
+        {
+            std::vector<double> host_rev(rev_words, 0.0);
+            for (const auto &kv : c_rev_map) {
+                const auto &t = kv.second;
+                if (t.empty()) continue;
+                // kv.first = (b, a), stored in C_rev[row=cid[a], col=cid[b]] of shape (F_{cid[b]}, A_{cid[a]})
+                const int b = kv.first.first, a = kv.first.second;
+                const int ca = part.atom_to_cluster.at(a), cb = part.atom_to_cluster.at(b);
+                const int ri = row_cluster_pos[ca], ci = col_cluster_pos[cb];
+                const size_t blk_off = c_rev_off[size_t(ri) * ncc + ci];
+                const size_t A_ca = part.clusters[ca].ao_total;
+                const size_t f_off = part.atom_fused_off.at(b);
+                const size_t p_off = part.atom_ao_off.at(a);
+                const size_t nf = t.shape[0] * t.shape[1];
+                const size_t np = t.shape[2];
+                const double *src = t.ptr();
+                for (size_t f = 0; f < nf; ++f) {
+                    std::copy_n(src + f * np, np, host_rev.data() + blk_off + (f_off + f) * A_ca + p_off);
+                }
+            }
+            if (rev_words > 0) c_rev_data.upload(host_rev);
+        }
+    }
+};
+
+namespace superatom_gpu {
+
+inline SuperAtomCoefficients &ensure_cache(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                           const std::map<int, std::array<double, 3>> &positions,
+                                           const Map &c, int target_size, SuperAtomCache &cache) {
+    if (!cache || cache->target_cluster_size != target_size || cache->n_atoms != grid.atoms().size() ||
+        cache->nr != grid.nrows() || cache->nc != grid.ncols()) {
+        cache = std::make_shared<SuperAtomCoefficients>(grid, ao, aux, positions, c, target_size);
+    }
+    return *cache;
+}
+
+inline void upload_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
+                             const Map &field, bool is_aux, Buffer<double> &dev_buf) {
+    const size_t rows = is_aux ? sc.U_R : sc.A_R;
+    const size_t cols = is_aux ? sc.U_C : sc.A_C;
+    Map exchanged;
+    const Map *local_ptr = &field;
+    if (grid.size() > 1) {
+        exchanged = exchange_map_by_owner(
+            grid, field, [&](int a, int b) { return sc.atom_owner(a, b); });
+        local_ptr = &exchanged;
+    }
+    const size_t total = rows * cols;
+    if (total == 0) return;
+    std::vector<double> host(total, 0.0);
+    const auto &r_offs = is_aux ? sc.row_atom_aux_off : sc.row_atom_ao_off;
+    const auto &c_offs = is_aux ? sc.col_atom_aux_off : sc.col_atom_ao_off;
+    for (const auto &kv : *local_ptr) {
+        const auto &t = kv.second;
+        if (t.empty()) continue;
+        const size_t ri = sc.row_atom_pos.at(kv.first.first);
+        const size_t ci = sc.col_atom_pos.at(kv.first.second);
+        const size_t r0 = r_offs[ri], c0 = c_offs[ci];
+        const size_t nr_t = t.shape[0], nc_t = t.shape[1];
+        const double *src = t.ptr();
+        for (size_t r = 0; r < nr_t; ++r) {
+            std::copy_n(src + r * nc_t, nc_t, host.data() + (r0 + r) * cols + c0);
+        }
+    }
+    dev_buf.upload(host);
+}
+
+inline Map download_matrix_2d(const Grid &grid, const SuperAtomCoefficients &sc,
+                              const Buffer<double> &dev_buf, bool is_aux) {
+    const size_t rows = is_aux ? sc.U_R : sc.A_R;
+    const size_t cols = is_aux ? sc.U_C : sc.A_C;
+    Map cluster_out;
+    if (rows > 0 && cols > 0) {
+        const size_t total = rows * cols;
+        std::unique_ptr<double[]> host(new double[total]);
+        check(GPU_RUNTIME(Memcpy)(host.get(), dev_buf.ptr(), total * sizeof(double), gpu::device_to_host));
+        const auto &r_dim = is_aux ? sc.row_atom_aux : sc.row_atom_ao;
+        const auto &c_dim = is_aux ? sc.col_atom_aux : sc.col_atom_ao;
+        const auto &r_offs = is_aux ? sc.row_atom_aux_off : sc.row_atom_ao_off;
+        const auto &c_offs = is_aux ? sc.col_atom_aux_off : sc.col_atom_ao_off;
+        for (size_t ri = 0; ri < sc.local_row_atoms.size(); ++ri) {
+            const size_t dr = r_dim[ri], r0 = r_offs[ri];
+            for (size_t ci = 0; ci < sc.local_col_atoms.size(); ++ci) {
+                const size_t dc = c_dim[ci], c0 = c_offs[ci];
+                bool nonzero = false;
+                for (size_t r = 0; r < dr && !nonzero; ++r) {
+                    const double *row_p = host.get() + (r0 + r) * cols + c0;
+                    for (size_t c = 0; c < dc; ++c) {
+                        if (row_p[c] != 0.0) { nonzero = true; break; }
+                    }
+                }
+                if (!nonzero) continue;
+                Tile tile({dr, dc});
+                double *dst = tile.ptr();
+                for (size_t r = 0; r < dr; ++r) {
+                    std::copy_n(host.get() + (r0 + r) * cols + c0, dc, dst + r * dc);
+                }
+                cluster_out.emplace(std::make_pair(sc.local_row_atoms[ri], sc.local_col_atoms[ci]), std::move(tile));
+            }
+        }
+    }
+    if (grid.size() == 1) return cluster_out;
+    return grid.to_owners(cluster_out);
+}
+
+// Reusable scratch buffers for panel broadcasts and permutations.
+struct Workspace {
+    Buffer<double> panel_a, panel_b, panel_c, panel_d, gemm_out;
+    Buffer<double> scratch1, scratch2, scratch3, scratch4;
+    Buffer<size_t> u1, u2, u3, u4, u5;
+    Buffer<int> i1, i2, i3;
+    Buffer<TileDesc> tile_descs;
+    BatchedGemmQueue bg;
+};
+
+inline void sa_bcast(const SuperAtomCoefficients &sc, double *data, size_t words, int root, bool row) {
+    if (words == 0) return;
+    if ((row ? sc.nc : sc.nr) <= 1) return;
+    broadcast_panel(data, words, root, row);
+}
+
+// Broadcast C_fwd[active_rows, kappa] (F_active x A_kappa) along process row (root = kappa % nc).
+inline size_t bcast_c_fwd_col(const SuperAtomCoefficients &sc, int kappa, Workspace &ws,
+                              std::vector<size_t> &src_row_offs,
+                              std::vector<size_t> &dst_row_offs,
+                              std::vector<size_t> &row_counts) {
+    src_row_offs.clear();
+    dst_row_offs.clear();
+    row_counts.clear();
+    const size_t A_k = sc.part.clusters[kappa].ao_total;
+    const size_t ncc = sc.col_clusters.size();
+    const int root_col = kappa % sc.nc;
+    size_t F_act = 0;
+    std::vector<size_t> pack_src, pack_dst, pack_words;
+    const int ci_k = sc.col_cluster_pos[kappa];
+    for (size_t ri = 0; ri < sc.row_clusters.size(); ++ri) {
+        const int ca = sc.row_clusters[ri];
+        if (!sc.c_has(ca, kappa)) continue;
+        const size_t F_a = sc.part.clusters[ca].fused_total;
+        src_row_offs.push_back(F_act);
+        dst_row_offs.push_back(sc.row_cl_fused_off[ri]);
+        row_counts.push_back(F_a);
+        if (sc.mycol == root_col) {
+            pack_src.push_back(sc.c_fwd_off[ri * ncc + ci_k]);
+            pack_dst.push_back(F_act * A_k);
+            pack_words.push_back(F_a * A_k);
+        }
+        F_act += F_a;
+    }
+    if (F_act == 0) return 0;
+    ws.panel_a.reserve(F_act * A_k);
+    if (sc.mycol == root_col) {
+        ws.u1.upload(pack_src);
+        ws.u2.upload(pack_dst);
+        ws.u3.upload(pack_words);
+        size_t max_w = 0;
+        for (size_t w : pack_words) max_w = std::max(max_w, w);
+        dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(pack_words.size(), 65535u)));
+        GPU_LAUNCH(sa_pack_blocks_vert, blocks, 256, 0, 0,
+                   sc.c_fwd_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(), pack_words.size(), ws.panel_a.ptr());
+    }
+    sa_bcast(sc, ws.panel_a.ptr(), F_act * A_k, root_col, true);
+    return F_act;
+}
+
+// Broadcast C_rev[kappa, active_cols_in_range] (F_active_C x A_kappa) along process col (root = kappa % nr).
+// Returns F_active_C, and populates active_col_indices (indices into sc.col_clusters) + offsets.
+inline size_t bcast_c_rev_row(const SuperAtomCoefficients &sc, int kappa,
+                              int cl_begin, int cl_end, Workspace &ws,
+                              std::vector<size_t> &active_ci,
+                              std::vector<size_t> &src_row_offs,
+                              std::vector<size_t> &dst_row_offs,
+                              std::vector<size_t> &row_counts,
+                              size_t dst_base_fused) {
+    active_ci.clear();
+    src_row_offs.clear();
+    dst_row_offs.clear();
+    row_counts.clear();
+    const size_t A_k = sc.part.clusters[kappa].ao_total;
+    const size_t ncc = sc.col_clusters.size();
+    const int root_row = kappa % sc.nr;
+    const int ri_k = sc.row_cluster_pos[kappa];
+    size_t F_act = 0;
+    std::vector<size_t> pack_src, pack_dst, pack_words;
+    for (size_t ci = 0; ci < sc.col_clusters.size(); ++ci) {
+        const int cb = sc.col_clusters[ci];
+        if (cb < cl_begin || cb >= cl_end) continue;
+        if (!sc.c_has(cb, kappa)) continue;
+        const size_t F_b = sc.part.clusters[cb].fused_total;
+        active_ci.push_back(ci);
+        src_row_offs.push_back(F_act);
+        dst_row_offs.push_back(sc.col_cl_fused_off[ci] - dst_base_fused);
+        row_counts.push_back(F_b);
+        if (sc.myrow == root_row) {
+            pack_src.push_back(sc.c_rev_off[size_t(ri_k) * ncc + ci]);
+            pack_dst.push_back(F_act * A_k);
+            pack_words.push_back(F_b * A_k);
+        }
+        F_act += F_b;
+    }
+    if (F_act == 0) return 0;
+    ws.panel_b.reserve(F_act * A_k);
+    if (sc.myrow == root_row) {
+        ws.u1.upload(pack_src);
+        ws.u2.upload(pack_dst);
+        ws.u3.upload(pack_words);
+        size_t max_w = 0;
+        for (size_t w : pack_words) max_w = std::max(max_w, w);
+        dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(pack_words.size(), 65535u)));
+        GPU_LAUNCH(sa_pack_blocks_vert, blocks, 256, 0, 0,
+                   sc.c_rev_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(), pack_words.size(), ws.panel_b.ptr());
+    }
+    sa_bcast(sc, ws.panel_b.ptr(), F_act * A_k, root_row, false);
+    return F_act;
+}
+
+// Broadcast C_fwd[kappa, active_cols] packed horizontally as (F_kappa x A_active_C) along col (root = kappa % nr).
+inline size_t bcast_c_fwd_horiz(const SuperAtomCoefficients &sc, int kappa, Workspace &ws,
+                                std::vector<size_t> &src_col_offs,
+                                std::vector<size_t> &dst_col_offs,
+                                std::vector<size_t> &col_counts) {
+    src_col_offs.clear();
+    dst_col_offs.clear();
+    col_counts.clear();
+    const size_t F_k = sc.part.clusters[kappa].fused_total;
+    const size_t ncc = sc.col_clusters.size();
+    const int root_row = kappa % sc.nr;
+    const int ri_k = sc.row_cluster_pos[kappa];
+    size_t A_act = 0;
+    std::vector<size_t> pack_src;
+    for (size_t ci = 0; ci < sc.col_clusters.size(); ++ci) {
+        const int cb = sc.col_clusters[ci];
+        if (!sc.c_has(kappa, cb)) continue;
+        const size_t A_b = sc.part.clusters[cb].ao_total;
+        src_col_offs.push_back(A_act);
+        dst_col_offs.push_back(sc.col_cl_ao_off[ci]);
+        col_counts.push_back(A_b);
+        if (sc.myrow == root_row) pack_src.push_back(sc.c_fwd_off[size_t(ri_k) * ncc + ci]);
+        A_act += A_b;
+    }
+    if (A_act == 0) return 0;
+    ws.panel_b.reserve(F_k * A_act);
+    if (sc.myrow == root_row) {
+        ws.u1.upload(pack_src);
+        ws.u2.upload(src_col_offs);
+        ws.u3.upload(col_counts);
+        size_t max_w = 0;
+        for (size_t w : col_counts) max_w = std::max(max_w, F_k * w);
+        dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(col_counts.size(), 65535u)));
+        GPU_LAUNCH(sa_pack_blocks_horiz, blocks, 256, 0, 0,
+                   sc.c_fwd_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(),
+                   col_counts.size(), F_k, A_act, ws.panel_b.ptr());
+    }
+    sa_bcast(sc, ws.panel_b.ptr(), F_k * A_act, root_row, false);
+    return A_act;
+}
+
+// Broadcast C_rev[active_rows, kappa] (= C[kappa, active_rows]) packed horizontally as (F_kappa x A_active_R) along row (root = kappa % nc).
+inline size_t bcast_c_rev_horiz(const SuperAtomCoefficients &sc, int kappa, Workspace &ws,
+                                std::vector<size_t> &active_ri,
+                                std::vector<size_t> &src_row_offs,
+                                std::vector<size_t> &dst_row_offs,
+                                std::vector<size_t> &row_counts) {
+    active_ri.clear();
+    src_row_offs.clear();
+    dst_row_offs.clear();
+    row_counts.clear();
+    const size_t F_k = sc.part.clusters[kappa].fused_total;
+    const size_t ncc = sc.col_clusters.size();
+    const int root_col = kappa % sc.nc;
+    const int ci_k = sc.col_cluster_pos[kappa];
+    size_t A_act = 0;
+    std::vector<size_t> pack_src;
+    for (size_t ri = 0; ri < sc.row_clusters.size(); ++ri) {
+        const int ca = sc.row_clusters[ri];
+        if (!sc.c_has(kappa, ca)) continue;
+        const size_t A_a = sc.part.clusters[ca].ao_total;
+        active_ri.push_back(ri);
+        src_row_offs.push_back(A_act);
+        dst_row_offs.push_back(sc.row_cl_ao_off[ri]);
+        row_counts.push_back(A_a);
+        if (sc.mycol == root_col) pack_src.push_back(sc.c_rev_off[ri * ncc + ci_k]);
+        A_act += A_a;
+    }
+    if (A_act == 0) return 0;
+    ws.panel_a.reserve(F_k * A_act);
+    if (sc.mycol == root_col) {
+        ws.u1.upload(pack_src);
+        ws.u2.upload(src_row_offs);
+        ws.u3.upload(row_counts);
+        size_t max_w = 0;
+        for (size_t w : row_counts) max_w = std::max(max_w, F_k * w);
+        dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(row_counts.size(), 65535u)));
+        GPU_LAUNCH(sa_pack_blocks_horiz, blocks, 256, 0, 0,
+                   sc.c_rev_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(),
+                   row_counts.size(), F_k, A_act, ws.panel_a.ptr());
+    }
+    sa_bcast(sc, ws.panel_a.ptr(), F_k * A_act, root_col, true);
+    return A_act;
+}
+
+// Stage: X(F_R x A_C) = C * G
+inline void compute_x(const SuperAtomCoefficients &sc, const Buffer<double> &G,
+                      Buffer<double> &X, Workspace &ws) {
+    const size_t x_words = sc.F_R * sc.A_C;
+    X.reserve(x_words);
+    if (x_words > 0) check(GPU_RUNTIME(Memset)(X.ptr(), 0, x_words * sizeof(double)));
+    const int M = sc.num_clusters();
+    std::vector<size_t> s_offs, d_offs, counts;
+    for (int kappa = 0; kappa < M; ++kappa) {
+        if (!sc.c_any_with_col[kappa]) continue;
+        const size_t A_k = sc.part.clusters[kappa].ao_total;
+        // Row broadcast C_fwd[:, kappa]
+        const size_t F_act = bcast_c_fwd_col(sc, kappa, ws, s_offs, d_offs, counts);
+        // Col broadcast G[kappa, :]
+        const double *g_panel = nullptr;
+        if (sc.A_C > 0) {
+            const int root_row = kappa % sc.nr;
+            ws.panel_b.reserve(A_k * sc.A_C);
+            if (sc.myrow == root_row) {
+                const size_t r0 = sc.row_cl_ao_off[sc.row_cluster_pos[kappa]];
+                check(GPU_RUNTIME(Memcpy)(ws.panel_b.ptr(), G.ptr() + r0 * sc.A_C,
+                                          A_k * sc.A_C * sizeof(double), gpu::device_to_device));
+            }
+            sa_bcast(sc, ws.panel_b.ptr(), A_k * sc.A_C, root_row, false);
+            g_panel = ws.panel_b.ptr();
+        }
+        if (F_act > 0 && sc.A_C > 0) {
+            ws.gemm_out.reserve(F_act * sc.A_C);
+            rm_gemm(sc.blas_ctx.handle(), false, false, F_act, sc.A_C, A_k,
+                    1.0, ws.panel_a.ptr(), A_k, g_panel, sc.A_C, 0.0, ws.gemm_out.ptr(), sc.A_C);
+            launch_scatter_add_rows(ws.gemm_out.ptr(), X.ptr(), s_offs, d_offs, counts, sc.A_C, ws.u1, ws.u2, ws.u3);
+        }
+    }
+}
+
+// Stage: Y_chunk(F_C_chunk x A_R) = C_rev * G^T for col clusters in [cl_begin, cl_end)
+inline void compute_y_chunk(const SuperAtomCoefficients &sc, const Buffer<double> &G,
+                            int cl_begin, int cl_end, size_t F_chunk, size_t base_fused,
+                            Buffer<double> &Y, Workspace &ws) {
+    const size_t y_words = F_chunk * sc.A_R;
+    Y.reserve(y_words);
+    if (y_words > 0) check(GPU_RUNTIME(Memset)(Y.ptr(), 0, y_words * sizeof(double)));
+    const int M = sc.num_clusters();
+    std::vector<size_t> active_ci, s_offs, d_offs, counts;
+    for (int kappa = 0; kappa < M; ++kappa) {
+        // Global check: any col cluster in [cl_begin, cl_end) has C[beta, kappa]?
+        bool any_in_chunk = false;
+        for (int cb = cl_begin; cb < cl_end; ++cb) {
+            if (sc.c_has(cb, kappa)) { any_in_chunk = true; break; }
+        }
+        if (!any_in_chunk) continue;
+        const size_t A_k = sc.part.clusters[kappa].ao_total;
+        // Row broadcast G[:, kappa] (unconditional for row if A_R > 0)
+        if (sc.A_R > 0) {
+            const int root_col = kappa % sc.nc;
+            ws.panel_a.reserve(sc.A_R * A_k);
+            if (sc.mycol == root_col) {
+                const size_t c0 = sc.col_cl_ao_off[sc.col_cluster_pos[kappa]];
+                launch_copy_col_slice(G.ptr(), sc.A_R, sc.A_C, c0, A_k, ws.panel_a.ptr());
+            }
+            sa_bcast(sc, ws.panel_a.ptr(), sc.A_R * A_k, root_col, true);
+        }
+        // Col broadcast C_rev[kappa, active_cols_in_chunk]
+        const size_t F_act = bcast_c_rev_row(sc, kappa, cl_begin, cl_end, ws,
+                                             active_ci, s_offs, d_offs, counts, base_fused);
+        if (F_act > 0 && sc.A_R > 0) {
+            ws.gemm_out.reserve(F_act * sc.A_R);
+            rm_gemm(sc.blas_ctx.handle(), false, true, F_act, sc.A_R, A_k,
+                    1.0, ws.panel_b.ptr(), A_k, ws.panel_a.ptr(), A_k, 0.0, ws.gemm_out.ptr(), sc.A_R);
+            launch_scatter_add_rows(ws.gemm_out.ptr(), Y.ptr(), s_offs, d_offs, counts, sc.A_R, ws.u1, ws.u2, ws.u3);
+        }
+    }
+}
+
+// CWCG Term 22 v2: zero fill-in, zero permute, full-U_R Step 22-a (shared across n_g) + fused split-K Step 22-b!
+inline void run_cwcg_term22(const SuperAtomCoefficients &sc, const Buffer<double> &W,
+                            int n_g, const Buffer<double> *const X_arr[2],
+                            Buffer<double> *const Sigma_arr[2], Workspace &ws) {
+    const int M = sc.num_clusters();
+    const size_t max_chunk_bytes = 256ULL * 1024ULL * 1024ULL;
+    std::vector<size_t> active_ci, s_offs, d_offs, counts;
+    Buffer<double> x_panel[2];
+
+    for (int kappa = 0; kappa < M; ++kappa) {
+        if (!sc.c_any_with_col[kappa]) continue;
+        const auto &cl_k = sc.part.clusters[kappa];
+        const size_t A_k = cl_k.ao_total;
+
+        // Broadcast X_g[:, kappa] along row directly (NO permute needed!)
+        if (sc.F_R > 0) {
+            const int root_col = kappa % sc.nc;
+            for (int gi = 0; gi < n_g; ++gi) {
+                x_panel[gi].reserve(sc.F_R * A_k);
+                if (sc.mycol == root_col) {
+                    const size_t c0 = sc.col_cl_ao_off[sc.col_cluster_pos[kappa]];
+                    launch_copy_col_slice(X_arr[gi]->ptr(), sc.F_R, sc.A_C, c0, A_k, x_panel[gi].ptr());
+                }
+                sa_bcast(sc, x_panel[gi].ptr(), sc.F_R * A_k, root_col, true);
+            }
+        }
+
+        // Broadcast C_rev[kappa, active_cols] along col
+        const size_t F_act = bcast_c_rev_row(sc, kappa, 0, M, ws, active_ci, s_offs, d_offs, counts, 0);
+        if (sc.F_R == 0 || F_act == 0) continue;
+
+        const size_t n_r = sc.local_row_atoms.size();
+        for (size_t ai = 0; ai < active_ci.size(); ++ai) {
+            const size_t ci = active_ci[ai];
+            const int cb = sc.col_clusters[ci];
+            const auto &cl_b = sc.part.clusters[cb];
+            const size_t c_panel_off = s_offs[ai] * A_k;
+
+            for (int atom_c : cl_b.members) {
+                // Build exact active q_map for (atom_c, b in kappa) — zero fill-in!
+                std::vector<int> q_map;
+                q_map.reserve(A_k);
+                for (int atom_b : cl_k.members) {
+                    if (!sc.part.atom_c_has(atom_c, atom_b)) continue;
+                    const size_t q0 = sc.part.atom_ao_off.at(atom_b);
+                    const size_t qb = sc.ao_sizes.at(atom_b);
+                    for (size_t q = 0; q < qb; ++q) q_map.push_back(static_cast<int>(q0 + q));
+                }
+                const size_t A_act = q_map.size();
+                if (A_act == 0) continue;
+
+                const size_t cpos = sc.col_atom_pos.at(atom_c);
+                const size_t v_c = static_cast<size_t>(sc.col_atom_aux[cpos]);
+                const size_t s_c = static_cast<size_t>(sc.col_atom_ao[cpos]);
+                const size_t c_ao_off = sc.col_atom_ao_off[cpos];
+                const size_t c_aux_off = sc.col_atom_aux_off[cpos];
+                const size_t c_fused_in_beta = sc.part.atom_fused_off.at(atom_c);
+                const size_t K_dim = s_c * A_act;
+
+                ws.i1.upload(q_map);
+
+                // Compact C_rev[c, kappa](v_c, s_c, A_k) -> C_comp(v_c, s_c * A_act)
+                ws.scratch2.reserve(v_c * K_dim);
+                const double *C_rev_c = ws.panel_b.ptr() + c_panel_off + c_fused_in_beta * A_k;
+                GPU_LAUNCH(sa_compact_c_rev_notrans, grid1d(v_c * K_dim), 256, 0, 0,
+                           C_rev_c, ws.i1.ptr(), v_c, s_c, A_k, A_act, ws.scratch2.ptr());
+
+                const size_t bytes_per_u = K_dim * sizeof(double);
+                const size_t max_u_chunk = std::max<size_t>(1, max_chunk_bytes / std::max<size_t>(1, bytes_per_u));
+                const size_t n_s_tiles = (s_c + 15) / 16;
+
+                size_t r_beg = 0;
+                while (r_beg < n_r) {
+                    size_t r_end = r_beg;
+                    size_t U_chunk = 0;
+                    size_t max_u_r = 0, max_p_r = 0;
+                    while (r_end < n_r && (U_chunk == 0 || U_chunk + sc.row_atom_aux[r_end] <= max_u_chunk)) {
+                        U_chunk += sc.row_atom_aux[r_end];
+                        max_u_r = std::max(max_u_r, static_cast<size_t>(sc.row_atom_aux[r_end]));
+                        max_p_r = std::max(max_p_r, static_cast<size_t>(sc.row_atom_ao[r_end]));
+                        ++r_end;
+                    }
+                    const size_t u_off = sc.row_atom_aux_off[r_beg];
+                    const size_t a_off = sc.row_atom_ao_off[r_beg];
+                    const size_t A_chunk = ((r_end < n_r) ? sc.row_atom_ao_off[r_end] : sc.A_R) - a_off;
+                    const size_t n_r_chunk = r_end - r_beg;
+
+                    // Pack W_col(U_chunk, v_c) contiguously for peak Step 22-a DGEMM throughput
+                    ws.panel_c.reserve(U_chunk * v_c);
+                    launch_copy_col_slice(W.ptr() + u_off * sc.U_C, U_chunk, sc.U_C, c_aux_off, v_c, ws.panel_c.ptr());
+
+                    // Step 22-a (shared across n_g): WC_c(U_chunk x s_c*A_act) = W_col * C_comp
+                    ws.scratch1.reserve(U_chunk * K_dim);
+                    rm_gemm(sc.blas_ctx.handle(), false, false, U_chunk, K_dim, v_c,
+                            1.0, ws.panel_c.ptr(), v_c, ws.scratch2.ptr(), K_dim,
+                            0.0, ws.scratch1.ptr(), K_dim);
+
+                    // Step 22-b: deterministic split-K fused reduction directly into Sigma_g[r, c]
+                    const size_t target_sk = (n_r_chunk < 64) ? 8 : 4;
+                    const size_t splitK = std::max<size_t>(1, std::min<size_t>(target_sk, max_u_r));
+                    const size_t max_p_tiles = (max_p_r + 15) / 16;
+                    const size_t partial_words = splitK * A_chunk * s_c;
+                    ws.scratch3.reserve(partial_words);
+                    if (n_g == 2) ws.scratch4.reserve(partial_words);
+
+                    dim3 rblocks(static_cast<unsigned int>(max_p_tiles * n_s_tiles),
+                                 static_cast<unsigned int>(std::min<size_t>(n_r_chunk * splitK, 65535u)));
+                    dim3 rthreads(16, 16);
+                    if (n_g == 2) {
+                        GPU_LAUNCH(sa_term22_reduce_x_wc<2>, rblocks, rthreads, 0, 0,
+                                   x_panel[0].ptr(), x_panel[1].ptr(), ws.scratch1.ptr(),
+                                   ws.scratch3.ptr(), ws.scratch4.ptr(),
+                                   sc.d_row_fused_off.ptr(), sc.d_row_ao_off.ptr(), sc.d_row_aux_off.ptr(),
+                                   sc.d_row_aux.ptr(), sc.d_row_ao.ptr(),
+                                   r_beg, n_r_chunk, u_off, a_off, A_chunk,
+                                   A_k, s_c, ws.i1.ptr(), A_act, n_s_tiles, splitK);
+                        GPU_LAUNCH(sa_term22_sum_partial<2>, grid1d(A_chunk * s_c), 256, 0, 0,
+                                   ws.scratch3.ptr(), ws.scratch4.ptr(),
+                                   Sigma_arr[0]->ptr(), Sigma_arr[1]->ptr(),
+                                   a_off, A_chunk, c_ao_off, s_c, sc.A_C, splitK);
+                    } else {
+                        GPU_LAUNCH(sa_term22_reduce_x_wc<1>, rblocks, rthreads, 0, 0,
+                                   x_panel[0].ptr(), nullptr, ws.scratch1.ptr(),
+                                   ws.scratch3.ptr(), nullptr,
+                                   sc.d_row_fused_off.ptr(), sc.d_row_ao_off.ptr(), sc.d_row_aux_off.ptr(),
+                                   sc.d_row_aux.ptr(), sc.d_row_ao.ptr(),
+                                   r_beg, n_r_chunk, u_off, a_off, A_chunk,
+                                   A_k, s_c, ws.i1.ptr(), A_act, n_s_tiles, splitK);
+                        GPU_LAUNCH(sa_term22_sum_partial<1>, grid1d(A_chunk * s_c), 256, 0, 0,
+                                   ws.scratch3.ptr(), nullptr,
+                                   Sigma_arr[0]->ptr(), nullptr,
+                                   a_off, A_chunk, c_ao_off, s_c, sc.A_C, splitK);
+                    }
+                    r_beg = r_end;
+                }
+            }
+        }
+    }
+}
+
+// CWCG RightPartner: H[r, c](p_r, nu_c, s_c) = swap01(W[r, c]^T * X[r, c])
+// Processes local col clusters [ci_beg, ci_end) into H_out of shape (A_R, H_cols) with relative col offset base_c_fused.
+inline void run_cwcg_right_partner(const SuperAtomCoefficients &sc, const Buffer<double> &W,
+                                   const Buffer<double> &X, Buffer<double> &H_out,
+                                   size_t H_cols, size_t ci_beg, size_t ci_end,
+                                   size_t base_c_fused, bool add_mode, Workspace &ws) {
+    if (sc.A_R == 0 || ci_beg >= ci_end) return;
+    // Collect local col atoms in [ci_beg, ci_end)
+    std::vector<size_t> c_indices;
+    for (size_t ci = ci_beg; ci < ci_end; ++ci) {
+        const auto &cl = sc.part.clusters[sc.col_clusters[ci]];
+        for (int atom_c : cl.members) c_indices.push_back(sc.col_atom_pos.at(atom_c));
+    }
+    const size_t max_tile_bytes = 128ULL * 1024ULL * 1024ULL;
+    size_t r_beg = 0;
+    const size_t n_r = sc.local_row_atoms.size();
+    while (r_beg < n_r) {
+        std::vector<TileDesc> x_descs, h_descs;
+        size_t x_words = 0, tmp_words = 0;
+        size_t r_end = r_beg;
+        while (r_end < n_r) {
+            size_t add_x = 0, add_t = 0;
+            const size_t u_r = sc.row_atom_aux[r_end], p_r = sc.row_atom_ao[r_end];
+            for (size_t cpos : c_indices) {
+                add_x += u_r * p_r * sc.col_atom_ao[cpos];
+                add_t += size_t(sc.col_atom_aux[cpos]) * p_r * sc.col_atom_ao[cpos];
+            }
+            if (r_end > r_beg && std::max(x_words + add_x, tmp_words + add_t) * sizeof(double) > max_tile_bytes)
+                break;
+            for (size_t cpos : c_indices) {
+                const int u = sc.row_atom_aux[r_end], p = sc.row_atom_ao[r_end];
+                const int v = sc.col_atom_aux[cpos], s = sc.col_atom_ao[cpos];
+                x_descs.push_back({x_words, sc.row_atom_fused_off[r_end], sc.col_atom_ao_off[cpos], u, p, s});
+                h_descs.push_back({tmp_words, sc.row_atom_ao_off[r_end], sc.col_atom_fused_off[cpos] - base_c_fused, v, p, s});
+                x_words += size_t(u) * p * s;
+                tmp_words += size_t(v) * p * s;
+            }
+            ++r_end;
+        }
+        ws.scratch1.reserve(x_words);
+        ws.scratch2.reserve(tmp_words);
+        ws.tile_descs.upload(x_descs);
+        size_t max_w = 0;
+        for (const auto &d : x_descs) max_w = std::max(max_w, size_t(d.d0) * d.d1 * d.d2);
+        dim3 b1(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(x_descs.size(), 65535u)));
+        GPU_LAUNCH(sa_pack_x_tiles, b1, 256, 0, 0, X.ptr(), sc.A_C, ws.tile_descs.ptr(), x_descs.size(), ws.scratch1.ptr());
+
+        size_t idx = 0;
+        for (size_t r = r_beg; r < r_end; ++r) {
+            const size_t u = sc.row_atom_aux[r], p = sc.row_atom_ao[r];
+            for (size_t cpos : c_indices) {
+                const size_t v = sc.col_atom_aux[cpos], s = sc.col_atom_ao[cpos];
+                const double *W_ptr = W.ptr() + sc.row_atom_aux_off[r] * sc.U_C + sc.col_atom_aux_off[cpos];
+                ws.bg.push(true, false, v, p * s, u,
+                           W_ptr, sc.U_C, ws.scratch1.ptr() + x_descs[idx].tile_off, p * s,
+                           ws.scratch2.ptr() + h_descs[idx].tile_off, p * s, false);
+                ++idx;
+            }
+        }
+        ws.bg.flush(sc.blas_ctx.handle());
+
+        ws.tile_descs.upload(h_descs);
+        size_t max_hw = 0;
+        for (const auto &d : h_descs) max_hw = std::max(max_hw, size_t(d.d0) * d.d1 * d.d2);
+        dim3 b2(grid1d(max_hw), static_cast<unsigned int>(std::min<size_t>(h_descs.size(), 65535u)));
+        GPU_LAUNCH(sa_scatter_right_partner_h, b2, 256, 0, 0,
+                   ws.scratch2.ptr(), ws.tile_descs.ptr(), h_descs.size(), H_out.ptr(), H_cols, int(add_mode));
+        r_beg = r_end;
+    }
+}
+
+// CWCG LeftPartner (H11) v2: zero fill-in, full-U_C Step 11-a (shared across n_g) + zero-permute coalesced Step 11-b!
+inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const Buffer<double> &W,
+                                  int n_g, const Buffer<double> *const G_arr[2],
+                                  Buffer<double> *const H_arr[2], Workspace &ws) {
+    const int M = sc.num_clusters();
+    const size_t max_z_bytes = 256ULL * 1024ULL * 1024ULL;
+    std::vector<size_t> active_ri, s_offs, d_offs, counts;
+    Buffer<double> g_panel[2];
+
+    size_t max_v_c = 0, max_s_c = 0;
+    for (size_t c = 0; c < sc.local_col_atoms.size(); ++c) {
+        max_v_c = std::max(max_v_c, static_cast<size_t>(sc.col_atom_aux[c]));
+        max_s_c = std::max(max_s_c, static_cast<size_t>(sc.col_atom_ao[c]));
+    }
+
+    for (int alpha = 0; alpha < M; ++alpha) {
+        if (!sc.c_any_with_row[alpha]) continue;
+        const auto &cl_a = sc.part.clusters[alpha];
+        const size_t A_alpha = cl_a.ao_total;
+        const size_t U_alpha = cl_a.aux_total;
+
+        // Broadcast C_rev[active_rows, alpha] packed horizontally (F_alpha x A_active_R) along row
+        const size_t A_act_R = bcast_c_rev_horiz(sc, alpha, ws, active_ri, s_offs, d_offs, counts);
+
+        // Broadcast W[alpha, :] and G_g[alpha, :] along col (unconditional if U_C / A_C > 0)
+        const int root_row = alpha % sc.nr;
+        if (sc.U_C > 0) {
+            ws.panel_b.reserve(U_alpha * sc.U_C);
+            if (sc.myrow == root_row) {
+                const size_t u0 = sc.row_cl_aux_off[sc.row_cluster_pos[alpha]];
+                check(GPU_RUNTIME(Memcpy)(ws.panel_b.ptr(), W.ptr() + u0 * sc.U_C,
+                                          U_alpha * sc.U_C * sizeof(double), gpu::device_to_device));
+            }
+            sa_bcast(sc, ws.panel_b.ptr(), U_alpha * sc.U_C, root_row, false);
+        }
+        if (sc.A_C > 0) {
+            for (int gi = 0; gi < n_g; ++gi) {
+                g_panel[gi].reserve(A_alpha * sc.A_C);
+                if (sc.myrow == root_row) {
+                    const size_t a0 = sc.row_cl_ao_off[sc.row_cluster_pos[alpha]];
+                    check(GPU_RUNTIME(Memcpy)(g_panel[gi].ptr(), G_arr[gi]->ptr() + a0 * sc.A_C,
+                                              A_alpha * sc.A_C * sizeof(double), gpu::device_to_device));
+                }
+                sa_bcast(sc, g_panel[gi].ptr(), A_alpha * sc.A_C, root_row, false);
+            }
+        }
+
+        if (A_act_R == 0 || sc.A_C == 0 || sc.U_C == 0) continue;
+
+        const size_t n_c_all = sc.local_col_atoms.size();
+        const size_t max_nu_tiles = (max_v_c + 15) / 16;
+        const size_t max_s_tiles = (max_s_c + 15) / 16;
+
+        for (int atom_a : cl_a.members) {
+            // Collect exact active local row atoms i with C[atom_a, atom_i] != 0 (zero fill-in!)
+            std::vector<size_t> i_src_col, i_dst_row;
+            i_src_col.reserve(A_act_R);
+            i_dst_row.reserve(A_act_R);
+            for (size_t k = 0; k < active_ri.size(); ++k) {
+                const int ca = sc.row_clusters[active_ri[k]];
+                const auto &cl_i = sc.part.clusters[ca];
+                for (int atom_i : cl_i.members) {
+                    if (!sc.part.atom_c_has(atom_a, atom_i)) continue;
+                    const size_t p_i = sc.ao_sizes.at(atom_i);
+                    const size_t ao_in_cl = sc.part.atom_ao_off.at(atom_i);
+                    const size_t src0 = s_offs[k] + ao_in_cl;
+                    const size_t dst0 = d_offs[k] + ao_in_cl;
+                    for (size_t d = 0; d < p_i; ++d) {
+                        i_src_col.push_back(src0 + d);
+                        i_dst_row.push_back(dst0 + d);
+                    }
+                }
+            }
+            const size_t A_act_i = i_src_col.size();
+            if (A_act_i == 0) continue;
+
+            const size_t u_a = sc.aux_sizes.at(atom_a);
+            const size_t p_a = sc.ao_sizes.at(atom_a);
+            const size_t a_ao = sc.part.atom_ao_off.at(atom_a);
+            const size_t a_aux = sc.part.atom_aux_off.at(atom_a);
+            const size_t a_fused = sc.part.atom_fused_off.at(atom_a);
+
+            const size_t target_ichunk = std::max<size_t>(
+                1, max_z_bytes / std::max<size_t>(1, p_a * sc.U_C * sizeof(double)));
+
+            const double *Wa = ws.panel_b.ptr() + a_aux * sc.U_C;
+            const double *Ga0 = g_panel[0].ptr() + a_ao * sc.A_C;
+            const double *Ga1 = (n_g == 2) ? (g_panel[1].ptr() + a_ao * sc.A_C) : nullptr;
+
+            for (size_t i_beg = 0; i_beg < A_act_i; i_beg += target_ichunk) {
+                const size_t A_ichunk = std::min(target_ichunk, A_act_i - i_beg);
+                std::vector<size_t> chunk_src(i_src_col.begin() + i_beg, i_src_col.begin() + i_beg + A_ichunk);
+                std::vector<size_t> chunk_dst(i_dst_row.begin() + i_beg, i_dst_row.begin() + i_beg + A_ichunk);
+                ws.u1.upload(chunk_src);
+                ws.u2.upload(chunk_dst);
+
+                // Gather active columns of C[a, :] -> C_a(u_a, p_a * A_ichunk)
+                const size_t ca_rows = u_a * p_a;
+                ws.panel_c.reserve(ca_rows * A_ichunk);
+                GPU_LAUNCH(sa_gather_cols, grid1d(ca_rows * A_ichunk), 256, 0, 0,
+                           ws.panel_a.ptr() + a_fused * A_act_R, ca_rows, A_act_R,
+                           ws.u1.ptr(), A_ichunk, ws.panel_c.ptr());
+
+                // Step 11-a (shared across n_g): Z_a((p_a * A_ichunk) x U_C) = C_a^T * W_a (FULL U_C!)
+                const size_t pa_i = p_a * A_ichunk;
+                ws.scratch1.reserve(pa_i * sc.U_C);
+                rm_gemm(sc.blas_ctx.handle(), true, false, pa_i, sc.U_C, u_a,
+                        1.0, ws.panel_c.ptr(), pa_i, Wa, sc.U_C,
+                        0.0, ws.scratch1.ptr(), sc.U_C);
+
+                // Step 11-b: zero-permute coalesced fused kernel Z_a * G_g -> H_g
+                const size_t n_i_tiles = (A_ichunk + 7) / 8;
+                dim3 blocks(static_cast<unsigned int>(n_i_tiles * max_s_tiles),
+                            static_cast<unsigned int>(std::min<size_t>(n_c_all * max_nu_tiles, 65535u)));
+                dim3 threads(16, 8);
+                if (n_g == 2) {
+                    GPU_LAUNCH(sa_left_partner_fused_zg_to_h<2>, blocks, threads, 0, 0,
+                               ws.scratch1.ptr(), Ga0, Ga1, H_arr[0]->ptr(), H_arr[1]->ptr(),
+                               ws.u2.ptr(),
+                               sc.d_col_aux_off.ptr(), sc.d_col_ao_off.ptr(), sc.d_col_fused_off.ptr(),
+                               sc.d_col_aux.ptr(), sc.d_col_ao.ptr(),
+                               n_c_all, p_a, A_ichunk, sc.U_C, sc.A_C, sc.F_C,
+                               n_i_tiles, max_nu_tiles);
+                } else {
+                    GPU_LAUNCH(sa_left_partner_fused_zg_to_h<1>, blocks, threads, 0, 0,
+                               ws.scratch1.ptr(), Ga0, nullptr, H_arr[0]->ptr(), nullptr,
+                               ws.u2.ptr(),
+                               sc.d_col_aux_off.ptr(), sc.d_col_ao_off.ptr(), sc.d_col_fused_off.ptr(),
+                               sc.d_col_aux.ptr(), sc.d_col_ao.ptr(),
+                               n_c_all, p_a, A_ichunk, sc.U_C, sc.A_C, sc.F_C,
+                               n_i_tiles, max_nu_tiles);
+                }
+            }
+        }
+    }
+}
+
+// CWCG HC: Sigma[:, active_C] += H[:, kappa] * C_fwd[kappa, active_C]
+inline void run_cwcg_hc(const SuperAtomCoefficients &sc, int n_g,
+                        const Buffer<double> *const H_arr[2],
+                        Buffer<double> *const Sigma_arr[2], Workspace &ws) {
+    const int M = sc.num_clusters();
+    std::vector<size_t> s_offs, d_offs, counts;
+    for (int kappa = 0; kappa < M; ++kappa) {
+        if (!sc.c_any_with_row[kappa]) continue;
+        const size_t F_k = sc.part.clusters[kappa].fused_total;
+        const size_t A_act_C = bcast_c_fwd_horiz(sc, kappa, ws, s_offs, d_offs, counts);
+        if (sc.A_R > 0) {
+            const int root_col = kappa % sc.nc;
+            ws.panel_a.reserve(sc.A_R * F_k);
+            for (int gi = 0; gi < n_g; ++gi) {
+                if (sc.mycol == root_col) {
+                    const size_t f0 = sc.col_cl_fused_off[sc.col_cluster_pos[kappa]];
+                    launch_copy_col_slice(H_arr[gi]->ptr(), sc.A_R, sc.F_C, f0, F_k, ws.panel_a.ptr());
+                }
+                sa_bcast(sc, ws.panel_a.ptr(), sc.A_R * F_k, root_col, true);
+                if (A_act_C > 0) {
+                    ws.gemm_out.reserve(sc.A_R * A_act_C);
+                    rm_gemm(sc.blas_ctx.handle(), false, false, sc.A_R, A_act_C, F_k,
+                            1.0, ws.panel_a.ptr(), F_k, ws.panel_b.ptr(), A_act_C,
+                            0.0, ws.gemm_out.ptr(), A_act_C);
+                    launch_scatter_add_cols(ws.gemm_out.ptr(), Sigma_arr[gi]->ptr(),
+                                            s_offs, d_offs, counts, sc.A_R, A_act_C, sc.A_C,
+                                            ws.u1, ws.u2, ws.u3);
+                }
+            }
+        }
+    }
+}
+
+// Low-memory path: compute RightPartner per cluster kappa directly into H_panel(A_R x F_kappa) and contract with C_fwd[kappa, active_C]
+inline void run_cwcg_right_partner_hc_direct(const SuperAtomCoefficients &sc, const Buffer<double> &W,
+                                             int n_g, const Buffer<double> *const X_arr[2],
+                                             Buffer<double> *const Sigma_arr[2], Workspace &ws) {
+    const int M = sc.num_clusters();
+    std::vector<size_t> s_offs, d_offs, counts;
+    for (int kappa = 0; kappa < M; ++kappa) {
+        if (!sc.c_any_with_row[kappa]) continue;
+        const size_t F_k = sc.part.clusters[kappa].fused_total;
+        const size_t A_act_C = bcast_c_fwd_horiz(sc, kappa, ws, s_offs, d_offs, counts);
+        if (sc.A_R > 0) {
+            const int root_col = kappa % sc.nc;
+            ws.panel_a.reserve(sc.A_R * F_k);
+            for (int gi = 0; gi < n_g; ++gi) {
+                if (sc.mycol == root_col) {
+                    const size_t ci = sc.col_cluster_pos[kappa];
+                    run_cwcg_right_partner(sc, W, *X_arr[gi], ws.panel_a, F_k, ci, ci + 1,
+                                           sc.col_cl_fused_off[ci], false, ws);
+                }
+                sa_bcast(sc, ws.panel_a.ptr(), sc.A_R * F_k, root_col, true);
+                if (A_act_C > 0) {
+                    ws.gemm_out.reserve(sc.A_R * A_act_C);
+                    rm_gemm(sc.blas_ctx.handle(), false, false, sc.A_R, A_act_C, F_k,
+                            1.0, ws.panel_a.ptr(), F_k, ws.panel_b.ptr(), A_act_C,
+                            0.0, ws.gemm_out.ptr(), A_act_C);
+                    launch_scatter_add_cols(ws.gemm_out.ptr(), Sigma_arr[gi]->ptr(),
+                                            s_offs, d_offs, counts, sc.A_R, A_act_C, sc.A_C,
+                                            ws.u1, ws.u2, ws.u3);
+                }
+            }
+        }
+    }
+}
+
+// CWCG weight_y + CT: streams T_panel(F_kappa x A_C) one row-cluster kappa at a time (zero full T allocation!)
+inline void run_cwcg_weight_y_ct(const SuperAtomCoefficients &sc, const Buffer<double> &W,
+                                 const Buffer<double> &Y, Buffer<double> &Sigma, Workspace &ws) {
+    const int M = sc.num_clusters();
+    std::vector<size_t> active_ri, s_offs, d_offs, counts;
+    for (int kappa = 0; kappa < M; ++kappa) {
+        if (!sc.c_any_with_row[kappa]) continue;
+        const auto &cl_k = sc.part.clusters[kappa];
+        const size_t F_k = cl_k.fused_total;
+
+        // Broadcast C_rev[active_rows, kappa] packed horizontally (F_k x A_active_R) along row
+        const size_t A_act_R = bcast_c_rev_horiz(sc, kappa, ws, active_ri, s_offs, d_offs, counts);
+
+        // Compute T_panel(F_k x A_C) on owner row (myrow == kappa % nr) and broadcast along col
+        if (sc.A_C > 0) {
+            const int root_row = kappa % sc.nr;
+            ws.panel_b.reserve(F_k * sc.A_C);
+            if (sc.myrow == root_row) {
+                const size_t ri_k = sc.row_cluster_pos[kappa];
+                const size_t base_r_fused = sc.row_cl_fused_off[ri_k];
+                std::vector<size_t> r_indices;
+                for (int atom_r : cl_k.members) r_indices.push_back(sc.row_atom_pos.at(atom_r));
+
+                const size_t max_tile_bytes = 128ULL * 1024ULL * 1024ULL;
+                const size_t n_c = sc.local_col_atoms.size();
+                size_t c_beg = 0;
+                while (c_beg < n_c) {
+                    std::vector<TileDesc> y_descs, t_descs;
+                    size_t y_words = 0, tmp_words = 0;
+                    size_t c_end = c_beg;
+                    while (c_end < n_c) {
+                        size_t add_y = 0, add_t = 0;
+                        const size_t v = sc.col_atom_aux[c_end], s = sc.col_atom_ao[c_end];
+                        for (size_t rpos : r_indices) {
+                            add_y += v * s * sc.row_atom_ao[rpos];
+                            add_t += size_t(sc.row_atom_aux[rpos]) * s * sc.row_atom_ao[rpos];
+                        }
+                        if (c_end > c_beg && std::max(y_words + add_y, tmp_words + add_t) * sizeof(double) > max_tile_bytes)
+                            break;
+                        for (size_t rpos : r_indices) {
+                            const int u = sc.row_atom_aux[rpos], p = sc.row_atom_ao[rpos];
+                            const int vi = sc.col_atom_aux[c_end], si = sc.col_atom_ao[c_end];
+                            y_descs.push_back({y_words, sc.row_atom_ao_off[rpos], sc.col_atom_fused_off[c_end], vi, p, si});
+                            t_descs.push_back({tmp_words, sc.row_atom_fused_off[rpos] - base_r_fused, sc.col_atom_ao_off[c_end], u, p, si});
+                            y_words += size_t(vi) * p * si;
+                            tmp_words += size_t(u) * p * si;
+                        }
+                        ++c_end;
+                    }
+                    ws.scratch1.reserve(y_words);
+                    ws.scratch2.reserve(tmp_words);
+                    ws.tile_descs.upload(y_descs);
+                    size_t max_yw = 0;
+                    for (const auto &d : y_descs) max_yw = std::max(max_yw, size_t(d.d0) * d.d1 * d.d2);
+                    dim3 b1(grid1d(max_yw), static_cast<unsigned int>(std::min<size_t>(y_descs.size(), 65535u)));
+                    GPU_LAUNCH(sa_pack_y_tiles, b1, 256, 0, 0,
+                               Y.ptr(), sc.A_R, ws.tile_descs.ptr(), y_descs.size(), ws.scratch1.ptr(), 0);
+
+                    size_t idx = 0;
+                    for (size_t cpos = c_beg; cpos < c_end; ++cpos) {
+                        const size_t v = sc.col_atom_aux[cpos], s = sc.col_atom_ao[cpos];
+                        for (size_t rpos : r_indices) {
+                            const size_t u = sc.row_atom_aux[rpos], p = sc.row_atom_ao[rpos];
+                            const double *W_ptr = W.ptr() + sc.row_atom_aux_off[rpos] * sc.U_C + sc.col_atom_aux_off[cpos];
+                            ws.bg.push(false, false, u, s * p, v,
+                                       W_ptr, sc.U_C, ws.scratch1.ptr() + y_descs[idx].tile_off, s * p,
+                                       ws.scratch2.ptr() + t_descs[idx].tile_off, s * p, false);
+                            ++idx;
+                        }
+                    }
+                    ws.bg.flush(sc.blas_ctx.handle());
+
+                    ws.tile_descs.upload(t_descs);
+                    size_t max_tw = 0;
+                    for (const auto &d : t_descs) max_tw = std::max(max_tw, size_t(d.d0) * d.d1 * d.d2);
+                    dim3 b2(grid1d(max_tw), static_cast<unsigned int>(std::min<size_t>(t_descs.size(), 65535u)));
+                    GPU_LAUNCH(sa_scatter_weight_y_t, b2, 256, 0, 0,
+                               ws.scratch2.ptr(), ws.tile_descs.ptr(), t_descs.size(), ws.panel_b.ptr(), sc.A_C);
+                    c_beg = c_end;
+                }
+            }
+            sa_bcast(sc, ws.panel_b.ptr(), F_k * sc.A_C, root_row, false);
+        }
+
+        if (A_act_R > 0 && sc.A_C > 0) {
+            ws.gemm_out.reserve(A_act_R * sc.A_C);
+            rm_gemm(sc.blas_ctx.handle(), true, false, A_act_R, sc.A_C, F_k,
+                    1.0, ws.panel_a.ptr(), A_act_R, ws.panel_b.ptr(), sc.A_C,
+                    0.0, ws.gemm_out.ptr(), sc.A_C);
+            launch_scatter_add_rows(ws.gemm_out.ptr(), Sigma.ptr(), s_offs, d_offs, counts, sc.A_C, ws.u1, ws.u2, ws.u3);
+        }
+    }
+}
+
+// chi0_cross for col clusters in [cl_begin, cl_end) using Y_chunk(F_chunk x A_R)
+inline void run_chi0_cross_chunk(const SuperAtomCoefficients &sc, const Buffer<double> &X,
+                                 const Buffer<double> &Y_chunk, Buffer<double> &chi0,
+                                 int cl_begin, int cl_end, size_t base_c_fused, Workspace &ws) {
+    if (sc.A_R == 0 || sc.A_C == 0) return;
+    std::vector<size_t> c_indices;
+    for (size_t ci = 0; ci < sc.col_clusters.size(); ++ci) {
+        const int cb = sc.col_clusters[ci];
+        if (cb < cl_begin || cb >= cl_end) continue;
+        for (int atom_c : sc.part.clusters[cb].members) c_indices.push_back(sc.col_atom_pos.at(atom_c));
+    }
+    if (c_indices.empty()) return;
+
+    const size_t max_tile_bytes = 128ULL * 1024ULL * 1024ULL;
+    const size_t n_r = sc.local_row_atoms.size();
+    size_t r_beg = 0;
+    while (r_beg < n_r) {
+        std::vector<TileDesc> x_descs, y_descs;
+        size_t x_words = 0, y_words = 0;
+        size_t r_end = r_beg;
+        while (r_end < n_r) {
+            size_t add_x = 0, add_y = 0;
+            const size_t u = sc.row_atom_aux[r_end], p = sc.row_atom_ao[r_end];
+            for (size_t cpos : c_indices) {
+                add_x += u * p * sc.col_atom_ao[cpos];
+                add_y += size_t(sc.col_atom_aux[cpos]) * p * sc.col_atom_ao[cpos];
+            }
+            if (r_end > r_beg && std::max(x_words + add_x, y_words + add_y) * sizeof(double) > max_tile_bytes)
+                break;
+            for (size_t cpos : c_indices) {
+                const int ui = sc.row_atom_aux[r_end], pi = sc.row_atom_ao[r_end];
+                const int vi = sc.col_atom_aux[cpos], si = sc.col_atom_ao[cpos];
+                x_descs.push_back({x_words, sc.row_atom_fused_off[r_end], sc.col_atom_ao_off[cpos], ui, pi, si});
+                y_descs.push_back({y_words, sc.row_atom_ao_off[r_end], sc.col_atom_fused_off[cpos] - base_c_fused, vi, pi, si});
+                x_words += size_t(ui) * pi * si;
+                y_words += size_t(vi) * pi * si;
+            }
+            ++r_end;
+        }
+        ws.scratch1.reserve(x_words);
+        ws.scratch2.reserve(y_words);
+
+        ws.tile_descs.upload(x_descs);
+        size_t max_xw = 0;
+        for (const auto &d : x_descs) max_xw = std::max(max_xw, size_t(d.d0) * d.d1 * d.d2);
+        dim3 b1(grid1d(max_xw), static_cast<unsigned int>(std::min<size_t>(x_descs.size(), 65535u)));
+        GPU_LAUNCH(sa_pack_x_tiles, b1, 256, 0, 0, X.ptr(), sc.A_C, ws.tile_descs.ptr(), x_descs.size(), ws.scratch1.ptr());
+
+        ws.tile_descs.upload(y_descs);
+        size_t max_yw = 0;
+        for (const auto &d : y_descs) max_yw = std::max(max_yw, size_t(d.d0) * d.d1 * d.d2);
+        dim3 b2(grid1d(max_yw), static_cast<unsigned int>(std::min<size_t>(y_descs.size(), 65535u)));
+        GPU_LAUNCH(sa_pack_y_tiles, b2, 256, 0, 0,
+                   Y_chunk.ptr(), sc.A_R, ws.tile_descs.ptr(), y_descs.size(), ws.scratch2.ptr(), 1);
+
+        size_t idx = 0;
+        for (size_t r = r_beg; r < r_end; ++r) {
+            const size_t u = sc.row_atom_aux[r], p = sc.row_atom_ao[r];
+            for (size_t cpos : c_indices) {
+                const size_t v = sc.col_atom_aux[cpos], s = sc.col_atom_ao[cpos];
+                double *chi_ptr = chi0.ptr() + sc.row_atom_aux_off[r] * sc.U_C + sc.col_atom_aux_off[cpos];
+                ws.bg.push(false, true, u, v, p * s,
+                           ws.scratch1.ptr() + x_descs[idx].tile_off, p * s,
+                           ws.scratch2.ptr() + y_descs[idx].tile_off, p * s,
+                           chi_ptr, sc.U_C, true);
+                ++idx;
+            }
+        }
+        ws.bg.flush(sc.blas_ctx.handle());
+        r_beg = r_end;
+    }
+}
+
+// chi0_direct v2: zero fill-in, zero permute, full-U_R fused Step D-a + NN Step D-b!
+inline void run_chi0_direct(const SuperAtomCoefficients &sc, const Buffer<double> &X,
+                            const Buffer<double> &gp, Buffer<double> &chi0, Workspace &ws) {
+    const int M = sc.num_clusters();
+    const size_t max_chunk_bytes = 256ULL * 1024ULL * 1024ULL;
+    std::vector<size_t> active_ci, s_offs, d_offs, counts;
+
+    for (int kappa = 0; kappa < M; ++kappa) {
+        if (!sc.c_any_with_col[kappa]) continue;
+        const auto &cl_k = sc.part.clusters[kappa];
+        const size_t A_k = cl_k.ao_total;
+
+        // Broadcast X[:, kappa] along row into ws.panel_a (NO permute needed!)
+        if (sc.F_R > 0) {
+            const int root_col = kappa % sc.nc;
+            ws.panel_a.reserve(sc.F_R * A_k);
+            if (sc.mycol == root_col) {
+                const size_t c0 = sc.col_cl_ao_off[sc.col_cluster_pos[kappa]];
+                launch_copy_col_slice(X.ptr(), sc.F_R, sc.A_C, c0, A_k, ws.panel_a.ptr());
+            }
+            sa_bcast(sc, ws.panel_a.ptr(), sc.F_R * A_k, root_col, true);
+        }
+
+        const size_t F_act = bcast_c_rev_row(sc, kappa, 0, M, ws, active_ci, s_offs, d_offs, counts, 0);
+        if (sc.F_R == 0 || F_act == 0) continue;
+
+        const size_t n_r = sc.local_row_atoms.size();
+        for (size_t ai = 0; ai < active_ci.size(); ++ai) {
+            const size_t ci = active_ci[ai];
+            const int cb = sc.col_clusters[ci];
+            const auto &cl_b = sc.part.clusters[cb];
+            const size_t c_panel_off = s_offs[ai] * A_k;
+
+            for (int atom_c : cl_b.members) {
+                // Build exact active q_map for (atom_c, b in kappa) — zero fill-in!
+                std::vector<int> q_map;
+                q_map.reserve(A_k);
+                for (int atom_b : cl_k.members) {
+                    if (!sc.part.atom_c_has(atom_c, atom_b)) continue;
+                    const size_t q0 = sc.part.atom_ao_off.at(atom_b);
+                    const size_t qb = sc.ao_sizes.at(atom_b);
+                    for (size_t q = 0; q < qb; ++q) q_map.push_back(static_cast<int>(q0 + q));
+                }
+                const size_t A_act = q_map.size();
+                if (A_act == 0) continue;
+
+                const size_t cpos = sc.col_atom_pos.at(atom_c);
+                const size_t v_c = static_cast<size_t>(sc.col_atom_aux[cpos]);
+                const size_t s_c = static_cast<size_t>(sc.col_atom_ao[cpos]);
+                const size_t c_ao_off = sc.col_atom_ao_off[cpos];
+                const size_t c_aux_off = sc.col_atom_aux_off[cpos];
+                const size_t c_fused_in_beta = sc.part.atom_fused_off.at(atom_c);
+                const size_t K_dim = s_c * A_act;
+
+                ws.i1.upload(q_map);
+
+                // Compact + transpose C_rev[c, kappa](v_c, s_c, A_k) -> C_comp_T(s_c * A_act, v_c)
+                ws.scratch2.reserve(K_dim * v_c);
+                const double *C_rev_c = ws.panel_b.ptr() + c_panel_off + c_fused_in_beta * A_k;
+                GPU_LAUNCH(sa_compact_c_rev_trans, grid1d(K_dim * v_c), 256, 0, 0,
+                           C_rev_c, ws.i1.ptr(), v_c, s_c, A_k, A_act, ws.scratch2.ptr());
+
+                const size_t bytes_per_u = K_dim * sizeof(double);
+                const size_t max_u_chunk = std::max<size_t>(1, max_chunk_bytes / std::max<size_t>(1, bytes_per_u));
+                const size_t n_q_tiles = (A_act + 63) / 64;
+                const size_t n_s_tiles = (s_c + 15) / 16;
+
+                size_t r_beg = 0;
+                while (r_beg < n_r) {
+                    size_t r_end = r_beg;
+                    size_t U_chunk = 0;
+                    size_t max_u_r = 0;
+                    while (r_end < n_r && (U_chunk == 0 || U_chunk + sc.row_atom_aux[r_end] <= max_u_chunk)) {
+                        U_chunk += sc.row_atom_aux[r_end];
+                        max_u_r = std::max(max_u_r, static_cast<size_t>(sc.row_atom_aux[r_end]));
+                        ++r_end;
+                    }
+                    const size_t u_off = sc.row_atom_aux_off[r_beg];
+                    const size_t n_r_chunk = r_end - r_beg;
+                    const size_t max_u_blocks = (max_u_r + 15) / 16;
+                    ws.scratch1.reserve(U_chunk * K_dim);
+
+                    // Step D-a: fused zero-permute X * gp -> T_c(U_chunk, s_c * A_act)
+                    dim3 blocks(static_cast<unsigned int>(n_q_tiles * n_s_tiles),
+                                static_cast<unsigned int>(std::min<size_t>(n_r_chunk * max_u_blocks, 65535u)));
+                    dim3 threads(64, 4);
+                    GPU_LAUNCH(sa_chi0_direct_step_a, blocks, threads, 0, 0,
+                               ws.panel_a.ptr(), gp.ptr(), ws.scratch1.ptr(),
+                               sc.d_row_fused_off.ptr(), sc.d_row_ao_off.ptr(), sc.d_row_aux_off.ptr(),
+                               sc.d_row_aux.ptr(), sc.d_row_ao.ptr(),
+                               r_beg, n_r_chunk, u_off, max_u_blocks,
+                               A_k, sc.A_C, c_ao_off, s_c,
+                               ws.i1.ptr(), A_act, n_q_tiles);
+
+                    // Step D-b: single NN DGEMM! chi0[u_off:+U_chunk, c] += T_c * C_comp_T
+                    double *Ch = chi0.ptr() + u_off * sc.U_C + c_aux_off;
+                    rm_gemm(sc.blas_ctx.handle(), false, false, U_chunk, v_c, K_dim,
+                            1.0, ws.scratch1.ptr(), K_dim, ws.scratch2.ptr(), v_c,
+                            1.0, Ch, sc.U_C);
+
+                    r_beg = r_end;
+                }
+            }
+        }
+    }
+}
+
+// Compute globally-synchronized col-cluster ranges for chunked Y so Y_chunk <= ~768 MiB per rank.
+inline std::vector<std::pair<int, int>> build_y_chunk_ranges(const SuperAtomCoefficients &sc) {
+    const int M = sc.num_clusters();
+    std::vector<std::pair<int, int>> ranges;
+    if (M == 0) return ranges;
+    size_t max_A_R = 0;
+    for (int r = 0; r < sc.nr; ++r) {
+        size_t a_r = 0;
+        for (int cid = r; cid < M; cid += sc.nr) a_r += sc.part.clusters[cid].ao_total;
+        max_A_R = std::max(max_A_R, a_r);
+    }
+    const size_t max_y_bytes = 768ULL * 1024ULL * 1024ULL;
+    const size_t max_F_chunk = std::max<size_t>(1, max_y_bytes / std::max<size_t>(1, max_A_R * sizeof(double)));
+
+    int beg = 0;
+    while (beg < M) {
+        int end = beg;
+        std::vector<size_t> col_f(sc.nc, 0);
+        while (end < M) {
+            const int c = end % sc.nc;
+            const size_t next_f = col_f[c] + sc.part.clusters[end].fused_total;
+            if (end > beg && next_f > max_F_chunk) break;
+            col_f[c] = next_f;
+            ++end;
+        }
+        ranges.emplace_back(beg, end);
+        beg = end;
+    }
+    return ranges;
+}
+
+inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                               const std::map<int, std::array<double, 3>> &positions,
+                               const Map &c, const Map &w,
+                               int n_g, const Map *const g_maps[2], Map *const sigma_maps[2],
+                               int target_cluster_size, SuperAtomCache &cache) {
+    const auto t0 = std::chrono::steady_clock::now();
+    SuperAtomCoefficients &sc = ensure_cache(grid, ao, aux, positions, c, target_cluster_size, cache);
+    const auto t_cache = std::chrono::steady_clock::now();
+
+    Buffer<double> W_dev;
+    Buffer<double> G_dev[2], Sigma_dev[2], X_dev[2];
+    upload_matrix_2d(grid, sc, w, true, W_dev);
+    for (int gi = 0; gi < n_g; ++gi) {
+        upload_matrix_2d(grid, sc, *g_maps[gi], false, G_dev[gi]);
+        Sigma_dev[gi].reserve(sc.A_R * sc.A_C);
+        if (sc.A_R * sc.A_C > 0)
+            check(GPU_RUNTIME(Memset)(Sigma_dev[gi].ptr(), 0, sc.A_R * sc.A_C * sizeof(double)));
+    }
+
+    Workspace ws;
+    const auto t_x0 = std::chrono::steady_clock::now();
+    for (int gi = 0; gi < n_g; ++gi) compute_x(sc, G_dev[gi], X_dev[gi], ws);
+    const auto t_x1 = std::chrono::steady_clock::now();
+
+    const Buffer<double> *X_ptrs[2] = {&X_dev[0], &X_dev[1]};
+    const Buffer<double> *G_ptrs[2] = {&G_dev[0], &G_dev[1]};
+    Buffer<double> *S_ptrs[2] = {&Sigma_dev[0], &Sigma_dev[1]};
+
+    run_cwcg_term22(sc, W_dev, n_g, X_ptrs, S_ptrs, ws);
+    const auto t_22 = std::chrono::steady_clock::now();
+
+    // Decide collectively whether to split RightPartner+HC to keep peak VRAM low on large supercells.
+    const size_t x_bytes = sc.F_R * sc.A_C * sizeof(double);
+    int local_split = (x_bytes * size_t(n_g) >= 4500000000ULL) ? 1 : 0;
+    int split_h_right = 0;
+    MPI_Allreduce(&local_split, &split_h_right, 1, MPI_INT, MPI_MAX, grid.comm());
+
+    if (split_h_right) {
+        run_cwcg_right_partner_hc_direct(sc, W_dev, n_g, X_ptrs, S_ptrs, ws);
+        for (int gi = 0; gi < n_g; ++gi) X_dev[gi].release();
+        Buffer<double> H_dev[2];
+        for (int gi = 0; gi < n_g; ++gi) {
+            H_dev[gi].reserve(sc.A_R * sc.F_C);
+            if (sc.A_R * sc.F_C > 0)
+                check(GPU_RUNTIME(Memset)(H_dev[gi].ptr(), 0, sc.A_R * sc.F_C * sizeof(double)));
+        }
+        Buffer<double> *H_ptrs[2] = {&H_dev[0], &H_dev[1]};
+        const Buffer<double> *Hc_ptrs[2] = {&H_dev[0], &H_dev[1]};
+        run_cwcg_left_partner(sc, W_dev, n_g, G_ptrs, H_ptrs, ws);
+        run_cwcg_hc(sc, n_g, Hc_ptrs, S_ptrs, ws);
+        for (int gi = 0; gi < n_g; ++gi) H_dev[gi].release();
+    } else {
+        Buffer<double> H_dev[2];
+        for (int gi = 0; gi < n_g; ++gi) {
+            H_dev[gi].reserve(sc.A_R * sc.F_C);
+            if (sc.A_R * sc.F_C > 0)
+                check(GPU_RUNTIME(Memset)(H_dev[gi].ptr(), 0, sc.A_R * sc.F_C * sizeof(double)));
+            run_cwcg_right_partner(sc, W_dev, X_dev[gi], H_dev[gi], sc.F_C, 0, sc.col_clusters.size(), 0, false, ws);
+            X_dev[gi].release();
+        }
+        Buffer<double> *H_ptrs[2] = {&H_dev[0], &H_dev[1]};
+        const Buffer<double> *Hc_ptrs[2] = {&H_dev[0], &H_dev[1]};
+        run_cwcg_left_partner(sc, W_dev, n_g, G_ptrs, H_ptrs, ws);
+        run_cwcg_hc(sc, n_g, Hc_ptrs, S_ptrs, ws);
+        for (int gi = 0; gi < n_g; ++gi) H_dev[gi].release();
+    }
+    const auto t_hc = std::chrono::steady_clock::now();
+
+    // Y + weight_y + CT (done one G at a time to keep peak VRAM minimal)
+    const int M = sc.num_clusters();
+    for (int gi = 0; gi < n_g; ++gi) {
+        Buffer<double> Y_dev;
+        compute_y_chunk(sc, G_dev[gi], 0, M, sc.F_C, 0, Y_dev, ws);
+        run_cwcg_weight_y_ct(sc, W_dev, Y_dev, Sigma_dev[gi], ws);
+        Y_dev.release();
+    }
+    check(GPU_RUNTIME(DeviceSynchronize)());
+    const auto t_ct = std::chrono::steady_clock::now();
+
+    for (int gi = 0; gi < n_g; ++gi) {
+        *sigma_maps[gi] = download_matrix_2d(grid, sc, Sigma_dev[gi], false);
+    }
+    const auto t_end = std::chrono::steady_clock::now();
+
+    if (grid.rank() == 0 && experiment_flag("GDLA_SUPERATOM_AUDIT")) {
+        auto ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        std::fprintf(stderr,
+                     "GDLA_SUPERATOM_CWCG ng=%d N=%zu M=%d g_req=%d g_eff=%d strat=%s "
+                     "atom_dens=%.3f cl_dens=%.3f split=%d "
+                     "cache=%.1fms X=%.1fms T22=%.1fms H+HC=%.1fms Y+CT=%.1fms total=%.1fms\n",
+                     n_g, sc.n_atoms, M, target_cluster_size, sc.part.effective_size, sc.part.strategy.c_str(),
+                     sc.part.atom_c_density, sc.part.cluster_c_density, split_h_right,
+                     ms(t0, t_cache), ms(t_x0, t_x1), ms(t_x1, t_22), ms(t_22, t_hc), ms(t_hc, t_ct), ms(t0, t_end));
+    }
+}
+
+} // namespace superatom_gpu
+
+Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                          const std::map<int, std::array<double, 3>> &positions,
+                          const Map &c, const Map &positive, const Map &negative,
+                          int target_cluster_size, SuperAtomCache &cache) {
+    detail::check_basis(grid, ao, aux);
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, positive, ao, aux, 'G');
+    detail::check_field(grid, negative, ao, aux, 'G');
+    DevicePanelScope collectives(grid);
+    return run_sweep(grid, "super-atom chi0", [&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        SuperAtomCoefficients &sc = superatom_gpu::ensure_cache(grid, ao, aux, positions, c, target_cluster_size, cache);
+        const auto t_cache = std::chrono::steady_clock::now();
+
+        Buffer<double> Gp_dev, Gn_dev, chi0_dev, X_dev, Y_chunk;
+        superatom_gpu::upload_matrix_2d(grid, sc, positive, false, Gp_dev);
+        superatom_gpu::upload_matrix_2d(grid, sc, negative, false, Gn_dev);
+        chi0_dev.reserve(sc.U_R * sc.U_C);
+        if (sc.U_R * sc.U_C > 0)
+            check(GPU_RUNTIME(Memset)(chi0_dev.ptr(), 0, sc.U_R * sc.U_C * sizeof(double)));
+
+        superatom_gpu::Workspace ws;
+        const auto y_ranges = superatom_gpu::build_y_chunk_ranges(sc);
+
+        double ms_x = 0.0, ms_cross = 0.0, ms_direct = 0.0;
+        auto run_pass = [&](const Buffer<double> &gp, const Buffer<double> &gn) {
+            const auto p0 = std::chrono::steady_clock::now();
+            superatom_gpu::compute_x(sc, gn, X_dev, ws);
+            const auto p1 = std::chrono::steady_clock::now();
+            for (const auto &rg : y_ranges) {
+                size_t F_chunk = 0, base_fused = SIZE_MAX;
+                for (size_t ci = 0; ci < sc.col_clusters.size(); ++ci) {
+                    const int cb = sc.col_clusters[ci];
+                    if (cb >= rg.first && cb < rg.second) {
+                        if (base_fused == SIZE_MAX) base_fused = sc.col_cl_fused_off[ci];
+                        F_chunk += sc.part.clusters[cb].fused_total;
+                    }
+                }
+                if (base_fused == SIZE_MAX) base_fused = 0;
+                superatom_gpu::compute_y_chunk(sc, gp, rg.first, rg.second, F_chunk, base_fused, Y_chunk, ws);
+                superatom_gpu::run_chi0_cross_chunk(sc, X_dev, Y_chunk, chi0_dev, rg.first, rg.second, base_fused, ws);
+            }
+            Y_chunk.release();
+            const auto p2 = std::chrono::steady_clock::now();
+            superatom_gpu::run_chi0_direct(sc, X_dev, gp, chi0_dev, ws);
+            const auto p3 = std::chrono::steady_clock::now();
+            ms_x += std::chrono::duration<double, std::milli>(p1 - p0).count();
+            ms_cross += std::chrono::duration<double, std::milli>(p2 - p1).count();
+            ms_direct += std::chrono::duration<double, std::milli>(p3 - p2).count();
+        };
+
+        run_pass(Gp_dev, Gn_dev);
+        run_pass(Gn_dev, Gp_dev);
+        check(GPU_RUNTIME(DeviceSynchronize)());
+        const auto t_comp = std::chrono::steady_clock::now();
+        Map out = superatom_gpu::download_matrix_2d(grid, sc, chi0_dev, true);
+        const auto t_end = std::chrono::steady_clock::now();
+
+        if (grid.rank() == 0 && experiment_flag("GDLA_SUPERATOM_AUDIT")) {
+            auto ms = [](auto a, auto b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            std::fprintf(stderr,
+                         "GDLA_SUPERATOM_CHI0 N=%zu M=%d g_req=%d g_eff=%d strat=%s "
+                         "atom_dens=%.3f cl_dens=%.3f y_chunks=%zu "
+                         "cache=%.1fms X=%.1fms Y+cross=%.1fms direct=%.1fms d2h=%.1fms total=%.1fms\n",
+                         sc.n_atoms, sc.num_clusters(), target_cluster_size, sc.part.effective_size,
+                         sc.part.strategy.c_str(), sc.part.atom_c_density, sc.part.cluster_c_density,
+                         y_ranges.size(), ms(t0, t_cache), ms_x, ms_cross, ms_direct, ms(t_comp, t_end), ms(t0, t_end));
+        }
+        return out;
+    });
+}
+
+void contract_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                               const std::map<int, std::array<double, 3>> &positions,
+                               const Map &c, const Map &w, const Map &g, Map &sigma,
+                               int target_cluster_size, SuperAtomCache &cache) {
+    detail::check_basis(grid, ao, aux);
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, w, ao, aux, 'W');
+    detail::check_field(grid, g, ao, aux, 'G');
+    DevicePanelScope collectives(grid);
+    run_sweep(grid, "super-atom CWCG", [&] {
+        const Map *g_maps[2] = {&g, nullptr};
+        Map *s_maps[2] = {&sigma, nullptr};
+        superatom_gpu::contract_cwcg_impl(grid, ao, aux, positions, c, w, 1, g_maps, s_maps, target_cluster_size, cache);
+    });
+}
+
+void contract_superatom_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                    const std::map<int, std::array<double, 3>> &positions,
+                                    const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                    std::array<Map, 2> &sigma, int target_cluster_size,
+                                    SuperAtomCache &cache) {
+    detail::check_basis(grid, ao, aux);
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, w, ao, aux, 'W');
+    detail::check_field(grid, g0, ao, aux, 'G');
+    detail::check_field(grid, g1, ao, aux, 'G');
+    DevicePanelScope collectives(grid);
+    run_sweep(grid, "super-atom paired CWCG", [&] {
+        const Map *g_maps[2] = {&g0, &g1};
+        Map *s_maps[2] = {&sigma[0], &sigma[1]};
+        superatom_gpu::contract_cwcg_impl(grid, ao, aux, positions, c, w, 2, g_maps, s_maps, target_cluster_size, cache);
+    });
+}

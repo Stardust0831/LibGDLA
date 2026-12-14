@@ -3,6 +3,7 @@
 #include "Pair2D_Contraction.h"
 #include <ddla/ddla.h>
 #include <array>
+#include <map>
 #include <memory>
 
 namespace gdla::contractions::detail::Pair2D {
@@ -35,4 +36,19 @@ using MpiDenseCache = std::shared_ptr<MpiDenseCoefficients>;
 bool try_contract_mpi_dense_cached_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                                const Map &c, const Map &w, const Map &g0, const Map &g1,
                                                std::array<Map,2> &sigma, MpiDenseCache &coefficients);
+struct SuperAtomCoefficients;
+using SuperAtomCache = std::shared_ptr<SuperAtomCoefficients>;
+Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                          const std::map<int, std::array<double, 3>> &positions,
+                          const Map &c, const Map &positive, const Map &negative,
+                          int target_cluster_size, SuperAtomCache &cache);
+void contract_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                               const std::map<int, std::array<double, 3>> &positions,
+                               const Map &c, const Map &w, const Map &g, Map &sigma,
+                               int target_cluster_size, SuperAtomCache &cache);
+void contract_superatom_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                    const std::map<int, std::array<double, 3>> &positions,
+                                    const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                    std::array<Map, 2> &sigma, int target_cluster_size,
+                                    SuperAtomCache &cache);
 } // namespace gdla::contractions::detail::Pair2D

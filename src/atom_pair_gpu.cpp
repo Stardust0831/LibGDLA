@@ -1,6 +1,7 @@
 // Adapted from LibRI. See licenses/LibRI-NOTICE.md.
 // Device implementation for the real, period-one atom-pair CWCG path.
 #include <gdla/contractions/detail/AtomPair_Device.h>
+#include <gdla/contractions/detail/SuperAtom_Clusters.h>
 #include <gdla/pgemm.hpp>
 #include <gdla/gdla_config.h>
 #include "detail/atom_pair_gpu_api.hpp"
@@ -2093,5 +2094,8 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
         return result;
     });
 }
+
+
+#include "detail/superatom_gpu.inc"
 
 } // namespace gdla::contractions::detail::Pair2D

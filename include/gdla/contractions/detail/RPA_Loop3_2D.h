@@ -3,6 +3,7 @@
 #pragma once
 #include "AtomPair_Inputs.h"
 #include "Loop3_2D.h"
+#include "SuperAtom_Clusters.h"
 #include <gdla/gdla_config.h>
 #include <memory>
 
@@ -13,6 +14,11 @@ class RPA_Loop3_2D : public Pair2D::AtomPairInputs {
     using Base=Pair2D::AtomPairInputs;
     int edge_=0;
     bool gpu_requested_ = false;
+    int superatom_cluster_size_ = 0;
+    bool superatom_explicit_ = false;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+    std::map<std::string, Pair2D::SuperAtomCache> superatom_caches_;
+#endif
 
     struct GPUSolver {
         GPUSolver(std::shared_ptr<const Pair2D_Grid> owner_grid,
@@ -43,12 +49,32 @@ public:
         if (grid_) throw std::logic_error("Select chi0 layout before set_parallel");
         edge_=edge;
     }
+    // Opt-in spatial / sparsity-graph super-atom cluster blocking for GPU chi0.
+    // Pass 0 or 1 to disable; values >= 2 group atoms into super-atom clusters.
+    void use_superatom_clusters(int target_size = 8) {
+        if (grid_) throw std::logic_error("Configure super-atom clusters before set_parallel");
+        if (target_size < 0) throw std::invalid_argument("Super-atom cluster size must be non-negative");
+        superatom_cluster_size_ = target_size;
+        superatom_explicit_ = true;
+    }
+    int superatom_cluster_size() const { return superatom_cluster_size_; }
     void set_parallel(const MPI_Comm& comm, const std::map<int, Position>& positions,
                       const std::array<Position, 3>& lattice, const Cell& period) {
         const bool gamma = period == Cell{1,1,1} && !ao_.empty();
         const int mode = gpu_requested_ && !gamma ? -1 : edge_;
         Loop3::detail::validate_options(comm, mode, gpu_requested_);
+        if (!superatom_explicit_) {
+            superatom_cluster_size_ = Pair2D::superatom_env_cluster_size(comm);
+        }
+        int sa_lo = superatom_cluster_size_, sa_hi = superatom_cluster_size_;
+        MPI_Allreduce(MPI_IN_PLACE, &sa_lo, 1, MPI_INT, MPI_MIN, comm);
+        MPI_Allreduce(MPI_IN_PLACE, &sa_hi, 1, MPI_INT, MPI_MAX, comm);
+        if (sa_lo != sa_hi || sa_lo < 0)
+            throw std::invalid_argument("MPI ranks disagree on super-atom cluster size");
         gpu_solver_.reset();
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        superatom_caches_.clear();
+#endif
         Base::set_parallel(comm, positions, lattice, period);
         Pair2D::detail::check_basis(*grid_,ao_,aux_);
         if (gpu_requested_) {
@@ -59,9 +85,18 @@ public:
 #endif
         }
     }
+    void set_Cs(const Native& input, double threshold, const std::string& suffix = "") {
+        Base::set_Cs(input, threshold, suffix);
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        superatom_caches_.erase(suffix);
+#endif
+    }
     void free_Cs(const std::string& suffix = "") {
         Base::free_Cs(suffix);
         if (gpu_solver_) gpu_solver_->contractions.release_gpu_workspace();
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        superatom_caches_.erase(suffix);
+#endif
     }
     void cal_chi0s(const std::array<std::string,3>& suffix={"","",""}) {
         if (!grid_) throw std::logic_error("Call set_parallel before contracting");
@@ -72,6 +107,14 @@ public:
         MPI_Allreduce(MPI_IN_PLACE, &present, 1, MPI_INT, MPI_MIN, grid_->comm());
         if (!present)
             throw std::invalid_argument("Missing C or signed G for Loop3 chi0");
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
+            chi0s = native_output(Pair2D::chi0_superatom_device(*grid_, ao_, aux_, positions_,
+                                                                c->second, positive->second, negative->second,
+                                                                superatom_cluster_size_, superatom_caches_[suffix[0]]));
+            return;
+        }
+#endif
         if (gpu_solver_ && gpu_solver_->grid == grid_) {
             chi0s = native_output(gpu_solver_->contractions.chi0(c->second, positive->second, negative->second));
             return;
