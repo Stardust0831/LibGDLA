@@ -14,8 +14,9 @@ using periodic_detail::Cell;
 using periodic_detail::Basis;
 using Point=std::array<double,3>;
 const std::array<Point,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
-const Basis ao{{3,2},{8,1}}, aux{{3,1},{8,2}};
-const std::map<int,Point> positions{{3,{0,0,0}},{8,{.5,.5,.5}}};
+// verify_held_c swaps in a larger cell for a while.
+Basis ao{{3,2},{8,1}}, aux{{3,1},{8,2}};
+std::map<int,Point> positions{{3,{0,0,0}},{8,{.5,.5,.5}}};
 template<class T> using Input=typename PeriodicPolarizability<T>::Native;
 constexpr const char* layout_env="LIBGDLA_PERIODIC_CHI0_LAYOUT";
 constexpr const char* symmetry_env="LIBGDLA_PERIODIC_CHI0_SYMMETRY";
@@ -289,6 +290,68 @@ void verify_small_arena(int rank,int ranks,Cell period,Layout layout,Symmetry sy
 }
 #endif
 
+// A supercell-like cell: four atoms of each of two species, listed by species
+// as ABACUS lists them, and a short period. The translation grid then cuts the
+// atom pairs between the ranks, so a rank packs the C of a few atoms only and
+// an atom's X comes from the ranks holding it; on the GPU, X batches mix atoms,
+// here also cut by a small arena. Every rank packs less C left than one rank
+// holding all of it.
+template<class T>
+void verify_held_c(int rank,int ranks,bool gpu) {
+    using periodic_detail::ChiBuffer;
+    const auto& ledger=periodic_detail::ChiMemoryLedger::instance();
+    const Basis ao0=ao,aux0=aux;
+    const auto positions0=positions;
+    ao.clear(); aux.clear(); positions.clear();
+    for (int a=0;a<8;++a) {
+        ao[a]=a<4 ? 2 : 1;
+        aux[a]=a<4 ? 1 : 2;
+        positions[a]={.125*a,.25*(a%4),.5*(a%2)};
+    }
+    const Cell period{2,1,1};
+    long long full=0;
+    {
+        PeriodicPolarizability<T> solver(ao,aux);
+        configure(solver,gpu,Layout::automatic,Symmetry::transpose);
+        solver.set_parallel(MPI_COMM_SELF,positions,lattice,period);
+        solver.set_Cs(fixture<T>(0,0,1,period,false),.15,"c");
+        solver.set_Gs_pos(symmetric<T>(fixture<T>(1,0,1,period,false)),.15,"w");
+        solver.set_Gs_neg(symmetric<T>(fixture<T>(2,0,1,period,false)),.15,"g");
+        solver.cal_chi0s({"c","w","g"});
+        full=ledger.peak(ChiBuffer::CLeft);
+    }
+    verify<T>(rank,ranks,period,gpu,Layout::automatic,Symmetry::off,1);
+    long long held=ledger.peak(ChiBuffer::CLeft);
+    verify<T>(rank,ranks,period,gpu,Layout::automatic,Symmetry::transpose,1);
+    held=std::max(held,ledger.peak(ChiBuffer::CLeft));
+    int batched=1;
+#if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
+    if (gpu) {
+        // An arena of half of X and the largest Y group needs at least two X
+        // batches: the batches get the arena less y_reserve, at least that Y.
+        constexpr long long word=sizeof(T);
+        const long long x=ledger.peak(ChiBuffer::DeviceX)/word,y=ledger.peak(ChiBuffer::DeviceY)/word;
+        long long arena=x/2+y+1;
+        MPI_Allreduce(MPI_IN_PLACE,&arena,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
+        char value[64];
+        std::snprintf(value,sizeof value,"%.17g",double(arena*word)/(1024.0*1024.0));
+        setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB",value,1);
+        verify<T>(rank,ranks,period,gpu,Layout::automatic,Symmetry::transpose,1);
+        unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB");
+        held=std::max(held,ledger.peak(ChiBuffer::CLeft));
+        batched=ledger.peak(ChiBuffer::DeviceX)/word<x;
+        MPI_Allreduce(MPI_IN_PLACE,&batched,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    }
+#endif
+    ao=ao0; aux=aux0; positions=positions0;
+    MPI_Allreduce(MPI_IN_PLACE,&held,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&full,1,MPI_LONG_LONG,MPI_MIN,MPI_COMM_WORLD);
+    const int bad=full<=0 || held>=full || !batched;
+    if (!rank) std::cout<<"Held C ranks="<<ranks<<" scalar_bytes="<<sizeof(T)<<" c_left_bytes max="<<held
+                        <<" all="<<full<<" gpu_batched="<<batched<<" bad="<<bad<<std::endl;
+    if (bad) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
 // chi_x_panels cuts X into rounds of at most the budget and splits a
 // translation between its tiles; only a single tile larger than the budget
 // makes a larger round. Every X key lands in one round, an empty cell of a
@@ -552,6 +615,10 @@ int main(int argc,char** argv) {
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::shared_x,Symmetry::hermitian,1);
         verify<std::complex<double>>(rank,ranks,Cell{59,1,1},gpu,Layout::local_y,Symmetry::transpose);
         verify<double>(rank,ranks,Cell{59,2,1},gpu,Layout::translation,Symmetry::automatic,0);
+    }
+    if (ranks>1 && x_transport) {
+        verify_held_c<double>(rank,ranks,gpu);
+        verify_held_c<std::complex<double>>(rank,ranks,gpu);
     }
     // Host X in rounds of a few panels, and closures that gather the right
     // layout of C from its left layout, on the shared, atom-pair and local-y routes.

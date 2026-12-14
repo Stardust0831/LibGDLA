@@ -180,6 +180,21 @@ ChiSite<T> pack_chi_site(const std::vector<const std::pair<const Key,RI::Tensor<
     return a;
 }
 
+// The shape of an atom whose C this rank does not hold: its neighbour keys,
+// in key order as pack_chi_site lays them out, and their AO widths.
+template<class T>
+ChiSite<T> chi_site_shape(int aux,int ao,const std::vector<Key>& keys,const Basis& basis) {
+    ChiSite<T> a;
+    a.aux=aux; a.ao=ao;
+    for (const auto& k:keys) {
+        const int width=int(basis.at(k[1]));
+        if (width>INT_MAX-a.width) throw std::length_error("Periodic chi0 AO panel too wide");
+        a.neighbors.push_back({k,a.width,width});
+        a.width+=width;
+    }
+    return a;
+}
+
 // X_A,K(V) = sum_(I,T) C_A,I(T) G_I,K(V-T).
 // In the crossed term the right C uses G_K,I(T-V) with a plain transpose.
 template<class T> struct ChiHalfPanel {
@@ -294,6 +309,8 @@ template<class T,class Target>
 void chi_half_compute(const std::vector<ChiHalfPanel<T>>& panels,const std::vector<std::size_t>& tasks,
                       const ChiTiles<T>& gs,Cell period,bool reverse,Target&& target) {
     if (tasks.empty()) return;
+    for (const auto i:tasks)
+        if (panels[i].site->left.empty()) throw std::logic_error("Periodic chi0 half product of an atom whose C is not held");
     ChiWorkerErrors errors;
 #ifdef _OPENMP
     const std::size_t threads=std::size_t(omp_get_max_threads());
@@ -479,6 +496,14 @@ std::vector<ChiHalfPanel<T>> chi_x_panels(const std::map<int,ChiSite<T>>& sites,
     return panels;
 }
 
+// The least loaded of the allowed ranks, the first of them on ties.
+inline std::size_t chi_least_loaded(const std::vector<int>& allowed,const std::vector<std::size_t>& load) {
+    auto p=std::size_t(allowed.front());
+    for (const int q:allowed)
+        if (load[std::size_t(q)]<load[p]) p=std::size_t(q);
+    return p;
+}
+
 // Holds one round of direct X tiles. Each panel of a round is computed by one
 // rank (see produce) into that rank's segment; the segments follow rank
 // order, so one in-place MPI_Allgatherv completes the round on every rank.
@@ -487,6 +512,8 @@ std::vector<ChiHalfPanel<T>> chi_x_panels(const std::map<int,ChiSite<T>>& sites,
 template<class T> class ChiXRounds {
     std::vector<ChiHalfPanel<T>> panels_;
     std::vector<std::size_t> ends_,column_,mine_,producer_;
+    // Ranks allowed to produce each left atom's panels; null allows every rank.
+    const std::map<int,std::vector<int>>* producers_=nullptr;
     std::vector<T> buffer_;
     std::vector<int> counts_,displs_;
     std::vector<std::pair<Key,std::size_t>> index_;
@@ -501,9 +528,13 @@ public:
     std::size_t panels() const { return panels_.size(); }
     std::size_t capacity_bytes() const { return buffer_.size()*sizeof(T); }
     // Allocates the largest round up front so that later steps cannot fail locally.
-    void plan(std::vector<ChiHalfPanel<T>> panels,std::vector<std::size_t> ends,int ranks) {
+    // producers, if given, lists for each left atom the ranks that may produce
+    // its panels (the ranks holding its C); it must outlive the rounds.
+    void plan(std::vector<ChiHalfPanel<T>> panels,std::vector<std::size_t> ends,int ranks,
+              const std::map<int,std::vector<int>>* producers=nullptr) {
         panels_=std::move(panels);
         ends_=std::move(ends);
+        producers_=producers;
         std::size_t most=0;
         for (std::size_t r=0;r<ends_.size();++r) {
             std::size_t n=0;
@@ -520,9 +551,9 @@ public:
     void produce(std::size_t r,const ChiTiles<T>& gs,Cell period,int rank,int ranks) {
         const std::size_t lo=first(r),hi=ends_[r];
         // The panels go to ranks by GEMM cost, the largest first to the least
-        // loaded rank, so that ranks stay even when the atoms' panels differ
-        // in cost (alternating species would otherwise land on fixed ranks).
-        // Every rank computes the same assignment.
+        // loaded rank allowed to produce it, so that ranks stay even when the
+        // atoms' panels differ in cost (alternating species would otherwise
+        // land on fixed ranks). Every rank computes the same assignment.
         auto cost=[&](std::size_t i) {
             const auto& a=*panels_[i].site;
             return std::size_t(a.aux)*a.ao*std::size_t(panels_[i].width)*std::size_t(a.width);
@@ -535,7 +566,8 @@ public:
         });
         producer_.assign(hi-lo,0);
         for (const auto i:order) {
-            const auto p=std::size_t(std::min_element(load.begin(),load.end())-load.begin());
+            const auto p=producers_ ? chi_least_loaded(producers_->at(panels_[i].columns.front().key[0]),load)
+                                    : std::size_t(std::min_element(load.begin(),load.end())-load.begin());
             producer_[i-lo]=p;
             load[p]+=cost(i);
         }
@@ -589,6 +621,8 @@ template<class T,class Find>
 bool chi_close(const Key& k,const ChiSite<T>& a,const ChiSite<T>& b,Cell period,Find&& find,
                const T* g,const T* y,T* out,bool have,ChiCloseScratch<T>& s) {
     const int u=a.aux,p=a.ao,v=b.aux,q=b.ao;
+    if (g && b.left.empty() && b.right.empty())
+        throw std::logic_error("Periodic chi0 closure of an atom whose C is not held");
     if (g) {
         const std::size_t stride=std::size_t(b.width)*q;
         for (const auto& e:b.neighbors) {
@@ -687,7 +721,8 @@ public:
 #if GDLA_HAS_CHI0_KERNELS
     bool add_resident_sign(const Sites& sites,const std::set<int>& left,const std::set<int>& right,
                            const Basis& ao,Cell period,const ChiTiles<T>& inner,const ChiTiles<T>& outer,
-                           bool stream_y,MPI_Comm shared_x,std::size_t arena_words);
+                           bool stream_y,MPI_Comm shared_x,std::size_t arena_words,
+                           const std::map<int,std::vector<int>>* producers=nullptr);
 #endif
     void finish(Native<T>& result) {
         host_left_.resize(output_.size());

@@ -67,7 +67,8 @@ public:
 template<class T>
 bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<int>& left,
         const std::set<int>& right,const Basis& ao,Cell period,const ChiTiles<T>& inner,
-        const ChiTiles<T>& outer,bool stream_y,MPI_Comm shared_x,std::size_t arena_words) {
+        const ChiTiles<T>& outer,bool stream_y,MPI_Comm shared_x,std::size_t arena_words,
+        const std::map<int,std::vector<int>>* producers) {
     static_assert(sizeof(T)==4 || sizeof(T)==8 || sizeof(T)==16,"Unsupported chi0 GPU scalar");
     using Layout=typename ChiResidentField<T>::Layout;
     using Panels=std::vector<ChiHalfPanel<T>>;
@@ -101,9 +102,13 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         Layout layout;
         std::vector<Output*> outputs;
     };
-    struct XBatch {
+    // The outputs of one left atom A on this rank that a batch closes.
+    struct Segment {
         std::size_t first=0,last=0;
         std::set<int> partners;  // atoms K of its X_{A,K}; empty means all
+    };
+    struct XBatch {
+        std::vector<Segment> segments;
         Panels panels;
         Layout layout;
         std::vector<int> offsets;
@@ -121,22 +126,122 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     // it holds, so each crossed term is formed once.
     auto plan_crossed=[&](XBatch& batch) {
         if (batch.layout.words==0) return true;
-        std::map<int,std::vector<Output*>> by_site;
-        for (std::size_t i=batch.first;i<batch.last;++i) {
-            auto& out=outputs_[i];
-            if (batch.layout.offsets.count(*out.key)) by_site[(*out.key)[1]].push_back(&out);
-        }
-        for (auto& [atom,owned]:by_site) {
-            std::set<Key> required;
-            for (const auto* out:owned) required.insert(crossed_key(*out->key));
-            batch.crossed.push_back({chi_half_panels(sites,outer,{atom},ao,period,true,&required),
-                                     {},std::move(owned)});
+        // One group per atom pair (A,B), the unit y_reserve bounds.
+        for (const auto& segment:batch.segments) {
+            std::map<int,std::vector<Output*>> by_site;
+            for (std::size_t i=segment.first;i<segment.last;++i) {
+                auto& out=outputs_[i];
+                if (batch.layout.offsets.count(*out.key)) by_site[(*out.key)[1]].push_back(&out);
+            }
+            for (auto& [atom,owned]:by_site) {
+                std::set<Key> required;
+                for (const auto* out:owned) required.insert(crossed_key(*out->key));
+                batch.crossed.push_back({chi_half_panels(sites,outer,{atom},ao,period,true,&required),
+                                         {},std::move(owned)});
+            }
         }
         for (auto& group:batch.crossed) {
             if (!group.layout.append(group.panels,budget-x_peak)) return false;
             y_peak=std::max(y_peak,group.layout.words);
         }
         return true;
+    };
+    // When each rank holds the C of only some atoms, the panels of an atom
+    // are produced by the ranks holding it (producers). Batches then mix
+    // atoms: each takes an equal share from every producer's queue, in panel
+    // order and whole partner blocks where they fit, so that all ranks
+    // produce in every batch. A batch holds at most the X of the largest
+    // atom, as one atom per batch would, so the arena does not grow. Each
+    // atom of a batch becomes a segment of the outputs this rank closes.
+    auto plan_held=[&](Panels& panels,auto&& panel_words,std::size_t x_budget) {
+        const auto n=std::size_t(ranks);
+        std::vector<std::vector<std::size_t>> queue(n);
+        std::vector<std::size_t> load(n,0);
+        for (std::size_t i=0;i<panels.size();++i) {
+            const auto p=chi_least_loaded(producers->at(panels[i].columns.front().key[0]),load);
+            load[p]+=panel_words(i);
+            queue[p].push_back(i);
+        }
+        std::map<int,std::pair<std::size_t,std::size_t>> range;
+        for (std::size_t i=0;i<outputs_.size();) {
+            const int atom=(*outputs_[i].key)[0];
+            std::size_t j=i;
+            while (j<outputs_.size() && (*outputs_[j].key)[0]==atom) ++j;
+            range[atom]={i,j};
+            i=j;
+        }
+        auto block_end=[&](const std::vector<std::size_t>& q,std::size_t at) {
+            const auto& k=panels[q[at]].columns.front().key;
+            std::size_t end=at;
+            while (end<q.size() && panels[q[end]].columns.front().key[0]==k[0] &&
+                   panels[q[end]].columns.front().key[1]==k[1]) ++end;
+            return end;
+        };
+        std::map<int,std::size_t> atom_words;
+        for (std::size_t i=0;i<panels.size();++i) atom_words[panels[i].columns.front().key[0]]+=panel_words(i);
+        std::size_t cap=0;
+        for (const auto& [atom,words]:atom_words) cap=std::max(cap,words);
+        cap=std::min(cap,x_budget);
+        const std::size_t share=cap/n;
+        std::vector<std::size_t> next(n,0);
+        for (;;) {
+            std::vector<std::vector<std::size_t>> taken(n);
+            std::vector<std::size_t> mine(n,0);
+            std::size_t words=0;
+            auto take=[&](std::size_t p,std::size_t i) {
+                taken[p].push_back(queue[p][i]);
+                mine[p]+=panel_words(queue[p][i]);
+                words+=panel_words(queue[p][i]);
+            };
+            // A producer whose next panel exceeds its share takes that panel
+            // first, so that it is not starved. The batch stays within the cap,
+            // except that a first panel may exceed it (not the arena) and then
+            // fills the batch alone.
+            for (std::size_t p=0;p<n;++p) {
+                if (next[p]==queue[p].size()) continue;
+                const auto w=panel_words(queue[p][next[p]]);
+                if (w>share && (words==0 ? w<=x_budget : words+w<=cap)) take(p,next[p]++);
+            }
+            for (std::size_t p=0;p<n;++p) {
+                const auto& q=queue[p];
+                while (next[p]<q.size()) {
+                    const auto end=block_end(q,next[p]);
+                    std::size_t block=0;
+                    for (auto i=next[p];i<end;++i) block+=panel_words(q[i]);
+                    if (mine[p]+block<=share && words+block<=cap) {
+                        while (next[p]<end) take(p,next[p]++);
+                        continue;
+                    }
+                    // A block larger than the share is cut between its panels.
+                    while (next[p]<end && mine[p]+panel_words(q[next[p]])<=share &&
+                           words+panel_words(q[next[p]])<=cap) take(p,next[p]++);
+                    break;
+                }
+            }
+            if (words==0) {
+                for (std::size_t p=0;p<n;++p)
+                    if (next[p]<queue[p].size()) return false;  // a panel exceeds the arena
+                return true;
+            }
+            auto& batch=batches.emplace_back();
+            std::map<int,std::set<int>> partners;
+            for (const auto& ids:taken)
+                for (const auto i:ids)
+                    for (const auto& col:panels[i].columns) partners[col.key[0]].insert(col.key[1]);
+            for (auto& [atom,atoms]:partners) {
+                const auto it=range.find(atom);
+                if (it!=range.end()) batch.segments.push_back({it->second.first,it->second.second,std::move(atoms)});
+            }
+            batch.offsets.push_back(0);
+            for (std::size_t p=0;p<n;++p) {
+                Panels owned;
+                for (const auto i:taken[p]) owned.push_back(std::move(panels[i]));
+                if (!batch.layout.append(owned,budget)) return false;
+                batch.offsets.push_back(int(batch.layout.words));
+                if (int(p)==rank) batch.panels=std::move(owned);
+            }
+            x_peak=std::max(x_peak,batch.layout.words);
+        }
     };
     auto plan_half=[&] {
         auto panels=chi_half_panels(sites,inner,left,ao,period,false,nullptr,true);
@@ -162,7 +267,8 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         auto panel_words=[&](std::size_t i) {
             return std::size_t(panels[i].site->aux)*panels[i].site->ao*panels[i].width;
         };
-        for (int atom:left) {
+        if (producers && !plan_held(panels,panel_words,x_budget)) return false;
+        if (!producers) for (int atom:left) {
             const std::size_t first=output;
             while (output<outputs_.size() && (*outputs_[output].key)[0]==atom) ++output;
             const std::size_t begin=panel;
@@ -183,10 +289,11 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                     break;
                 }
                 auto& batch=batches.emplace_back();
-                batch.first=first;
-                batch.last=output;
+                auto& segment=batch.segments.emplace_back();
+                segment.first=first;
+                segment.last=output;
                 for (std::size_t i=lo;i<hi;++i)
-                    for (const auto& col:panels[i].columns) batch.partners.insert(col.key[1]);
+                    for (const auto& col:panels[i].columns) segment.partners.insert(col.key[1]);
                 std::vector<Panels> owned(ranks);
                 for (std::size_t i=lo;i<hi;++i) owned[i%ranks].push_back(std::move(panels[i]));
                 batch.offsets.push_back(0);
@@ -321,11 +428,27 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         // One pair has fixed dimensions. Close disjoint R outputs together and
         // process the reduction slices in order so beta=1 updates never race.
         std::optional<ChiTimer> timer(std::in_place,ChiPhase::Close);
-        for (std::size_t first=batch.first;first<batch.last;) {
+        // The pair runs of every segment, by right atom B, so that a batch of
+        // several left atoms transposes the right layout of each B once.
+        struct PairRun { std::size_t first,last; const Segment* segment; };
+        std::vector<PairRun> runs;
+        for (const auto& segment:batch.segments)
+            for (std::size_t first=segment.first;first<segment.last;) {
+                std::size_t last=first+1;
+                while (last<segment.last && outputs_[last].a==outputs_[first].a &&
+                       outputs_[last].b==outputs_[first].b) ++last;
+                runs.push_back({first,last,&segment});
+                first=last;
+            }
+        // std::sort allocates nothing (a failed temporary buffer would not throw).
+        std::sort(runs.begin(),runs.end(),[&](const PairRun& x,const PairRun& y) {
+            return std::make_pair((*outputs_[x.first].key)[1],x.first)<std::make_pair((*outputs_[y.first].key)[1],y.first);
+        });
+        for (const auto& run:runs) {
+            const std::size_t first=run.first,last=run.last;
+            const auto& segment=*run.segment;
             const auto& a=*outputs_[first].a;
             const auto& b=*outputs_[first].b;
-            std::size_t last=first+1;
-            while (last<batch.last && outputs_[last].a==&a && outputs_[last].b==&b) ++last;
             const std::size_t scratch_per_column=std::size_t(a.aux)*(std::size_t(a.ao)+b.ao);
             const int slice=int(std::clamp(scratch_limit/scratch_per_column/4,std::size_t(1),std::size_t(128)));
             const int stride=count({std::size_t(b.width),std::size_t(b.ao)});
@@ -333,11 +456,11 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
             // the partners of this batch own one column range of B; slicing
             // from its start keeps every slice within the batch.
             int cols_lo=0,cols_hi=b.width;
-            if (!batch.partners.empty()) {
+            if (!segment.partners.empty()) {
                 cols_lo=b.width;
                 cols_hi=0;
                 for (const auto& e:b.neighbors)
-                    if (batch.partners.count(e.key[1])) {
+                    if (segment.partners.count(e.key[1])) {
                         cols_lo=std::min(cols_lo,e.offset);
                         cols_hi=std::max(cols_hi,e.offset+e.width);
                     }
@@ -405,7 +528,6 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                 }
                 lo=hi;
             }
-            first=last;
         }
 
         timer.reset();
@@ -443,7 +565,8 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         }
         if (!stream_y) {
             std::vector<Output*> owned;
-            for (std::size_t i=batch.first;i<batch.last;++i) owned.push_back(&outputs_[i]);
+            for (const auto& segment:batch.segments)
+                for (std::size_t i=segment.first;i<segment.last;++i) owned.push_back(&outputs_[i]);
             close_crossed(whole_y.layout,owned);
         }
     };
