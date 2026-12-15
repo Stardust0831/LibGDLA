@@ -123,5 +123,52 @@ public:
         Loop3::Contractions solver(*grid_, dims, dims, edge_, gpu_requested_);
         chi0s = native_output(solver.chi0(c->second, positive->second, negative->second));
     }
+    // Opt-in multi-tau batched chi0: amortizes C broadcasts and compaction across multiple (G+, G-) pairs.
+    std::vector<Native> cal_chi0s_batch(const std::vector<std::array<std::string, 3>>& suffixes) {
+        if (!grid_) throw std::logic_error("Call set_parallel before contracting");
+        std::vector<Native> results;
+        results.reserve(suffixes.size());
+        if (suffixes.empty()) return results;
+#if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
+        if (gpu_requested_ && edge_ == 0 && superatom_cluster_size_ >= 2) {
+            std::size_t i = 0;
+            while (i < suffixes.size()) {
+                const std::string& c_suf = suffixes[i][0];
+                std::size_t j = i;
+                while (j < suffixes.size() && suffixes[j][0] == c_suf) ++j;
+                const auto c = inputs_.find("Cs_" + c_suf);
+                int present = (c != inputs_.end()) ? 1 : 0;
+                std::vector<const Pair2D::Map*> pos_ptrs, neg_ptrs;
+                pos_ptrs.reserve(j - i);
+                neg_ptrs.reserve(j - i);
+                for (std::size_t k = i; k < j; ++k) {
+                    const auto positive = inputs_.find("Gs_pos_" + suffixes[k][1]);
+                    const auto negative = inputs_.find("Gs_neg_" + suffixes[k][2]);
+                    if (positive == inputs_.end() || negative == inputs_.end()) {
+                        present = 0;
+                    } else {
+                        pos_ptrs.push_back(&positive->second);
+                        neg_ptrs.push_back(&negative->second);
+                    }
+                }
+                MPI_Allreduce(MPI_IN_PLACE, &present, 1, MPI_INT, MPI_MIN, grid_->comm());
+                if (!present)
+                    throw std::invalid_argument("Missing C or signed G for Loop3 chi0 batch");
+                auto maps = Pair2D::chi0_superatom_batch_device(
+                    *grid_, ao_, aux_, positions_, c->second, pos_ptrs, neg_ptrs,
+                    superatom_cluster_size_, superatom_caches_[c_suf]);
+                for (auto& m : maps) results.push_back(native_output(std::move(m)));
+                i = j;
+            }
+            if (!results.empty()) chi0s = results.back();
+            return results;
+        }
+#endif
+        for (const auto& sfx : suffixes) {
+            cal_chi0s(sfx);
+            results.push_back(chi0s);
+        }
+        return results;
+    }
 };
 }

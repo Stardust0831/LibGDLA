@@ -42,6 +42,12 @@ Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                           const std::map<int, std::array<double, 3>> &positions,
                           const Map &c, const Map &positive, const Map &negative,
                           int target_cluster_size, SuperAtomCache &cache);
+std::vector<Map> chi0_superatom_batch_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                             const std::map<int, std::array<double, 3>> &positions,
+                                             const Map &c,
+                                             const std::vector<const Map *> &positives,
+                                             const std::vector<const Map *> &negatives,
+                                             int target_cluster_size, SuperAtomCache &cache);
 void contract_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                                const std::map<int, std::array<double, 3>> &positions,
                                const Map &c, const Map &w, const Map &g, Map &sigma,

@@ -326,6 +326,73 @@ int main(int argc, char **argv) {
         run_case(MPI_COMM_WORLD, use_gpu, "hetero_n11_c3", 11, ao, aux, 11.0, 3);
     }
 
+    // Case 2b: Multi-tau batched chi0 (B=3) matches single cal_chi0s to < 1e-12
+    {
+        Basis ao, aux;
+        for (int i = 0; i < 12; ++i) { ao[i] = 4; aux[i] = 9; }
+        std::map<int, Position> pos;
+        for (int i = 0; i < 12; ++i)
+            pos[i] = {static_cast<double>((i % 3) * 3.0), static_cast<double>(((i / 3) % 2) * 3.0), static_cast<double>((i / 6) * 3.0)};
+        std::array<Position, 3> lattice = {Position{9.0, 0.0, 0.0}, Position{0.0, 6.0, 0.0}, Position{0.0, 0.0, 6.0}};
+        Cell period{1, 1, 1};
+
+        int nprocs = 1;
+        MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+        auto make_local_c = [&](double scale) {
+            Native C;
+            for (int a = rank; a < 12; a += nprocs) {
+                for (int b = 0; b < 12; ++b) {
+                    if ((a + b) % 3 == 0 || a == b) {
+                        Tensor<double> t({aux[a], ao[a], ao[b]});
+                        for (size_t k = 0; k < t.shape.get_shape_all(); ++k)
+                            t.ptr()[k] = scale * std::sin(0.17 * (a * 31 + b * 17 + k + 1));
+                        C[a][{b, {0, 0, 0}}] = std::move(t);
+                    }
+                }
+            }
+            return C;
+        };
+        auto make_local_g = [&](double shift) {
+            Native G;
+            for (int a = rank; a < 12; a += nprocs) {
+                for (int b = 0; b < 12; ++b) {
+                    Tensor<double> t({ao[a], ao[b]});
+                    for (size_t k = 0; k < t.shape.get_shape_all(); ++k)
+                        t.ptr()[k] = std::cos(shift + 0.13 * (a * 19 + b * 23 + k + 1));
+                    G[a][{b, {0, 0, 0}}] = std::move(t);
+                }
+            }
+            return G;
+        };
+
+        Native C_loc = make_local_c(0.5);
+        Polarizability rpa_ref, rpa_bat;
+        rpa_ref.use_atom_pairs(ao, aux); rpa_ref.use_gpu(use_gpu); rpa_ref.use_superatom_clusters(0);
+        rpa_ref.set_parallel(MPI_COMM_WORLD, pos, lattice, period); rpa_ref.set_Cs(C_loc, 0.0);
+        rpa_bat.use_atom_pairs(ao, aux); rpa_bat.use_gpu(use_gpu); rpa_bat.use_superatom_clusters(4);
+        rpa_bat.set_parallel(MPI_COMM_WORLD, pos, lattice, period); rpa_bat.set_Cs(C_loc, 0.0);
+
+        std::vector<std::array<std::string, 3>> sfxs;
+        std::vector<Native> refs;
+        for (int t = 0; t < 3; ++t) {
+            std::string sp = "p" + std::to_string(t);
+            std::string sn = "n" + std::to_string(t);
+            Native Gp = make_local_g(0.3 * t + 0.1);
+            Native Gn = make_local_g(0.7 * t + 0.5);
+            rpa_ref.set_Gs_pos(Gp, 0.0, sp); rpa_ref.set_Gs_neg(Gn, 0.0, sn);
+            rpa_bat.set_Gs_pos(Gp, 0.0, sp); rpa_bat.set_Gs_neg(Gn, 0.0, sn);
+            rpa_ref.cal_chi0s({"", sp, sn});
+            refs.push_back(rpa_ref.chi0s);
+            sfxs.push_back({"", sp, sn});
+        }
+        auto outs = rpa_bat.cal_chi0s_batch(sfxs);
+        require_true(MPI_COMM_WORLD, outs.size() == 3, "cal_chi0s_batch output count mismatch");
+        double max_err = 0.0;
+        for (int t = 0; t < 3; ++t) max_err = std::max(max_err, max_diff_native(MPI_COMM_WORLD, refs[t], outs[t]));
+        if (rank == 0) std::printf("PASS case=chi0_batch_b3_n12_c4 gpu=%d max_err=%.2e\n", int(use_gpu), max_err);
+        require_true(MPI_COMM_WORLD, max_err < 1e-12, "cal_chi0s_batch error exceeded 1e-12");
+    }
+
     // Case 3: Small edge case where cluster_size > N / nr (tests effective clamping)
     {
         Basis ao, aux;

@@ -152,6 +152,7 @@ int main(int argc, char **argv) {
     int iters = 2;
     bool dummy_coords = false;
     bool check_err = true;
+    int chi0_batch = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -164,6 +165,7 @@ int main(int argc, char **argv) {
         else if (arg == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
         else if (arg == "--dummy-coords") dummy_coords = true;
         else if (arg == "--no-check") check_err = false;
+        else if (arg == "--batch" && i + 1 < argc) chi0_batch = std::stoi(argv[++i]);
     }
 
     const DiamondCell cell = make_diamond_supercell(n_atoms);
@@ -385,6 +387,67 @@ int main(int argc, char **argv) {
             if (rank == 0) {
                 std::printf("[GW_PAIR] g=%2d | cold=%7.3fs | warm=%7.3fs | speedup=%5.2fx | eff_TFLOP/s/DCU=%5.3f | max_err=%.2e\n",
                             g, t_cold, t_warm, base_warm / t_warm, tflops_per_dcu, err);
+                std::fflush(stdout);
+            }
+        }
+    }
+
+    // 4. Multi-tau Batched CHI0 Benchmark (--batch B or --mode chi0_batch)
+    if (chi0_batch >= 2 || mode == "chi0_batch") {
+        const int B = std::max(2, chi0_batch);
+        std::vector<Native> Gp_list(B), Gn_list(B);
+        for (int t = 0; t < B; ++t) {
+            for (int a = rank; a < n_atoms; a += nprocs) {
+                for (int b = 0; b < n_atoms; ++b) {
+                    Tensor<double> tp({ao_dim, ao_dim}), tn({ao_dim, ao_dim});
+                    for (size_t k = 0; k < ao_dim * ao_dim; ++k) {
+                        tp.ptr()[k] = 0.05 * std::sin(0.11 * (t + 1) + 0.07 * (a * 13 + b * 7 + k + 1));
+                        tn.ptr()[k] = 0.05 * std::cos(0.19 * (t + 1) + 0.05 * (a * 11 + b * 17 + k + 1));
+                    }
+                    Gp_list[t][a][{b, {0, 0, 0}}] = std::move(tp);
+                    Gn_list[t][a][{b, {0, 0, 0}}] = std::move(tn);
+                }
+            }
+        }
+        std::vector<Native> ref_batch;
+        double base_warm = 0.0;
+        for (int g : clusters) {
+            Polarizability rpa;
+            rpa.use_atom_pairs(ao, aux);
+            rpa.use_gpu(true);
+            rpa.use_superatom_clusters(g);
+            rpa.set_parallel(MPI_COMM_WORLD, passed_pos, cell.lattice, period);
+            rpa.set_Cs(C_loc, 0.0);
+            std::vector<std::array<std::string, 3>> sfxs;
+            for (int t = 0; t < B; ++t) {
+                std::string sp = "bp" + std::to_string(t);
+                std::string sn = "bn" + std::to_string(t);
+                rpa.set_Gs_pos(Gp_list[t], 0.0, sp);
+                rpa.set_Gs_neg(Gn_list[t], 0.0, sn);
+                sfxs.push_back({"", sp, sn});
+            }
+            std::vector<Native> outs;
+            auto run_once = [&] { outs = rpa.cal_chi0s_batch(sfxs); };
+            double t_cold = bench_timer(run_once);
+            double t_warm = t_cold;
+            if (iters > 1) {
+                double sum = 0.0;
+                for (int it = 1; it < iters; ++it) sum += bench_timer(run_once);
+                t_warm = sum / static_cast<double>(iters - 1);
+            }
+            double err = 0.0;
+            if (g == clusters.front()) {
+                if (check_err) ref_batch = outs;
+                base_warm = t_warm;
+            } else if (check_err && ref_batch.size() == outs.size()) {
+                for (int t = 0; t < B; ++t)
+                    err = std::max(err, max_diff_native(MPI_COMM_WORLD, ref_batch[t], outs[t]));
+            }
+            const double per_tau_warm = t_warm / static_cast<double>(B);
+            const double tflops_per_dcu = (static_cast<double>(B) * chi0_flops * 1e-12) / (t_warm * nprocs);
+            if (rank == 0) {
+                std::printf("[CHI0_B%d] g=%2d | cold=%7.3fs | warm=%7.3fs (%.3fs/tau) | speedup=%5.2fx | eff_TFLOP/s/DCU=%5.3f | max_err=%.2e\n",
+                            B, g, t_cold, t_warm, per_tau_warm, base_warm / t_warm, tflops_per_dcu, err);
                 std::fflush(stdout);
             }
         }
