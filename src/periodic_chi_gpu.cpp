@@ -1,5 +1,5 @@
-#include <gdla/contractions/detail/periodic_chi_copy.hpp>
 #include "detail/atom_pair_gpu_api.hpp"
+#include <gdla/contractions/detail/periodic_chi_copy.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -8,6 +8,14 @@
 
 namespace gdla::contractions::periodic_detail {
 namespace {
+
+__global__ void rotate_x(double* x,const ChiXJob* jobs,const ChiXRow* rows,const ChiXEntry* entries) {
+    const auto job=jobs[blockIdx.y];
+    const int plane=job.dim[1]*job.dim[2];
+    const unsigned size=job.dim[0]*plane;
+    for (unsigned i=blockIdx.x*blockDim.x+threadIdx.x;i<size;i+=blockDim.x*gridDim.x)
+        x[job.dst+i]=chi_x_element(job,rows,entries,x+job.src,i/plane,i%plane/job.dim[2],i%job.dim[2]);
+}
 
 template<class Word,class Index>
 __global__ void copy_tiles(const ChiCopy* copies) {
@@ -33,6 +41,24 @@ __global__ void copy_tiles(const ChiCopy* copies) {
 }
 
 } // namespace
+
+void restore_chi_x(void* stream,double* x,const ChiXJob* jobs,std::size_t count,
+                   const ChiXRow* rows,const ChiXEntry* entries) {
+#if defined(__HIPCC__)
+    auto queue=static_cast<hipStream_t>(stream);
+#else
+    auto queue=static_cast<cudaStream_t>(stream);
+#endif
+    while (count) {
+        const auto n=unsigned(std::min<std::size_t>(65535,count));
+        rotate_x<<<dim3(128,n),256,0,queue>>>(x,jobs,rows,entries);
+        const auto status=GPU_RUNTIME(GetLastError)();
+        if (status!=gpu::success)
+            throw std::runtime_error(std::string("Periodic X rotation: ")+GPU_RUNTIME(GetErrorString)(status));
+        count-=n;
+        jobs+=n;
+    }
+}
 
 void copy_chi_tiles(void* stream,const ChiCopy* device_copies,std::size_t count,
                     std::size_t largest_tile,int scalar_bytes) {

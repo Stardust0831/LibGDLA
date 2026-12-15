@@ -68,7 +68,7 @@ template<class T>
 bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<int>& left,
         const std::set<int>& right,const Basis& ao,Cell period,const ChiTiles<T>& inner,
         const ChiTiles<T>& outer,bool stream_y,MPI_Comm shared_x,std::size_t arena_words,
-        const std::set<Key>* required_x,
+        const std::set<Key>* required_x,const ChiXStars* stars,std::size_t& restored,
         const std::map<int,std::vector<int>>* producers) {
     static_assert(sizeof(T)==4 || sizeof(T)==8 || sizeof(T)==16,"Unsupported chi0 GPU scalar");
     using Layout=typename ChiResidentField<T>::Layout;
@@ -114,6 +114,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         Layout layout;
         std::vector<int> offsets;
         std::vector<YGroup> crossed;
+        std::vector<ChiXJob> rotations;
     };
     std::vector<XBatch> batches;
     // Without streamed Y the crossed half of every right atom, built once.
@@ -144,6 +145,19 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         for (auto& group:batch.crossed) {
             if (!group.layout.append(group.panels,budget-x_peak)) return false;
             y_peak=std::max(y_peak,group.layout.words);
+        }
+        return true;
+    };
+    auto append_images=[&](XBatch& batch,const std::vector<Key>& images) {
+        // The exchanged prefix contains only GEMM results. Restore
+        // the remaining tiles locally into the original arena budget.
+        for (const auto& k:images) {
+            auto& layout=batch.layout;
+            const auto src=layout.offsets.at(*stars->source(k));
+            const auto& job=batch.rotations.emplace_back(stars->job(k,src,layout.words));
+            layout.offsets.emplace(k,layout.words);
+            layout.words+=std::size_t(job.dim[0])*job.dim[1]*job.dim[2];
+            if (layout.words>budget) return false;
         }
         return true;
     };
@@ -233,14 +247,33 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                 const auto it=range.find(atom);
                 if (it!=range.end()) batch.segments.push_back({it->second.first,it->second.second,std::move(atoms)});
             }
+            // Compact only after choosing the batch. A representative may
+            // belong to another producer, but must be in this exchange.
+            std::vector<Key> images;
+            std::vector<Panels> sources;
+            if (stars) {
+                Panels full;
+                for (const auto& ids:taken)
+                    for (const auto i:ids) full.push_back(std::move(panels[i]));
+                auto direct=chi_x_sources(full,0,full.size(),ao,*stars,images);
+                sources.resize(n);
+                std::fill(mine.begin(),mine.end(),0);
+                for (auto& panel:direct) {
+                    const auto p=chi_least_loaded(producers->at(panel.columns.front().key[0]),mine);
+                    mine[p]+=std::size_t(panel.site->aux)*panel.site->ao*panel.width;
+                    sources[p].push_back(std::move(panel));
+                }
+            }
             batch.offsets.push_back(0);
             for (std::size_t p=0;p<n;++p) {
                 Panels owned;
-                for (const auto i:taken[p]) owned.push_back(std::move(panels[i]));
+                if (stars) owned=std::move(sources[p]);
+                else for (const auto i:taken[p]) owned.push_back(std::move(panels[i]));
                 if (!batch.layout.append(owned,budget)) return false;
                 batch.offsets.push_back(int(batch.layout.words));
                 if (int(p)==rank) batch.panels=std::move(owned);
             }
+            if (!append_images(batch,images)) return false;
             x_peak=std::max(x_peak,batch.layout.words);
         }
     };
@@ -296,12 +329,19 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                 for (std::size_t i=lo;i<hi;++i)
                     for (const auto& col:panels[i].columns) segment.partners.insert(col.key[1]);
                 std::vector<Panels> owned(ranks);
-                for (std::size_t i=lo;i<hi;++i) owned[i%ranks].push_back(std::move(panels[i]));
+                std::vector<Key> images;
+                if (stars) {
+                    auto direct=chi_x_sources(panels,lo,hi,ao,*stars,images);
+                    for (std::size_t i=0;i<direct.size();++i)
+                        owned[(lo+i)%ranks].push_back(std::move(direct[i]));
+                } else
+                    for (std::size_t i=lo;i<hi;++i) owned[i%ranks].push_back(std::move(panels[i]));
                 batch.offsets.push_back(0);
                 for (const auto& producer:owned) {
                     if (!batch.layout.append(producer,budget)) return false;
                     batch.offsets.push_back(int(batch.layout.words));
                 }
+                if (!append_images(batch,images)) return false;
                 batch.panels=std::move(owned[rank]);
                 x_peak=std::max(x_peak,batch.layout.words);
                 if (hi==lo) break;
@@ -431,7 +471,28 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         pending_=true;
         gpu::upload(host_g.size(),host_g.data(),direct_g.data(),queue_);
     };
+    ddla::vector<ChiXJob> jobs(queue_);
+    ddla::vector<ChiXRow> rows(queue_);
+    ddla::vector<ChiXEntry> entries(queue_);
     auto close_batch=[&](const XBatch& batch) {
+        if constexpr (std::is_same_v<T,double>) {
+            if (!batch.rotations.empty()) {
+                auto upload=[&](const auto& host,auto& device) {
+                    device.resize(host.size());
+                    pending_=true;
+                    gpu::upload(host.size(),host.data(),device.data(),queue_);
+                };
+                if (!rows.size()) {
+                    upload(stars->rows(),rows);
+                    upload(stars->entries(),entries);
+                }
+                upload(batch.rotations,jobs);
+                restore_chi_x(ddla::ddlaGetStream(queue_),x.data(),jobs.data(),batch.rotations.size(),
+                              rows.data(),entries.data());
+                sync();
+                restored+=batch.rotations.size();
+            }
+        }
         // One pair has fixed dimensions. Close disjoint R outputs together and
         // process the reduction slices in order so beta=1 updates never race.
         std::optional<ChiTimer> timer(std::in_place,ChiPhase::Close);

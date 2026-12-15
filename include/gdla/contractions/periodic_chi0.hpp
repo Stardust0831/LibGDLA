@@ -82,6 +82,7 @@ template<class T=double> class PeriodicPolarizability {
 public:
     using Basis=periodic_detail::Basis;
     using Cell=periodic_detail::Cell;
+    using XStars=periodic_detail::ChiXStars;
     using Native=periodic_detail::Native<T>;
     using Position=std::array<double,3>;
     // The route the last cal_chi0s took on this rank.
@@ -90,6 +91,7 @@ public:
         bool shared_x=false;            // X exchanged between ranks.
         bool transpose_symmetry=false;  // Mirror pairs share one contraction.
         bool conjugate=false;           // Mirrors are conjugate transposes.
+        std::size_t restored_x=0;       // X tiles restored on this rank, both signs.
         std::size_t mirrored=0;         // Local blocks returned as a mirror.
     };
     static constexpr bool supports_output_sectors=true;
@@ -241,10 +243,19 @@ public:
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
         cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
         sectors_={};
+        stars_={};
         clear_site_cache();
     }
     void set_symmetry(bool active,const periodic_detail::OutputSectors::Map& sectors) {
         sectors_.set(comm_ ? comm_->value : MPI_COMM_NULL,period_,ao_,active,sectors);
+    }
+    // Collective. Caller guarantees that screened C and G transform
+    // covariantly on the supplied real-space stars, for both signs.
+    void set_x_stars(XStars stars) {
+        static_assert(std::is_same_v<T,double>,"X rotations require real double");
+        if (!comm_) throw std::logic_error("Set up periodic parallelism before X stars");
+        stars.validate(comm_->value,period_,ao_,aux_);
+        stars_=std::move(stars);
     }
     void set_Cs(const Native& input,double threshold,const std::string& name="") {
         auto store=inputs(periodic_detail::C,input,threshold);
@@ -572,6 +583,7 @@ public:
             // Words of one host round of direct X, at most INT_MAX for the
             // Allgatherv counts.
             const std::size_t round_words=std::min<std::size_t>(x_round_words_,INT_MAX);
+            const auto* stars=stars_.empty()?nullptr:&stars_;
             for (bool swapped:{false,true}) {
                 const auto& outer=swapped?neg:pos;
                 const auto& inner=swapped?pos:neg;
@@ -583,7 +595,7 @@ public:
                         if (!producers.empty() && !share)
                             throw std::logic_error("Periodic chi0 holds part of C without shared X");
                         if (!device_closures->add_resident_sign(cs,left,right,ao_,period_,inner,outer,stream_y,x_comm,
-                                                                device_x_words_,demand,
+                                                                device_x_words_,demand,stars,route.restored_x,
                                                                 producers.empty() ? nullptr : &producers))
                             throw std::runtime_error("Periodic chi0 GPU intermediates exceed device budget");
 #else
@@ -612,7 +624,7 @@ public:
                     // Restricted producers presume shared X; the planning above ensures it.
                     if (!producers.empty() && !share)
                         throw std::logic_error("Periodic chi0 holds part of C without shared X");
-                    rounds.plan(std::move(panels),std::move(ends),share?ranks_:1,
+                    rounds.plan(std::move(panels),std::move(ends),share?ranks_:1,&ao_,stars,
                                 producers.empty() ? nullptr : &producers);
                     {
                         ChiTimer timer(ChiPhase::YBuild);
@@ -646,6 +658,7 @@ public:
                     if (!r) ledger.mark(swapped ? "x_round0_neg" : "x_round0_pos");
                     verdict.run([&] {
                         ChiTimer timer(ChiPhase::Close);
+                        route.restored_x+=rounds.restore();
                         ChiWorkerErrors errors;
                         auto find=[&](const Key& k) { return rounds.find(k); };
                         #pragma omp parallel for schedule(dynamic) if(keys.size()>1)
@@ -867,6 +880,7 @@ private:
     Basis ao_,aux_;
     Cell period_{};
     periodic_detail::OutputSectors sectors_;
+    XStars stars_;
     bool gpu_=false;
     bool translation_grid_=false;
     bool shared_x_=false;

@@ -103,6 +103,30 @@ process RSS or all device memory, and leaves out the stored inputs and the
 previous result. Use the node monitor or `/proc` for RSS. The report adds collective calls, so
 leave it unset for timing runs.
 
+### Crystal stars for X
+
+After `set_parallel`, the real FP64 periodic solver accepts a collective
+`set_x_stars(std::move(stars))` call. The default is an empty plan.
+Construct `PeriodicPolarizability<double>::XStars` on every rank. Each
+`add_axis(n, element)` returns an axis ID for a real square matrix with
+destination rows and source columns. The callable `element(i,j)` supplies
+a matrix entry. Pass these IDs to
+`add_image(target, source, aux_A, ao_K, ao_A)` in the storage order of
+`X(A,K,V)`. Keys are `{A,K,Vx,Vy,Vz}` with centered periodic translations.
+
+Only map images with the same ordered atom pair. Sources must be direct
+and the same plan must be built on every rank. For each sign the solver
+retains the original CPU rounds or device batches. It skips an image GEMM
+only when its source is present in the same window, exchanges direct
+results if X is shared, and restores images locally before either closure.
+`last_dispatch().restored_x` counts images restored on that rank across
+both signs. Shared ranks can reconstruct the same images.
+
+The caller must ensure the screened C and G fields obey those rotations.
+Check against direct contractions for the same input, cutoffs and gauge.
+Use an empty plan to turn the optimization off. Rebuild the GPU library
+and its template consumers together when adding this API.
+
 ### When is mirroring valid?
 
 Keep `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off` (default) unless **each sign**

@@ -1,6 +1,7 @@
 // Site-centered panels for the direct and crossed periodic polarizability terms.
 #pragma once
 #include "periodic_products.hpp"
+#include "periodic_chi_stars.hpp"
 #include "periodic_chi_memory.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -221,6 +222,30 @@ void append_chi_panels(const ChiSite<T>& a,It it,It end,const Basis& ao,std::vec
         } while (it!=end && panel.width<256);
         panels.push_back(std::move(panel));
     }
+}
+
+// Compact only within the original round/batch. A representative may
+// be screened, outside the demand set or in a different arena window.
+template<class T>
+std::vector<ChiHalfPanel<T>> chi_x_sources(const std::vector<ChiHalfPanel<T>>& panels,
+        std::size_t lo,std::size_t hi,const Basis& ao,const ChiXStars& stars,std::vector<Key>& images) {
+    std::set<Key> available;
+    for (auto i=lo;i<hi;++i)
+        for (const auto& col:panels[i].columns) available.insert(col.key);
+    std::vector<ChiHalfPanel<T>> result;
+    for (auto i=lo;i<hi;) {
+        const auto* a=panels[i].site;
+        std::vector<Key> direct;
+        do {
+            for (const auto& col:panels[i].columns) {
+                const auto* source=stars.source(col.key);
+                if (source && available.count(*source)) images.push_back(col.key);
+                else direct.push_back(col.key);
+            }
+        } while (++i<hi && panels[i].site==a);
+        append_chi_panels(*a,direct.begin(),direct.end(),ao,result);
+    }
+    return result;
 }
 
 // Trace the two closures back to X. The crossed product reads X_AB(R);
@@ -539,6 +564,9 @@ inline std::size_t chi_least_loaded(const std::vector<int>& allowed,const std::v
 // Each rank thus receives every X tile once, as before, but holds only the
 // largest round instead of all of X.
 template<class T> class ChiXRounds {
+    const ChiXStars* stars_=nullptr;
+    std::vector<std::vector<Key>> images_;
+    std::vector<ChiXJob> jobs_;
     std::vector<ChiHalfPanel<T>> panels_;
     std::vector<std::size_t> ends_,column_,mine_,producer_;
     // Ranks allowed to produce each left atom's panels; null allows every rank.
@@ -560,6 +588,7 @@ public:
     // producers, if given, lists for each left atom the ranks that may produce
     // its panels (the ranks holding its C); it must outlive the rounds.
     void plan(std::vector<ChiHalfPanel<T>> panels,std::vector<std::size_t> ends,int ranks,
+              const Basis* ao=nullptr,const ChiXStars* stars=nullptr,
               const std::map<int,std::vector<int>>* producers=nullptr) {
         panels_=std::move(panels);
         ends_=std::move(ends);
@@ -571,6 +600,19 @@ public:
             most=std::max(most,n);
         }
         if (most>std::size_t(INT_MAX)) throw std::length_error("Periodic chi0 X round exceeds MPI counts");
+        stars_=stars;
+        if (stars_) {
+            auto full=std::move(panels_);
+            panels_.clear();
+            images_.clear();
+            std::size_t lo=0;
+            for (auto& end:ends_) {
+                auto direct=chi_x_sources(full,lo,end,*ao,*stars_,images_.emplace_back());
+                lo=end;
+                for (auto& p:direct) panels_.push_back(std::move(p));
+                end=panels_.size();
+            }
+        }
         buffer_.resize(most);
         charge_.set(ChiBuffer::XRound,buffer_.capacity()*sizeof(T));
         counts_.assign(std::size_t(ranks),0);
@@ -618,9 +660,25 @@ public:
             if (int(producer)==rank) mine_.push_back(i);
         }
         std::sort(index_.begin(),index_.end());
+        if (stars_) {
+            jobs_.clear();
+            std::size_t tail=displs_.back()+counts_.back();
+            for (const auto& k:images_[r]) {
+                const auto src=find(*stars_->source(k))-buffer_.data();
+                const auto& job=jobs_.emplace_back(stars_->job(k,src,tail));
+                tail+=job.dim[0]*job.dim[1]*job.dim[2];
+            }
+            for (std::size_t i=0;i<jobs_.size();++i) index_.push_back({images_[r][i],jobs_[i].dst});
+            std::sort(index_.begin(),index_.end());
+        }
         chi_half_compute(panels_,mine_,gs,period,false,[&](std::size_t i,std::size_t ci) {
             return buffer_.data()+column_[start[i-lo]+ci];
         });
+    }
+    std::size_t restore() {
+        if constexpr (std::is_same_v<T,double>)
+            if (stars_) stars_->restore(buffer_.data(),jobs_);
+        return jobs_.size();
     }
     // Collective over comm. Returns false when the MPI call failed on this rank.
     bool exchange(MPI_Comm comm) {
@@ -751,7 +809,7 @@ public:
     bool add_resident_sign(const Sites& sites,const std::set<int>& left,const std::set<int>& right,
                            const Basis& ao,Cell period,const ChiTiles<T>& inner,const ChiTiles<T>& outer,
                            bool stream_y,MPI_Comm shared_x,std::size_t arena_words,
-                           const std::set<Key>* required_x,
+                           const std::set<Key>* required_x,const ChiXStars* stars,std::size_t& restored,
                            const std::map<int,std::vector<int>>* producers=nullptr);
 #endif
     void finish(Native<T>& result) {

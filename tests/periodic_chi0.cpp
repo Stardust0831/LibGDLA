@@ -759,7 +759,7 @@ void verify_device_cap(int rank,bool gpu,bool unequal) {
                 if (blocks.empty()) bad=1;
                 const auto& d=solver.last_dispatch();
                 return std::make_tuple(std::move(blocks),d.translation_grid,d.shared_x,
-                                       d.transpose_symmetry,d.conjugate,d.mirrored);
+                                       d.transpose_symmetry,d.conjugate,d.restored_x,d.mirrored);
             };
             const auto previous=snapshot();
             set_g(true);
@@ -810,6 +810,52 @@ void check_output_keys(int rank) {
     if (!chi_output_keys(cs,disjoint,disjoint,period).empty()) bad=1;
     if (!rank) std::cout<<"Symbolic chi0 support bad="<<bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
+// A simultaneous permutation of all three indices leaves C unchanged.
+// G(-R) swaps both AO indices. Compare the two closures to direct X.
+void check_x_stars(int rank,int ranks,bool gpu) {
+    using Solver=PeriodicPolarizability<double>;
+    Solver solver({{0,2}},{{0,2}});
+    solver.use_gpu(gpu);
+    solver.use_transpose_symmetry(false);
+    solver.set_parallel(MPI_COMM_WORLD,{{0,{0,0,0}}},lattice,{3,1,1});
+    Input<double> c,plus,minus;
+    if (!rank) {
+        auto& t=c[0][{0,{0,0,0}}]=RI::Tensor<double>({2,2,2});
+        std::fill_n(t.ptr(),8,0.);
+        t.ptr()[0]=t.ptr()[7]=1;
+        for (int r:{-1,1}) {
+            auto& p=plus[0][{0,{r,0,0}}]=RI::Tensor<double>({2,2});
+            auto& m=minus[0][{0,{r,0,0}}]=RI::Tensor<double>({2,2});
+            for (int i=0;i<4;++i) {
+                p.ptr()[i]=1+(r<0?3-i:i);
+                m.ptr()[i]=7-(r<0?3-i:i);
+            }
+        }
+    }
+    solver.set_Cs(c,0);
+    solver.set_Gs_pos(plus,0);
+    solver.set_Gs_neg(minus,0);
+    solver.cal_chi0s();
+    auto ref=std::move(solver.chi0s);
+    Solver::XStars stars;
+    int swap=stars.add_axis(2,[](int i,int j){ return double(i!=j); });
+    stars.add_image({0,0,-1,0,0},{0,0,1,0,0},swap,swap,swap);
+    if (ranks>1) {
+        bool rejected=false;
+        try { solver.set_x_stars(rank?Solver::XStars{}:stars); }
+        catch (const std::exception&) { rejected=true; }
+        if (!rejected) MPI_Abort(MPI_COMM_WORLD,4);
+    }
+    solver.set_x_stars(std::move(stars));
+    solver.cal_chi0s();
+    int restored=int(solver.last_dispatch().restored_x);
+    MPI_Allreduce(MPI_IN_PLACE,&restored,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    if (restored!=2 || solver.chi0s.size()!=ref.size()) MPI_Abort(MPI_COMM_WORLD,5);
+    for (const auto& [a,row]:ref) for (const auto& [br,t]:row)
+        for (int i=0;i<4;++i)
+            if (solver.chi0s.at(a).at(br).ptr()[i]!=t.ptr()[i]) MPI_Abort(MPI_COMM_WORLD,6);
 }
 
 // chi_x_panels cuts X into rounds of at most the budget and splits a
@@ -883,6 +929,32 @@ void check_rounds(int rank) {
     if (local!=std::set<Key>{near,shift} || shared!=std::set<Key>{near,shift,far} ||
         shared!=chi_required_x(outputs,0,true,cs,outer,period)) bad=1;
     std::vector<std::size_t> ends;
+    // The same source is either available in this window or must be
+    // recomputed. An unrelated screened source must never be synthesized.
+    ChiXStars stars;
+    const auto unit=[](int i,int j){return double(i==j);};
+    const int u=stars.add_axis(3,unit),j=stars.add_axis(4,unit),p=stars.add_axis(2,unit);
+    stars.add_image(near,key(0,1,{0,0,0}),u,j,p);
+    stars.add_image(shift,key(0,2,{-1,0,0}),u,j,p);
+    stars.validate(MPI_COMM_SELF,period,basis,{{0,3}});
+    std::vector<Key> images;
+    const auto reduced=chi_x_sources(whole,0,whole.size(),basis,stars,images);
+    if (images!=std::vector<Key>{near} || reduced.size()!=whole.size() ||
+        reduced.front().width!=whole.front().width-4) bad=1;
+    const auto split=chi_x_panels(sites,gs,active,basis,period,96,ends);
+    std::size_t first=0;
+    for (auto end:ends) {
+        images.clear();
+        const auto direct=chi_x_sources(split,first,end,basis,stars,images);
+        if (!images.empty() || direct.size()!=end-first) bad=1;
+        first=end;
+    }
+    // A chain would race the restoration of its own source.
+    stars.add_image(key(0,1,{0,0,0}),key(0,1,{-2,0,0}),u,j,p);
+    try {
+        stars.validate(MPI_COMM_SELF,period,basis,{{0,3}});
+        bad=1;
+    } catch (const std::invalid_argument&) {}
     const auto streamed=chi_x_panels(sites,gs,active,basis,period,24,ends,&shared);
     const auto resident=chi_half_panels(sites,gs,active,basis,period,false,&shared);
     for (const auto* panels:{&streamed,&resident}) {
@@ -1188,6 +1260,7 @@ int main(int argc,char** argv) {
     check_output_keys(rank);
     check_rounds(rank);
     check_owners(rank);
+    check_x_stars(rank,ranks,gpu);
     if (!x_transport) rejects_gpu_shared_x(rank);
     // CPU shared X. At 59x2 each atom's X spans two 256-column panels, so up
     // to four ranks each produce a panel; local-y builds only the owned Y.
