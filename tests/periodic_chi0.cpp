@@ -246,6 +246,32 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
                   route.translation_grid!=expect_grid || shared_min!=shared_max ||
                   (shared>=0 && shared_min!=shared);
 
+    // Select a single orientation before the transpose/Hermitian reduction.
+    // No mirror outside the requested set may be returned.
+    if (period[0]>1 && period[1]>1) {
+        const Cell image{-1,0,0};
+        solver.set_symmetry(true,{{{3,8},{{period[0]-1,0,0}}}});
+        solver.cal_chi0s({"c","w","g"});
+        int n=0;
+        std::vector<T> values(aux.at(3)*aux.at(8));
+        for (const auto& [a,row]:solver.chi0s) for (const auto& [br,t]:row) {
+            ++n;
+            if (a!=3 || br.first!=8 || br.second!=image ||
+                t.shape.size()!=2 || t.shape[0]!=aux.at(3) || t.shape[1]!=aux.at(8)) bad=1;
+            else std::copy_n(t.ptr(),values.size(),values.data());
+        }
+        MPI_Allreduce(MPI_IN_PLACE,&n,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,values.data(),int(values.size()),periodic_detail::datatype<T>(),
+                      MPI_SUM,MPI_COMM_WORLD);
+        if (n!=1 || solver.last_dispatch().mirrored) bad=1;
+        if (!rank) for (std::size_t i=0;i<values.size();++i)
+            if (!(std::abs(values[i]-ref.at(3).at({8,image}).ptr()[i])<=1e-10)) bad=1;
+        solver.set_symmetry(true,{});
+        solver.cal_chi0s({"c","w","g"});
+        if (!solver.chi0s.empty()) bad=1;
+        solver.set_symmetry(false,{});
+        solver.cal_chi0s({"c","w","g"});
+    }
     // Scaling C and its threshold keeps the same tiles and changes both C factors.
     // A sign-only change would miss a failure to invalidate both device caches.
     auto changed=field(0);

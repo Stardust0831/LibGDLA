@@ -26,6 +26,7 @@ class PeriodicLoop3 {
     using Directory = periodic_detail::Directory;
     using Term = periodic_detail::Term;
     using Tile = RI::Tensor<T>;
+    using Local = decltype(Store::local);
     using Stage = periodic_detail::Loop3Stage;
     using Topology = periodic_detail::Loop3Topology;
     using Canonical = periodic_detail::CanonicalPattern;
@@ -226,6 +227,7 @@ private:
         rank_ = rank;
         ranks_ = ranks;
         period_ = period;
+        sectors_ = {};
         panel_terms_ = panel_terms;
         last_out_row_ = nullptr;
         last_out_col_ = nullptr;
@@ -657,7 +659,7 @@ private:
 
     void execute(const Pattern* labels, std::size_t nlabels_sz, const RoleNames& names,
                  double fac_add, bool may_accumulate, bool download, Native* out_host,
-                 [[maybe_unused]] const Input* partner = nullptr, [[maybe_unused]] Native* other_out = nullptr) {
+                 const Input* partner = nullptr, Native* other_out = nullptr) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
 
@@ -946,6 +948,7 @@ private:
                     visit_loop3(Stage::Close22, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.left_id].dir, empty, period_,
                                 [&](const Term& t) {
+                                    if (!sectors_.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.left_id].dir.at(t.input[0]) = 0;
                                     if (gpu_requested_ && partner)
@@ -961,6 +964,7 @@ private:
                     visit_loop3(Stage::Close21, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.left_id].dir, empty, period_,
                                 [&](const Term& t) {
+                                    if (!sectors_.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.left_id].dir.at(t.input[0]) = 0;
                                     count({right_[p.cp.axis_b].at(t.input[2][0]),
@@ -973,6 +977,7 @@ private:
                     visit_loop3(Stage::Close12, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.right_id].dir, empty, period_,
                                 [&](const Term& t) {
+                                    if (!sectors_.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.right_id].dir.at(t.input[0]) = 0;
                                     count({left_[p.cp.axis_a].at(t.input[2][0]),
@@ -985,6 +990,7 @@ private:
                     visit_loop3(Stage::Close11, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.pair_id].dir, empty, period_,
                                 [&](const Term& t) {
+                                    if (!sectors_.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.pair_id].dir.at(t.input[0]) = 0;
                                 });
@@ -995,6 +1001,7 @@ private:
                     visit_loop3(Stage::CloseCrossed, empty, empty, empty, empty,
                                 interms[p.left_id].dir, interms[p.right_id].dir, period_,
                                 [&](const Term& t) {
+                                    if (!sectors_.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.left_id].dir.at(t.input[0]) = 0;
                                     interms[p.right_id].dir.at(t.input[1]) = 0;
@@ -1028,9 +1035,16 @@ private:
                 }
             }
             if (!accumulate_into_result || existing_owner.empty()) {
-                out_owner = place_stage(outputs, [&](const Key& k) {
+                // Place all irreducible keys first so screened spin channels agree on owners.
+                out_owner = place_stage(sectors_.placement_keys(outputs), [&](const Key& k) {
                     return sizeof(T) * std::size_t(count(out_shape(k)));
                 });
+                if (out_owner.size() != outputs.size()) {
+                    for (auto it = out_owner.begin(); it != out_owner.end();) {
+                        if (!outputs.count(it->first)) it = out_owner.erase(it);
+                        else ++it;
+                    }
+                }
             } else {
                 std::vector<Key> new_outputs;
                 new_outputs.reserve(outputs.size());
@@ -1091,7 +1105,7 @@ private:
         }
 #endif
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
-                    out_host, verdict);
+                    out_host, verdict, partner, other_out);
         last_out_row_ = out_row;
         last_out_col_ = out_col;
     }
@@ -1195,7 +1209,8 @@ private:
                      Directory& out_owner,
                      const OutShape& out_shape,
                      double fac_add, bool accumulate_into_result,
-                     Native* out_host, periodic_detail::Verdict& verdict) const {
+                     Native* out_host, periodic_detail::Verdict& verdict,
+                     const Input* partner, Native* other_out) const {
         using namespace periodic_detail;
         const Directory empty;
 
@@ -1203,6 +1218,9 @@ private:
         // guarded by verdict so rank-local allocation failures propagate cleanly.
         std::map<const Input*, Store> swapped_cache;
         std::vector<std::unique_ptr<Store>> interm_stores;
+        // Both signs use the same directories, splits and request order.
+        std::vector<Local> other_interms;
+        Local other_result;
         std::vector<int> remaining_uses;
         verdict.run([&] {
             auto pre_swap = [&](const Input* in, int axis) {
@@ -1217,6 +1235,7 @@ private:
                 else if (stg == Stage::Close21 || stg == Stage::Close22) pre_swap(p.b, p.cp.axis_b);
             }
             interm_stores.resize(interms.size());
+            if (partner) other_interms.resize(interms.size());
             remaining_uses.assign(interms.size(), 0);
             for (const auto& p : patterns) {
                 if (p.left_id >= 0) ++remaining_uses[p.left_id];
@@ -1241,6 +1260,7 @@ private:
                                       const std::array<const Store*, 3>& ops,
                                       const std::array<OpShape, 3>& op_shapes,
                                       Store& target, const auto& target_shape,
+                                      const Local* other_input, Local* other_target,
                                       auto walk_fn) {
             if (target.owner.empty()) return;
             std::vector<std::vector<Term>> streams;
@@ -1269,7 +1289,8 @@ private:
 #endif
                     const auto& s = streams[static_cast<std::size_t>(rank_)];
                     local_chunk = static_cast<int>(close22_chunk_for(
-                        s, OutputLanes(s), ops, op_shapes, rank_, batches, static_cast<std::size_t>(team)));
+                        s, OutputLanes(s), ops, op_shapes, rank_, batches, static_cast<std::size_t>(team),
+                        other_input != nullptr));
                 } else if (stg != Stage::Close21 && stg != Stage::Close12) {
                     for (auto& s : streams) interleave_outputs(s);
                 }
@@ -1305,7 +1326,8 @@ private:
                     const auto to = static_cast<std::ptrdiff_t>(splits[r].advance());
                     batch.insert(batch.end(), first + from, first + to);
                 }
-                run_batch_cpu(stg, nop, batch, ops, op_shapes, target, target_shape, pool, verdict);
+                run_batch_cpu(stg, nop, batch, ops, op_shapes, target, target_shape,
+                              other_input, other_target, pool, verdict);
                 batch.clear();
             }
         };
@@ -1336,18 +1358,23 @@ private:
                     op_shapes[2] = {&spec.g_in->shape_fn, false};
                 }
                 const OpShape out_sf{&spec.shape_fn, false};
+                const Local* other_g = partner ? &partner->store.local : nullptr;
+                Local* other_tmp = partner ? &other_interms[id] : nullptr;
                 if (spec.stage == Stage::LeftCG) {
-                    evaluate_stage_cpu(Stage::LeftCG, nop, ops, op_shapes, *st, out_sf, [&](auto emit) {
+                    evaluate_stage_cpu(Stage::LeftCG, nop, ops, op_shapes, *st, out_sf,
+                                       other_g, other_tmp, [&](auto emit) {
                         visit_loop3(Stage::LeftCG, spec.c_in->store.owner, empty, empty,
                                     spec.m_in->store.owner, empty, empty, period_, emit);
                     });
                 } else if (spec.stage == Stage::RightCG) {
-                    evaluate_stage_cpu(Stage::RightCG, nop, ops, op_shapes, *st, out_sf, [&](auto emit) {
+                    evaluate_stage_cpu(Stage::RightCG, nop, ops, op_shapes, *st, out_sf,
+                                       other_g, other_tmp, [&](auto emit) {
                         visit_loop3(Stage::RightCG, empty, spec.c_in->store.owner, empty,
                                     spec.m_in->store.owner, empty, empty, period_, emit);
                     });
                 } else {
-                    evaluate_stage_cpu(Stage::Pair11, nop, ops, op_shapes, *st, out_sf, [&](auto emit) {
+                    evaluate_stage_cpu(Stage::Pair11, nop, ops, op_shapes, *st, out_sf,
+                                       other_g, other_tmp, [&](auto emit) {
                         visit_loop3(Stage::Pair11, spec.c_in->store.owner, empty, spec.m_in->store.owner,
                                     spec.g_in->store.owner, empty, empty, period_, emit);
                     });
@@ -1358,7 +1385,10 @@ private:
 
         auto release_interm = [&](int id) {
             if (id < 0) return;
-            if (--remaining_uses[id] == 0) interm_stores[id].reset();
+            if (--remaining_uses[id] == 0) {
+                interm_stores[id].reset();
+                if (partner) other_interms[id].clear();
+            }
         };
 
         for (const auto& p : patterns) {
@@ -1398,7 +1428,10 @@ private:
                 op_shapes[2] = {&c_in->shape_fn, ax == 1};
                 tmp1 = &ops[0]->owner;
             }
-            evaluate_stage_cpu(stg, nop, ops, op_shapes, result_store, out_shape, [&](auto emit) {
+            const int id = p.left_id >= 0 ? p.left_id : (p.right_id >= 0 ? p.right_id : p.pair_id);
+            evaluate_stage_cpu(stg, nop, ops, op_shapes, result_store, out_shape,
+                               partner ? &other_interms[id] : nullptr, partner ? &other_result : nullptr,
+                               [&](auto emit) {
                 visit_loop3(stg, p.a->store.owner, p.b->store.owner, p.w->store.owner, p.g->store.owner,
                             *tmp1, *tmp2, period_, emit);
             });
@@ -1407,6 +1440,14 @@ private:
             release_interm(p.pair_id);
         }
         write_output_host(result_store, fac_add, accumulate_into_result, out_host, verdict);
+        if (partner) {
+            // Both Native objects are private to the caller until every rank succeeds.
+            verdict.run([&] {
+                for (auto& [k, tile] : other_result)
+                    (*other_out)[k[0]].emplace(std::make_pair(k[1], cell(k)), std::move(tile));
+            });
+            verdict.agree();
+        }
     }
 
     template<class TargetShape>
@@ -1414,12 +1455,17 @@ private:
                        const std::array<const Store*, 3>& ops,
                        const std::array<OpShape, 3>& op_shapes,
                        Store& result, const TargetShape& out_shape,
+                       const Local* other_input, Local* other_target,
                        periodic_detail::ReceivePool<T>& pool,
                        periodic_detail::Verdict& verdict) const {
         using namespace periodic_detail;
         using Ref = std::pair<int, Key>;
         std::map<Ref, std::set<int>> targets;
-        std::map<Ref, Tile> received;
+        // Only G (CG, Pair11) or its intermediate (closure) varies with tau.
+        const int varying = stage == Stage::Pair11 ? 2 :
+                            (stage == Stage::LeftCG || stage == Stage::RightCG ? 1 : 0);
+        auto copies = [&](int idx) { return 1 + int(other_input && idx == varying); };
+        std::array<std::map<Ref, Tile>, 2> received;
         std::vector<MPI_Request> requests;
 
         // Every rank traverses identical refs and destinations. Tiles move from
@@ -1435,13 +1481,14 @@ private:
             std::size_t messages = 0;
             for (const auto& [ref, destinations] : targets) {
                 if (rank_ == ops[ref.first]->owner.at(ref.second)) {
-                    messages += destinations.size();
+                    messages += destinations.size() * copies(ref.first);
                 } else if (destinations.count(rank_)) {
                     const auto tile_shape = op_shapes[ref.first](ref.second);
                     const auto n = static_cast<std::size_t>(count(tile_shape));
                     // MPI overwrites the entire tile, including on a shape change.
-                    received.try_emplace(ref, Tile(tile_shape, pool.acquire(n)));
-                    ++messages;
+                    for (int i = 0; i < copies(ref.first); ++i)
+                        received[i].try_emplace(ref, Tile(tile_shape, pool.acquire(n)));
+                    messages += copies(ref.first);
                 }
             }
             requests.reserve(messages);
@@ -1451,14 +1498,17 @@ private:
         for (const auto& [ref, destinations] : targets) {
             const auto [idx, k] = ref;
             const int from = ops[idx]->owner.at(k);
-            if (rank_ == from) {
-                const Tile& tile = ops[idx]->local.at(k);
-                const int n = count(tile.shape);
-                for (int to : destinations)
-                    MPI_Isend(tile.ptr(), n, datatype<T>(), to, 3, comm_->value, &requests.emplace_back());
-            } else if (destinations.count(rank_)) {
-                Tile& tile = received.at(ref);
-                MPI_Irecv(tile.ptr(), count(tile.shape), datatype<T>(), from, 3, comm_->value, &requests.emplace_back());
+            for (int i = 0; i < copies(idx); ++i) {
+                if (rank_ == from) {
+                    const Tile& tile = i ? other_input->at(k) : ops[idx]->local.at(k);
+                    const int n = count(tile.shape);
+                    for (int to : destinations)
+                        MPI_Isend(tile.ptr(), n, datatype<T>(), to, 3, comm_->value, &requests.emplace_back());
+                } else if (destinations.count(rank_)) {
+                    Tile& tile = received[i].at(ref);
+                    MPI_Irecv(tile.ptr(), count(tile.shape), datatype<T>(), from, 3, comm_->value,
+                              &requests.emplace_back());
+                }
             }
         }
         // One MPI_Waitall takes at most INT_MAX requests.
@@ -1468,17 +1518,21 @@ private:
             i += static_cast<std::size_t>(n);
         }
         verdict.run([&] {
-            auto get = [&](int idx, const Key& k) -> const Tile& {
-                return ops[idx]->owner.at(k) == rank_ ? ops[idx]->local.at(k) : received.at({idx, k});
+            auto get = [&](int idx, const Key& k, bool other = false) -> const Tile& {
+                const bool second = other && idx == varying;
+                if (ops[idx]->owner.at(k) != rank_) return received[second].at({idx, k});
+                return second ? other_input->at(k) : ops[idx]->local.at(k);
             };
             std::map<Key, std::vector<const Term*>> groups;
             for (const Term& t : batch)
                 if (result.owner.at(t.out) == rank_) groups[t.out].push_back(&t);
-            std::vector<std::pair<Tile*, std::vector<const Term*>>> tasks;
+            struct Task { Tile* first; Tile* second; std::vector<const Term*> terms; };
+            std::vector<Task> tasks;
             tasks.reserve(groups.size());
             for (auto& [k, terms] : groups) {
                 auto& target = result.local.try_emplace(k, out_shape(k)).first->second;
-                tasks.emplace_back(&target, std::move(terms));
+                Tile* second = other_target ? &other_target->try_emplace(k, target.shape).first->second : nullptr;
+                tasks.push_back({&target, second, std::move(terms)});
             }
             // Threads split output tiles only when each thread gets one; fewer
             // tiles run in order and let the BLAS thread each product.
@@ -1490,15 +1544,25 @@ private:
             std::exception_ptr worker_error;
             #pragma omp parallel if(split)
             {
-                ProductScratch<T> scratch;
+                ProductScratch<T> scratch, other_scratch;
                 #pragma omp for schedule(dynamic)
                 for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
                     try {
-                        auto& [target, terms] = tasks[ti];
+                        auto& [target, second, terms] = tasks[ti];
                         for (const Term* t : terms) {
                             const Tile* third = nop == 3 ? &get(2, t->input[2]) : nullptr;
-                            product_loop3(scratch, stage, t->input[1], get(0, t->input[0]),
-                                          get(1, t->input[1]), third, *target);
+                            if (second && stage == Stage::Pair11) {
+                                // Reuse C*W and its reorder for both G tiles.
+                                product(scratch, periodic_detail::Stage::Pair11, t->input[1],
+                                        get(0, t->input[0]), get(1, t->input[1]), third, *target,
+                                        &get(2, t->input[2], true), second);
+                            } else {
+                                product_loop3(scratch, stage, t->input[1], get(0, t->input[0]),
+                                              get(1, t->input[1]), third, *target);
+                                if (second)
+                                    product_loop3(other_scratch, stage, t->input[1], get(0, t->input[0], true),
+                                                  get(1, t->input[1], true), third, *second);
+                            }
                         }
                     } catch (...) {
                         #pragma omp critical(gdla_periodic_loop3_cpu_failure)
@@ -1509,7 +1573,8 @@ private:
                 }
             }
             if (worker_error) std::rethrow_exception(worker_error);
-            for (auto& [ref, tile] : received) pool.release(std::move(tile.data));
+            for (auto& sign : received)
+                for (auto& [ref, tile] : sign) pool.release(std::move(tile.data));
         });
     }
 
@@ -2039,6 +2104,7 @@ private:
     std::size_t limit_, panel_terms_ = 32;
     bool gpu_requested_ = false, default_panel_ = false;
     Cell period_{};
+    periodic_detail::OutputSectors sectors_;
     int rank_ = 0, ranks_ = 0;
     std::uint64_t next_input_id_ = 0;
     const Basis* last_out_row_ = nullptr;

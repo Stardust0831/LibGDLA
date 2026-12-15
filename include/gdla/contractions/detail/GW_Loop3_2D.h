@@ -39,6 +39,7 @@ public:
         if (periodic_) throw std::logic_error("Select the GW layout before set_parallel");
         GW_AtomPair::use_atom_pairs(std::move(ao), std::move(aux));
         selected_ = true;
+        force_periodic_ = false;
         edge_ = block_size;
     }
     void use_dense_panels(int tiles_per_panel = 8, bool overlap = true) {
@@ -50,6 +51,13 @@ public:
         if (periodic_) throw std::logic_error("Select the GW layout before set_parallel");
         GW_AtomPair::use_atom_pairs(std::move(ao), std::move(aux));
         selected_ = false;
+        force_periodic_ = false;
+    }
+    // Use the image-resolved solver even for a one-cell period when the
+    // caller needs an irreducible subset of final outputs.
+    void use_periodic_atom_pairs(Basis ao, Basis aux) {
+        use_atom_pairs(std::move(ao),std::move(aux));
+        force_periodic_ = true;
     }
     void set_parallel(const MPI_Comm &comm, const std::map<int, Position> &positions,
                       const std::array<Position, 3> &lattice, const Cell &period) {
@@ -59,7 +67,8 @@ public:
         mpi_dense_coefficients_.reset();
         mpi_dense_c_name_.clear();
 #endif
-        const std::array<int, 5> options{period[0], period[1], period[2], tiles_per_panel_, overlap_panels_};
+        const std::array<int, 6> options{period[0], period[1], period[2], tiles_per_panel_,
+                                         overlap_panels_, force_periodic_};
         auto root_options = options;
         MPI_Bcast(root_options.data(), int(root_options.size()), MPI_INT, 0, comm);
         const bool custom_panels = tiles_per_panel_ != 1 || overlap_panels_;
@@ -67,7 +76,7 @@ public:
             (!custom_panels || (period == Cell{1,1,1} && selected_ && !gpu_requested_));
         periodic_detail::require(comm, root_options == options && valid_panels,
                                  "GW periods and positive panel options must agree. Custom panels require CPU dense Gamma GW");
-        if (period != Cell{1,1,1}) {
+        if (force_periodic_ || period != Cell{1,1,1}) {
             periodic_detail::require(comm,!selected_,
                                      "Multi-k GW requires the image-resolved atom-pair layout");
             auto next=std::make_unique<PeriodicGW<double>>(ao_,aux_);
@@ -133,6 +142,12 @@ public:
     bool uses_reordered_pairs() const { return !periodic_ && GW_AtomPair::uses_reordered_pairs(); }
     bool uses_atom_pairs() const { return bool(periodic_) || GW_AtomPair::uses_atom_pairs(); }
     bool uses_dense_blocks() const { return bool(layout_); }
+
+    static constexpr bool supports_output_sectors=PeriodicGW<double>::supports_output_sectors;
+    void set_symmetry(bool active, const periodic_detail::OutputSectors::Map& sectors) {
+        if (periodic_) return periodic_->set_symmetry(active, sectors);
+        GW_AtomPair::set_symmetry(active, sectors);
+    }
 
     void set_Cs(const Native &in, double threshold, const std::string &suffix = "") {
         if (periodic_) return periodic_->set_Cs(in,threshold,suffix);
@@ -262,7 +277,7 @@ public:
 
 private:
     std::unique_ptr<PeriodicGW<double>> periodic_;
-    bool selected_ = false;
+    bool selected_ = false, force_periodic_ = false;
     bool gpu_requested_ = false, resident_requested_ = false, prefer_compact_ = false;
     bool mpi_dense_pair_ = false;
     int edge_ = 64;

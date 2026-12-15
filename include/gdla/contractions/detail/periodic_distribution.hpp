@@ -63,6 +63,57 @@ private:
     MPI_Comm comm_;
     std::exception_ptr error_;
 };
+// The caller supplies representatives of ordered (I,J,R) sectors and
+// restores their stars. Only final outputs are restricted. Inputs and
+// intermediate translations can be outside the irreducible sector.
+class OutputSectors {
+    bool active_=false;
+    std::set<Key> keys_;
+public:
+    using Map=std::map<std::pair<int,int>,std::set<Cell>>;
+    const std::set<Key>& placement_keys(const std::set<Key>& present) const {
+        return active_ ? keys_ : present;
+    }
+    bool accepts(const Key& k) const { return !active_ || keys_.count(k); }
+
+    // Compare the exact canonical set before changing any rank's plan.
+    // A hash collision here could cause unmatched sends in a later call.
+    void set(MPI_Comm comm,Cell period,const Basis& basis,bool active,const Map& sectors) {
+        if (comm==MPI_COMM_NULL) {
+            if (active) throw std::logic_error("Set up periodic parallelism before selecting output sectors");
+            return;
+        }
+        Verdict verdict(comm);
+        std::set<Key> next;
+        verdict.run([&] {
+            if (!active) return;
+            for (const auto& [ab,images]:sectors) {
+                if (!basis.count(ab.first) || !basis.count(ab.second))
+                    throw std::invalid_argument("Unknown atom in periodic output sector");
+                for (const Cell& r:images)
+                    next.insert(key(ab.first,ab.second,displacement(r,{},{},period)));
+            }
+        });
+        verdict.agree();
+        std::array<unsigned long long,2> spec{active,next.size()},root=spec;
+        MPI_Bcast(root.data(),2,MPI_UNSIGNED_LONG_LONG,0,comm);
+        require(comm,root==spec,"Inconsistent periodic output sector count or mode");
+        std::array<Key,256> page;
+        auto it=next.begin();
+        bool same=true;
+        for (auto left=next.size();left;) {
+            const auto n=std::min(left,page.size());
+            std::copy_n(it,n,page.begin());
+            MPI_Bcast(page[0].data(),int(5*n),MPI_INT,0,comm);
+            for (std::size_t i=0;i<n;++i,++it) same &= page[i]==*it;
+            left-=n;
+        }
+        require(comm,same,"Inconsistent periodic output sectors");
+        keys_.swap(next);
+        active_=active;
+    }
+};
+
 template<class T> MPI_Datatype datatype() {
     static_assert(std::is_same_v<T,double> || std::is_same_v<T,std::complex<double>>);
     if constexpr (std::is_same_v<T,double>) return MPI_DOUBLE;

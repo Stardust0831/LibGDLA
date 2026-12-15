@@ -152,6 +152,38 @@ FP64, explicit panel sizes or device output.
   Call `download_Sigmas()` before using the current host result.
   See the [device callback](../README.md#periodic-gpu-device-residency).
 
+### Paired periodic CPU self-energy
+
+For one absolute time, set C and W once and give the two G fields distinct
+names. Both real and complex FP64 support this collective call.
+
+```cpp
+gw.set_Gs(g_plus, threshold, "+");
+gw.set_Gs(g_minus, threshold, "-");
+std::array<decltype(gw.Sigmas), 2> sigma;
+const std::array<std::string, 2> names{"+", "-"};
+if (!gw.try_cal_Sigmas_pair("", "", names, sigma)) {
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        gw.cal_Sigmas({"", "", names[i]});
+        sigma[i] = std::move(gw.Sigmas);
+    }
+}
+```
+
+Pairing is enabled on CPU by default. Set `LIBGDLA_PERIODIC_GW_PAIR=0`
+on all ranks before setup to disable it. The call returns false without
+changing either output if disabled or if the two screened G directories
+are empty, missing or different. On success the array follows G name
+order and `gw.Sigmas` retains the previous single result. An exception
+publishes neither new result. Rebuild applications using these headers.
+
+The CPU shares the schedule, C and W transfers, and the Pair11 CᵀW
+product. Each worker accumulates both signs for the same output.
+Close22 keeps the single-sign XW order. Close21 and Close12 keep
+separate W-X caches. Allow space for both signs of the current
+intermediate, receive buffers, scratch and results. See the
+[compact GPU path](#memory-limited-periodic-gpu-gw) for its separate layout rules.
+
 ## Gamma polarizability on GPUs
 
 These controls apply to real FP64 `Polarizability` with native GPU kernels.

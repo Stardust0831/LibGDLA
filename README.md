@@ -78,7 +78,7 @@ Dense matrices with compatible regular axes use the corresponding distributed Li
 
 ## LibRPA contraction interfaces
 
-Include `<gdla/contractions.hpp>`. The Gamma-point ports support real FP64 and unrestricted output sectors. CPU GW also supports image-resolved multi-k contractions. `gdla::contractions::Native` stores each rank's contributions under an atom, partner atom, and relative cell. Inputs use LibRI tensors. Redistribution combines additive contributions before threshold screening.
+Include `<gdla/contractions.hpp>`. The dense Gamma solvers support real FP64 and unrestricted outputs. Image-resolved solvers support real and complex FP64 on CPU and GPU, including [irreducible output sectors](#irreducible-real-space-outputs). `gdla::contractions::Native` stores each rank's contributions under an atom, partner atom, and relative cell. Inputs use LibRI tensors. Redistribution combines additive contributions before threshold screening.
 
 - `GW` takes `set_Cs`, `set_Ws`, and `set_Gs`. Call `cal_Sigmas` and read the locally owned blocks in `Sigmas`.
 - `Polarizability` takes `set_Cs`, `set_Gs_pos`, and `set_Gs_neg`. Call `cal_chi0s` and read `chi0s`.
@@ -179,6 +179,31 @@ selects distributed dense half-products and atom-pair closures.
   solver requires a finite bound at most `1e-10` and otherwise computes both
   orientations. With coefficient caching enabled, it reuses `L` until C changes.
 
+### Irreducible real-space outputs
+
+After `set_parallel`, call `set_symmetry(true, sectors)` on every rank of
+`PeriodicGW<T>` or `PeriodicPolarizability<T>`. For the real `GW` wrapper,
+select `use_periodic_atom_pairs(ao, aux)` before setup to use this layout
+even for a one-cell grid. The ordinary multi-cell atom-pair layout already
+uses it. For example, to retain the ordered block (0, 1, R = 0) only,
+
+```cpp
+std::map<std::pair<int,int>, std::set<std::array<int,3>>> sectors;
+sectors[{0, 1}].insert({0, 0, 0});
+solver.set_symmetry(true, sectors);
+```
+
+Each rank supplies the same set after wrapping translations into the
+centered cell. An active empty set selects no outputs. Use
+`set_symmetry(false, {})` to restore unrestricted output. Repeating
+`set_parallel` also resets this choice. A rejected update preserves the
+last valid set. The solver restricts final blocks and retains all input
+paths needed to construct them. It omits screened-out blocks. For χ₀,
+a mirror is returned only if both orientations are requested and the
+selected mirror relation is valid. The caller supplies the representatives
+and restores the remaining members of each star. For spinors, restore
+the four channels together before the time-to-frequency transform.
+
 ### Periodic CWCG on CPU and GPU
 
 For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build.
@@ -213,7 +238,14 @@ requires reproducible GEMMs across BLAS thread counts and OpenMP
 execution contexts. With OpenBLAS 0.3.29, MgO k444 GEMMs inside and
 outside an active team differed by up to 5e-15 even with one BLAS thread.
 
-GPU panels default to 256 terms per rank and can grow to 1,024 when the estimated temporary and partial products fit in 64 MiB. The estimate uses the largest orbital and auxiliary basis sizes and the scalar type. An explicit panel size overrides these defaults. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers the four unrestricted GW attachments. Periodic scalar-tile GW is outside its scope.
+GPU panels default to 256 terms per rank and can grow to 1,024 when the estimated temporary and partial products fit in 64 MiB. The estimate uses the largest orbital and auxiliary basis sizes and the scalar type. An explicit panel size overrides these defaults. All ranks supply identical basis definitions, periods, thresholds, suffixes and call order. Inputs are real-space tensors already transformed by the caller. This path covers all four GW attachments. Periodic scalar-tile GW is outside its scope.
+
+For ±τ at the same absolute time, CPU `PeriodicGW<T>` and the real multi-cell
+`GW` wrapper support [paired self-energy](docs/contraction-tuning.md#paired-periodic-cpu-self-energy).
+Call `try_cal_Sigmas_pair` with two G suffixes. Compatible signs share one
+CPU schedule and the Pair11 CᵀW product. A false return requires separate calls.
+Both CPU and compact GPU pairing accept G and W from the Matrix setters.
+The two outputs of `try_cal_Sigmas_pair` are owner-local host maps.
 
 A persistent numerical block has one owner for its oriented atom pair and centered relative translation. Setters sum additive rank contributions and periodic aliases before strict max-norm screening, then balance surviving blocks by bytes. Each output owner computes and keeps its entire block. The calculation forms one distributed pair intermediate at a time and transfers requested operand blocks directly from their owners for each batch. Sparse key directories are replicated.
 
@@ -227,7 +259,8 @@ the solver initializes a sparse halo communicator once and exchanges only
 the packed blocks each peer needs. Otherwise it uses LibDDLA's device
 packet exchange. The former staging opt-out is rejected.
 
-The host setters fold and screen the input, then upload each owned field once. C is packed in three layouts for the four GW attachments. The solver releases the host numerical copy after upload and keeps the owned inputs, requested remote blocks, pair intermediates and accumulating Sigma on the device. Replacing or freeing a field invalidates its cached remote blocks. A change in the screened key directories rebuilds the routing plan. Each output block still has one owner. `local_input_bytes()` counts logical owned input payload and excludes the extra layouts, remote blocks and scratch.
+The host setters fold and screen the input, then upload each owned field once. The default GPU path caches the C layouts required by the four GW attachments.
+[Compact GPU GW](docs/contraction-tuning.md#memory-limited-periodic-gpu-gw) permutes one copy of C in place and supports paired ±τ calls. The solver releases the host numerical copy after upload and keeps the owned inputs, requested remote blocks, pair intermediates and accumulating Sigma on the device. Replacing or freeing a field invalidates its cached remote blocks. A change in the screened key directories rebuilds the routing plan. Each output block still has one owner. `local_input_bytes()` counts logical owned input payload and excludes the extra layouts, remote blocks and scratch.
 
 The existing `cal_Sigmas()` returns the completed host map and leaves a device copy. Direct GPU consumers of `PeriodicGW<T>` can skip that final download:
 
@@ -261,7 +294,7 @@ Real `Structure::Hermitian` (`Uplo::Upper` / `Uplo::Lower`) inputs are supported
 
 ## Periodic polarizability
 
-For an unrestricted periodic cell, construct `gdla::contractions::PeriodicPolarizability<T> chi(ao, aux)`. Real and complex FP64 use the same interface. Select `chi.use_gpu()` before parallel setup for a GPU build of LibDDLA. Each rank supplies its additive real-space blocks through the ordinary setters.
+For periodic cells, construct `gdla::contractions::PeriodicPolarizability<T> chi(ao, aux)`. Real and complex FP64 use the same interface. Select `chi.use_gpu()` before parallel setup for a GPU build of LibDDLA. Each rank supplies its additive real-space blocks through the ordinary setters.
 
 ```cpp
 chi.set_parallel(comm, positions, lattice, period);
@@ -294,7 +327,8 @@ It fetches the required subsets of both signed G fields on each call.
 The directory, overlapping subsets, cached coefficients and the crossed
 half product Y can still limit memory scaling for large cells or fine
 meshes. X passes through bounded rounds or batches, described below.
-Irreducible output sectors require a different solver.
+Use [irreducible real-space outputs](#irreducible-real-space-outputs) to
+restrict final χ₀ blocks while retaining their required intermediates.
 
 The solver can skip one block of each mirror pair of outputs. To enable
 mirroring, both signed Green functions must obey the chosen relation after

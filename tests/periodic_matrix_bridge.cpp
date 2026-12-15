@@ -296,6 +296,31 @@ void test_periodic_gw_all_formats(const Grid& grid, bool use_gpu) {
 
         verify_matrix_against_global(S_mat, sigma_ref, 14,
             std::string("PeriodicGW ") + (std::is_same_v<T, double> ? "double " : "complex ") + spec.name);
+
+        // Combine Matrix input, restricted outputs and the two-sign route.
+        // Reusing the same solver after changing sectors must rebuild its plan.
+        if (gw.can_try_Sigmas_pair()) {
+            auto minus = G_glob;
+            for (auto& elem : minus) elem *= -2.0;
+            Matrix<T> G_minus(grid, spec.storage, spec.partition, ao_ax, ao_ax);
+            fill_matrix_from_global(G_minus, minus, 14);
+            gw.set_Gs(G_minus, 0.0, "minus");
+            gw.set_symmetry(true, {{{0, 1}, {origin}}});
+            std::array<typename PeriodicGW<T>::Native, 2> pair;
+            require(gw.try_cal_Sigmas_pair("", "", {"", "minus"}, pair), "Matrix pair declined");
+            for (int sign = 0; sign < 2; ++sign) {
+                const auto got = gather_native_cell<T>(comm, ao, ao, pair[sign], origin);
+                for (std::size_t i = 0; i < got.size(); ++i) {
+                    const bool keep = i / 14 < ao.at(0) && i % 14 >= ao.at(0) && i % 14 < ao.at(0) + ao.at(1);
+                    const T want = keep ? (sign ? -2.0 : 1.0) * sigma_ref[i] : T{};
+                    require(std::abs(got[i] - want) <= 1e-11 * (1.0 + std::abs(want)),
+                            "Restricted Matrix pair mismatch");
+                }
+            }
+            gw.set_symmetry(false, {});
+            gw.cal_Sigmas(S_mat);
+            verify_matrix_against_global(S_mat, sigma_ref, 14, "Matrix after restoring all sectors");
+        }
     }
 }
 

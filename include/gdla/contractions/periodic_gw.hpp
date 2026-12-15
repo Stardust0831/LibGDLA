@@ -15,6 +15,7 @@ public:
     using Cell = periodic_detail::Cell;
     using Position = std::array<double, 3>;
     using Native = periodic_detail::Native<T>;
+    static constexpr bool supports_output_sectors = true;
     Native Sigmas;
 
     // The panel limit counts terms per rank and batch on CPU and GPU.
@@ -54,8 +55,9 @@ public:
         require(comm, !mode || compact || std::string_view(mode) == "0",
                 "LIBGDLA_PERIODIC_GW_COMPACT must be 0 or 1");
         require(comm, !compact || GDLA_HAS_CHI0_KERNELS, "Compact GW requires device kernels");
-        const char* pair = compact ? std::getenv("LIBGDLA_PERIODIC_GW_PAIR") : nullptr;
-        const bool paired = compact && (!pair || std::string_view(pair) == "1");
+        const bool can_pair = !engine_.using_gpu() || compact;
+        const char* pair = can_pair ? std::getenv("LIBGDLA_PERIODIC_GW_PAIR") : nullptr;
+        const bool paired = can_pair && (!pair || std::string_view(pair) == "1");
         require(comm, !pair || paired || std::string_view(pair) == "0",
                 "LIBGDLA_PERIODIC_GW_PAIR must be 0 or 1");
         int flags = int(compact) + 2 * int(paired), root = flags;
@@ -68,8 +70,12 @@ public:
         host_sigma_valid_ = false;
     }
 
-    void set_symmetry(bool active, const std::map<std::pair<int, int>, std::set<Cell>>&) {
-        if (active) throw std::invalid_argument("Periodic GW requires unrestricted output sectors");
+    void set_symmetry(bool active, const periodic_detail::OutputSectors::Map& sectors) {
+        engine_.sectors_.set(engine_.comm_handle(), engine_.period_, ao_, active, sectors);
+#if DDLA_HAS_GPU
+        engine_.clear_gpu_plan();
+        if (engine_.compact_gw_) engine_.compact_gw_->invalidate_plan();
+#endif
     }
 
     void set_Cs(const Native& v, double t, const std::string& s = "") { engine_.set_AB(v, t, s); }

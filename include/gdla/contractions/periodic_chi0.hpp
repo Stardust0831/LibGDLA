@@ -18,7 +18,8 @@ namespace periodic_detail {
 // crossed term at B=K or a direct term at any B with C_B,K, even when K
 // has no C of its own. Both terms require an opposite-sign G row at A.
 inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_atom,
-                                     const Directory& pos,const Directory& neg,const Cell& period) {
+                                     const Directory& pos,const Directory& neg,const Cell& period,
+                                     const OutputSectors& sectors={}) {
     std::set<int> partners;
     for (const auto& [a,cs]:c_by_atom) {
         partners.insert(a);
@@ -44,6 +45,7 @@ inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_
             if (xs.empty()) continue;
             // Crossed: X_A,B(R) with C_B,I(T) and G_A,I(T+R).
             for (const auto& k:xs) {
+                if (!sectors.accepts(k)) continue;
                 const auto c=c_by_atom.find(k[1]);
                 if (c!=c_by_atom.end() && std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
                         return outer.count(key(a,ck[1],displacement(cell(ck),cell(k),{},period)))>0;
@@ -53,6 +55,7 @@ inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_
             // Direct: G_A,B(R) with C_B,J(T) and X_A,J(R+T).
             for (;row!=outer.end() && row->first[0]==a;++row) {
                 const auto& k=row->first;
+                if (!sectors.accepts(k)) continue;
                 const auto c=c_by_atom.find(k[1]);
                 if (c!=c_by_atom.end() && !outputs.count(k) &&
                     std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
@@ -89,6 +92,7 @@ public:
         bool conjugate=false;           // Mirrors are conjugate transposes.
         std::size_t mirrored=0;         // Local blocks returned as a mirror.
     };
+    static constexpr bool supports_output_sectors=true;
     Native chi0s;
     PeriodicPolarizability(Basis ao,Basis aux):ao_(std::move(ao)),aux_(std::move(aux)) {}
     void use_gpu(bool enabled=true) {
@@ -236,10 +240,11 @@ public:
         memory_report_=memory_report;
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
         cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
+        sectors_={};
         clear_site_cache();
     }
-    void set_symmetry(bool active,const std::map<std::pair<int,int>,std::set<Cell>>&) {
-        if (active) throw std::invalid_argument("Periodic chi0 requires unrestricted output sectors");
+    void set_symmetry(bool active,const periodic_detail::OutputSectors::Map& sectors) {
+        sectors_.set(comm_ ? comm_->value : MPI_COMM_NULL,period_,ao_,active,sectors);
     }
     void set_Cs(const Native& input,double threshold,const std::string& name="") {
         auto store=inputs(periodic_detail::C,input,threshold);
@@ -316,7 +321,7 @@ public:
                 std::map<int,double> width;
                 for (const auto& [a,ckeys]:c_by_atom)
                     for (const auto& ck:ckeys) width[a]+=double(ao_.at(ck[1]));
-                auto outputs=chi_output_keys(c_by_atom,pos_store.owner,neg_store.owner,period_);
+                auto outputs=chi_output_keys(c_by_atom,pos_store.owner,neg_store.owner,period_,sectors_);
                 std::map<Key,int> owners;
                 // Only the contracted block of each mirror pair gets an owner.
                 if (route.transpose_symmetry) outputs=mirror_pairs(outputs,mirrors);
@@ -855,6 +860,7 @@ private:
 
     Basis ao_,aux_;
     Cell period_{};
+    periodic_detail::OutputSectors sectors_;
     bool gpu_=false;
     bool translation_grid_=false;
     bool shared_x_=false;

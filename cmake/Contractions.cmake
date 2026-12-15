@@ -80,6 +80,12 @@ if(BUILD_TESTING)
         set_tests_properties(periodic_gw_cpu_${np} PROPERTIES
             PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
+    add_test(NAME periodic_gw_cpu_pair_off_2
+        COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
+                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(periodic_gw_cpu_pair_off_2 PROPERTIES
+        PROCESSORS 2 TIMEOUT 300
+        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_PAIR=0")
     # The schedule test also runs with the whole OpenMP team, which takes the
     # threaded and unthreaded tile paths. Three threads per rank: reserve three
     # cores per rank and keep BLAS single-threaded. Open MPI and OpenMP leave
@@ -147,6 +153,14 @@ if(BUILD_TESTING)
         set_tests_properties(periodic_failure_${mode}_2 PROPERTIES
             PROCESSORS 2 TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
+    if(GDLA_TEST_GPU AND GDLA_HAS_CHI0_KERNELS)
+        add_test(NAME periodic_failure_compact_gpu_2
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_failure_test> ${MPIEXEC_POSTFLAGS} --gpu)
+        set_tests_properties(periodic_failure_compact_gpu_2 PROPERTIES
+            PROCESSORS 2 TIMEOUT 300
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
+    endif()
     if(GDLA_TEST_GPU)
         foreach(np IN ITEMS 1 4)
             add_test(NAME periodic_chi0_gpu_${np}
@@ -174,6 +188,12 @@ if(BUILD_TESTING)
                     COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
                             ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --gpu)
                 set_tests_properties(periodic_gw_compact_gpu_${np} PROPERTIES
+                    PROCESSORS ${np} TIMEOUT 300
+                    ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
+                add_test(NAME periodic_matrix_bridge_compact_gpu_${np}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                            ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_matrix_bridge_test> ${MPIEXEC_POSTFLAGS} --gpu)
+                set_tests_properties(periodic_matrix_bridge_compact_gpu_${np} PROPERTIES
                     PROCESSORS ${np} TIMEOUT 300
                     ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
             endif()

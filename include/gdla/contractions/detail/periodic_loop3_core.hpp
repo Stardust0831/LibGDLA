@@ -77,7 +77,7 @@ template<class T, class OpShape>
 std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes& lanes,
                               const std::array<const Store<T>*, 3>& ops,
                               const std::array<OpShape, 3>& op_shapes,
-                              int owner, std::size_t batches, std::size_t team) {
+                              int owner, std::size_t batches, std::size_t team, bool paired = false) {
     if (batches < 2 || terms.size() <= batches) return 1;
     const bool remote_w = std::any_of(lanes.heads().begin(), lanes.heads().end(),
         [&](std::size_t i) { return ops[1]->owner.at(terms[i].out) != owner; });
@@ -126,6 +126,7 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
                 if (ref.stamp == stamp) continue;
                 ref.stamp = stamp;
                 elements += ref.elements;
+                if (paired && i == 0) elements += ref.elements; // Only X has a second sign.
                 if (i == 1) ++outputs; // In Close22 the W key is the output key.
             }
             if (++pos == end && outputs >= team) ++eligible;
@@ -147,7 +148,7 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
 template<class T>
 std::size_t close22_chunk(const std::vector<Term>& terms, const OutputLanes& lanes,
                           const std::array<const Store<T>*, 5>& data, const Basis& ao,
-                          const Basis& aux, int owner, std::size_t batches, std::size_t team) {
+                          const Basis& aux, int owner, std::size_t batches, std::size_t team, bool paired = false) {
     struct FieldShape {
         Field f;
         const Basis* ao;
@@ -160,7 +161,7 @@ std::size_t close22_chunk(const std::vector<Term>& terms, const OutputLanes& lan
         FieldShape{W, &ao, &aux},
         FieldShape{C, &ao, &aux},
     };
-    return close22_chunk_for(terms, lanes, ops, shapes, owner, batches, team);
+    return close22_chunk_for(terms, lanes, ops, shapes, owner, batches, team, paired);
 }
 
 // Stage-local payload, in elements. Active receives plus idle buffers never

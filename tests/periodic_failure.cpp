@@ -302,6 +302,52 @@ int main(int argc, char** argv) {
                 if (!rank)
                     std::printf("Periodic GW allocation sweep passed (CPU, %llu of %llu allocations)\n",
                                 swept, total);
+
+                // Sweep the paired call as well, including the two result
+                // assemblies and lookups of names too long for small strings.
+                if (gw.can_try_Sigmas_pair()) {
+                    const std::string c_tag(48, 'c');
+                    const std::array<std::string, 2> signs{"g", std::string(48, 'g')};
+                    gw.set_Cs(fixture(0, rank, ranks), 0, c_tag);
+                    gw.set_Gs(fixture(3, rank, ranks), 0, signs[1]);
+                    gw.cal_Sigmas({c_tag, names[1], signs[1]});
+                    const auto other = flatten(gw.Sigmas);
+                    gw.cal_Sigmas(negated_names);
+                    std::array<Input, 2> output;
+                    auto run_pair = [&] {
+                        return gw.try_cal_Sigmas_pair(c_tag, names[1], signs, output);
+                    };
+                    swept = total = 0;
+                    for (int victim = 0; victim < ranks; ++victim) {
+                        counted = 0;
+                        counting = rank == victim;
+                        const bool ran = run_pair();
+                        counting = false;
+                        unsigned long long allocations = counted;
+                        MPI_Bcast(&allocations, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                        require_all(ran && allocations && flatten(output[0]) == expected &&
+                                    flatten(output[1]) == other, "Invalid signed reference");
+                        total += allocations;
+                        output = {gw.Sigmas, gw.Sigmas};
+                        for (unsigned long long k = 1; k <= allocations; ++k) {
+                            failed = false;
+                            if (rank == victim) fail_at = k;
+                            bool caught = false;
+                            try { run_pair(); }
+                            catch (const std::exception&) { caught = true; }
+                            fail_at = 0;
+                            require_all(caught && failed == (rank == victim) &&
+                                        flatten(output[0]) == changed && flatten(output[1]) == changed &&
+                                        flatten(gw.Sigmas) == changed,
+                                        "A paired allocation failure split ranks or published a partial Sigma");
+                            ++swept;
+                        }
+                    }
+                    require_all(run_pair() && flatten(output[0]) == expected && flatten(output[1]) == other &&
+                                flatten(gw.Sigmas) == changed, "Paired retry changed the wrong Sigma");
+                    if (!rank) std::printf("Periodic GW pair retry passed (CPU, %llu of %llu allocations)\n",
+                                           swept, total);
+                }
             } else {
                 // The GPU route clears Sigma before it runs. Target the middle
                 // of the Sigma download allocations so minor host allocation
