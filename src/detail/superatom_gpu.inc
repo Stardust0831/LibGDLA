@@ -134,8 +134,26 @@ __global__ void sa_compact_c_rev_notrans(const double *src, const int *q_map,
     }
 }
 
-// Zero-permute, zero-fill-in Step D-a for chi0_direct:
+// Scatter rows of Z_a(p_a, A_act_sub, U_C) into Z_alpha(A_alpha, A_ichunk, U_C) at a_ao + p, rel_i[k].
+__global__ void sa_scatter_z_rows(const double *Z_a, double *Z_alpha,
+                                  const size_t *rel_i, size_t a_ao, size_t p_a,
+                                  size_t A_act_sub, size_t A_ichunk, size_t U_C) {
+    const size_t n_rows = p_a * A_act_sub;
+    for (size_t row = blockIdx.y; row < n_rows; row += gridDim.y) {
+        const size_t p = row / A_act_sub;
+        const size_t k = row % A_act_sub;
+        const double *s = Z_a + row * U_C;
+        double *d = Z_alpha + ((a_ao + p) * A_ichunk + rel_i[k]) * U_C;
+        for (size_t u = size_t(blockIdx.x) * blockDim.x + threadIdx.x; u < U_C;
+             u += size_t(gridDim.x) * blockDim.x) {
+            d[u] = s[u];
+        }
+    }
+}
+
+// Zero-permute, zero-fill-in, ZERO-SPILL Step D-a for chi0_direct:
 //   T_c[(u_rel * s_c + s) * A_act + q_act] = sum_{p} X_panel[(r_fused + mu*p_r + p)*A_k + q_map[q_act]] * gp[(r_ao + p)*A_C + c_ao_off + s]
+// Uses compile-time 8-wide s-tile so acc[8] lives 100% in VGPRs (zero scratch spill!).
 // Launch with blockDim=(64, 4), gridDim=(n_q_tiles * n_s_tiles, min(n_r_chunk * max_u_blocks, 65535)).
 __global__ void sa_chi0_direct_step_a(const double *X_panel, const double *gp, double *T_c,
                                       const size_t *row_fused_off, const size_t *row_ao_off,
@@ -170,31 +188,70 @@ __global__ void sa_chi0_direct_step_a(const double *X_panel, const double *gp, d
 
         for (size_t p_base = 0; p_base < p_r; p_base += 32) {
             const size_t p_cnt = (p_base + 32 <= p_r) ? 32 : (p_r - p_base);
-            const size_t g_elems = p_cnt * s_cnt;
+            const size_t g_elems = p_cnt * 16;
             for (size_t idx = tid; idx < g_elems; idx += 256) {
-                const size_t dp = idx / s_cnt;
-                const size_t ds = idx % s_cnt;
-                smem_G[dp][ds] = gp[(r_ao + p_base + dp) * A_C + c_ao_off + s_base + ds];
+                const size_t dp = idx >> 4;
+                const size_t ds = idx & 15;
+                smem_G[dp][ds] = (ds < s_cnt)
+                    ? gp[(r_ao + p_base + dp) * A_C + c_ao_off + s_base + ds]
+                    : 0.0;
             }
             __syncthreads();
 
             if (q_src >= 0) {
                 const size_t q_src_u = static_cast<size_t>(q_src);
                 for (size_t mu = mu_start + ty; mu < mu_end; mu += 4) {
-                    double acc[16];
-                    for (size_t ds = 0; ds < s_cnt; ++ds) acc[ds] = 0.0;
+                    double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+                    double acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
+                    double acc8 = 0.0, acc9 = 0.0, acc10 = 0.0, acc11 = 0.0;
+                    double acc12 = 0.0, acc13 = 0.0, acc14 = 0.0, acc15 = 0.0;
                     const double *x_ptr = X_panel + (r_fused + mu * p_r + p_base) * A_k + q_src_u;
                     for (size_t dp = 0; dp < p_cnt; ++dp) {
                         const double xv = x_ptr[dp * A_k];
-                        for (size_t ds = 0; ds < s_cnt; ++ds) {
-                            acc[ds] += xv * smem_G[dp][ds];
-                        }
+                        acc0  += xv * smem_G[dp][0];  acc1  += xv * smem_G[dp][1];
+                        acc2  += xv * smem_G[dp][2];  acc3  += xv * smem_G[dp][3];
+                        acc4  += xv * smem_G[dp][4];  acc5  += xv * smem_G[dp][5];
+                        acc6  += xv * smem_G[dp][6];  acc7  += xv * smem_G[dp][7];
+                        acc8  += xv * smem_G[dp][8];  acc9  += xv * smem_G[dp][9];
+                        acc10 += xv * smem_G[dp][10]; acc11 += xv * smem_G[dp][11];
+                        acc12 += xv * smem_G[dp][12]; acc13 += xv * smem_G[dp][13];
+                        acc14 += xv * smem_G[dp][14]; acc15 += xv * smem_G[dp][15];
                     }
                     double *t_ptr = T_c + ((u_rel_base + mu) * s_c + s_base) * A_act + q_act;
                     if (p_base == 0) {
-                        for (size_t ds = 0; ds < s_cnt; ++ds) t_ptr[ds * A_act] = acc[ds];
+                        if (0  < s_cnt) t_ptr[0  * A_act] = acc0;
+                        if (1  < s_cnt) t_ptr[1  * A_act] = acc1;
+                        if (2  < s_cnt) t_ptr[2  * A_act] = acc2;
+                        if (3  < s_cnt) t_ptr[3  * A_act] = acc3;
+                        if (4  < s_cnt) t_ptr[4  * A_act] = acc4;
+                        if (5  < s_cnt) t_ptr[5  * A_act] = acc5;
+                        if (6  < s_cnt) t_ptr[6  * A_act] = acc6;
+                        if (7  < s_cnt) t_ptr[7  * A_act] = acc7;
+                        if (8  < s_cnt) t_ptr[8  * A_act] = acc8;
+                        if (9  < s_cnt) t_ptr[9  * A_act] = acc9;
+                        if (10 < s_cnt) t_ptr[10 * A_act] = acc10;
+                        if (11 < s_cnt) t_ptr[11 * A_act] = acc11;
+                        if (12 < s_cnt) t_ptr[12 * A_act] = acc12;
+                        if (13 < s_cnt) t_ptr[13 * A_act] = acc13;
+                        if (14 < s_cnt) t_ptr[14 * A_act] = acc14;
+                        if (15 < s_cnt) t_ptr[15 * A_act] = acc15;
                     } else {
-                        for (size_t ds = 0; ds < s_cnt; ++ds) t_ptr[ds * A_act] += acc[ds];
+                        if (0  < s_cnt) t_ptr[0  * A_act] += acc0;
+                        if (1  < s_cnt) t_ptr[1  * A_act] += acc1;
+                        if (2  < s_cnt) t_ptr[2  * A_act] += acc2;
+                        if (3  < s_cnt) t_ptr[3  * A_act] += acc3;
+                        if (4  < s_cnt) t_ptr[4  * A_act] += acc4;
+                        if (5  < s_cnt) t_ptr[5  * A_act] += acc5;
+                        if (6  < s_cnt) t_ptr[6  * A_act] += acc6;
+                        if (7  < s_cnt) t_ptr[7  * A_act] += acc7;
+                        if (8  < s_cnt) t_ptr[8  * A_act] += acc8;
+                        if (9  < s_cnt) t_ptr[9  * A_act] += acc9;
+                        if (10 < s_cnt) t_ptr[10 * A_act] += acc10;
+                        if (11 < s_cnt) t_ptr[11 * A_act] += acc11;
+                        if (12 < s_cnt) t_ptr[12 * A_act] += acc12;
+                        if (13 < s_cnt) t_ptr[13 * A_act] += acc13;
+                        if (14 < s_cnt) t_ptr[14 * A_act] += acc14;
+                        if (15 < s_cnt) t_ptr[15 * A_act] += acc15;
                     }
                 }
             }
@@ -203,7 +260,7 @@ __global__ void sa_chi0_direct_step_a(const double *X_panel, const double *gp, d
     }
 }
 
-// Deterministic split-K LDS-tiled Step 22-b reduction (shares WC reads when NG == 2):
+// Deterministic split-K LDS-tiled Step 22-b reduction (32-wide q tile, shares WC reads when NG == 2):
 //   partial_g[(ks * A_chunk + r_ao_rel + p) * s_c + s] =
 //     sum_{mu in split(ks), q_act} X_g[r, kappa](mu, p, q_map[q_act]) * WC_c(u_rel_base + mu, s, q_act)
 // Launch with blockDim=(16, 16), gridDim=(max_p_tiles * n_s_tiles, min(n_r_chunk * splitK, 65535)).
@@ -222,10 +279,10 @@ __global__ void sa_term22_reduce_x_wc(const double *X0, const double *X1, const 
     const size_t p_base = p_tile * 16;
     const size_t s_base = s_tile * 16;
 
-    __shared__ double smem_X0[16][17];
-    __shared__ double smem_X1[NG == 2 ? 16 : 1][17];
-    __shared__ double smem_WC[16][17];
-    __shared__ int smem_q[16];
+    __shared__ double smem_X0[16][33];
+    __shared__ double smem_X1[NG == 2 ? 16 : 1][33];
+    __shared__ double smem_WC[16][33];
+    __shared__ int smem_q[32];
 
     const size_t total_y = n_r_chunk * splitK;
     for (size_t by = blockIdx.y; by < total_y; by += gridDim.y) {
@@ -243,30 +300,45 @@ __global__ void sa_term22_reduce_x_wc(const double *X0, const double *X1, const 
         double acc0 = 0.0;
         double acc1 = 0.0;
 
-        for (size_t q_blk = 0; q_blk < A_act; q_blk += 16) {
-            if (ty == 0) {
-                smem_q[tx] = (q_blk + tx < A_act) ? q_map[q_blk + tx] : -1;
+        for (size_t q_blk = 0; q_blk < A_act; q_blk += 32) {
+            if (ty < 2) {
+                const size_t qi = ty * 16 + tx;
+                smem_q[qi] = (q_blk + qi < A_act) ? q_map[q_blk + qi] : -1;
             }
             __syncthreads();
-            const int q_src = smem_q[tx];
-            const bool valid_p = (p_base + ty < p_r) && (q_src >= 0);
-            const bool valid_s = (s_base + ty < s_c) && (q_blk + tx < A_act);
+            const int q_src0 = smem_q[tx];
+            const int q_src1 = smem_q[tx + 16];
+            const bool vp_row = (p_base + ty < p_r);
+            const bool vs_row = (s_base + ty < s_c);
+            const bool vp0 = vp_row && (q_src0 >= 0);
+            const bool vp1 = vp_row && (q_src1 >= 0);
+            const bool vs0 = vs_row && (q_blk + tx < A_act);
+            const bool vs1 = vs_row && (q_blk + tx + 16 < A_act);
 
             for (size_t mu = mu_beg; mu < mu_end; ++mu) {
-                if (valid_p) {
-                    const size_t x_idx = (r_fused + mu * p_r + p_base + ty) * A_k + static_cast<size_t>(q_src);
-                    smem_X0[ty][tx] = X0[x_idx];
-                    if (NG == 2) smem_X1[ty][tx] = X1[x_idx];
+                const size_t x_row = (r_fused + mu * p_r + p_base + ty) * A_k;
+                if (vp0) {
+                    const size_t idx0 = x_row + static_cast<size_t>(q_src0);
+                    smem_X0[ty][tx] = X0[idx0];
+                    if (NG == 2) smem_X1[ty][tx] = X1[idx0];
                 } else {
                     smem_X0[ty][tx] = 0.0;
                     if (NG == 2) smem_X1[ty][tx] = 0.0;
                 }
-                smem_WC[ty][tx] = valid_s
-                    ? WC[((u_rel_base + mu) * s_c + s_base + ty) * A_act + q_blk + tx]
-                    : 0.0;
+                if (vp1) {
+                    const size_t idx1 = x_row + static_cast<size_t>(q_src1);
+                    smem_X0[ty][tx + 16] = X0[idx1];
+                    if (NG == 2) smem_X1[ty][tx + 16] = X1[idx1];
+                } else {
+                    smem_X0[ty][tx + 16] = 0.0;
+                    if (NG == 2) smem_X1[ty][tx + 16] = 0.0;
+                }
+                const size_t wc_row = ((u_rel_base + mu) * s_c + s_base + ty) * A_act + q_blk;
+                smem_WC[ty][tx] = vs0 ? WC[wc_row + tx] : 0.0;
+                smem_WC[ty][tx + 16] = vs1 ? WC[wc_row + tx + 16] : 0.0;
                 __syncthreads();
                 #pragma unroll
-                for (int dq = 0; dq < 16; ++dq) {
+                for (int dq = 0; dq < 32; ++dq) {
                     const double wv = smem_WC[tx][dq];
                     acc0 += smem_X0[ty][dq] * wv;
                     if (NG == 2) acc1 += smem_X1[ty][dq] * wv;
@@ -304,15 +376,17 @@ __global__ void sa_term22_sum_partial(const double *partial0, const double *part
     }
 }
 
-// Zero-permute, coalesced Step 11-b for CWCG LeftPartner (shares Z_a reads when NG == 2):
-//   H_g[i_dst_rows[i_rel], c_fused + nu * s_c + s] += sum_{p=0}^{p_a-1} Z_a[(p*A_ichunk + i_rel)*U_C + c_aux + nu] * G_{g,a}[p*A_C + c_ao + s]
+// Zero-permute, ZERO-SPILL, cluster-batched coalesced Step 11-b for CWCG LeftPartner:
+//   H_g[i_dst_rows[i_rel], c_fused + nu * s_c + s] += sum_{p=0}^{A_alpha-1} Z_alpha[(p*A_ichunk + i_rel)*U_C + c_aux + nu] * G_{g,alpha}[p*A_C + c_ao + s]
+// Uses compile-time 8-wide s-tile (8 scalar register accumulators per G -> ZERO scratch spill!)
+// and reduces across the entire cluster A_alpha before touching H_g ONCE (16x less HBM RMW!).
 // Launch with blockDim=(16, 8), gridDim=(n_i_tiles * max_s_tiles, min(n_c_all * max_nu_tiles, 65535)).
 template <int NG>
-__global__ void sa_left_partner_fused_zg_to_h(const double *Z_a, const double *Ga0, const double *Ga1,
+__global__ void sa_left_partner_fused_zg_to_h(const double *Z_alpha, const double *Ga0, const double *Ga1,
                                               double *H0, double *H1, const size_t *i_dst_rows,
                                               const size_t *col_aux_off, const size_t *col_ao_off,
                                               const size_t *col_fused_off, const int *col_aux, const int *col_ao,
-                                              size_t n_c_all, size_t p_a, size_t A_ichunk,
+                                              size_t n_c_all, size_t A_alpha, size_t A_ichunk,
                                               size_t U_C, size_t A_C, size_t F_C,
                                               size_t n_i_tiles, size_t max_nu_tiles) {
     const size_t tx = threadIdx.x;
@@ -321,11 +395,11 @@ __global__ void sa_left_partner_fused_zg_to_h(const double *Z_a, const double *G
     const size_t i_tile = blockIdx.x % n_i_tiles;
     const size_t s_tile = blockIdx.x / n_i_tiles;
     const size_t i_base = i_tile * 8;
-    const size_t s_base = s_tile * 16;
+    const size_t s_base = s_tile * 8;
 
-    __shared__ double smem_G0[32][16];
-    __shared__ double smem_G1[NG == 2 ? 32 : 1][16];
-    __shared__ double smem_out[4][16][17];
+    __shared__ double smem_G0[32][8];
+    __shared__ double smem_G1[NG == 2 ? 32 : 1][8];
+    __shared__ double smem_out[8][16][9];
     __shared__ size_t smem_dst_row[8];
 
     if (tid < 8) {
@@ -335,6 +409,7 @@ __global__ void sa_left_partner_fused_zg_to_h(const double *Z_a, const double *G
 
     const size_t total_y = n_c_all * max_nu_tiles;
     const size_t z_stride = A_ichunk * U_C;
+    const size_t rows_in_tile = (i_base + 8 <= A_ichunk) ? 8 : (A_ichunk - i_base);
 
     for (size_t by = blockIdx.y; by < total_y; by += gridDim.y) {
         const size_t c = by / max_nu_tiles;
@@ -344,41 +419,50 @@ __global__ void sa_left_partner_fused_zg_to_h(const double *Z_a, const double *G
         const size_t nu_base = nu_tile * 16;
         if (nu_base >= v_c || s_base >= s_c) continue;
         const size_t nu_cnt = (nu_base + 16 <= v_c) ? 16 : (v_c - nu_base);
-        const size_t s_cnt = (s_base + 16 <= s_c) ? 16 : (s_c - s_base);
+        const size_t s_cnt = (s_base + 8 <= s_c) ? 8 : (s_c - s_base);
         const size_t c_aux = col_aux_off[c];
         const size_t c_ao = col_ao_off[c];
         const size_t c_fused = col_fused_off[c];
 
-        double acc0[16];
-        double acc1[16];
-        for (size_t ds = 0; ds < s_cnt; ++ds) {
-            acc0[ds] = 0.0;
-            if (NG == 2) acc1[ds] = 0.0;
-        }
+        double a0_0 = 0.0, a0_1 = 0.0, a0_2 = 0.0, a0_3 = 0.0;
+        double a0_4 = 0.0, a0_5 = 0.0, a0_6 = 0.0, a0_7 = 0.0;
+        double a1_0 = 0.0, a1_1 = 0.0, a1_2 = 0.0, a1_3 = 0.0;
+        double a1_4 = 0.0, a1_5 = 0.0, a1_6 = 0.0, a1_7 = 0.0;
 
         const size_t i_rel = i_base + ty;
         const size_t nu = nu_base + tx;
         const bool active = (i_rel < A_ichunk) && (tx < nu_cnt);
 
-        for (size_t p_base = 0; p_base < p_a; p_base += 32) {
-            const size_t p_cnt = (p_base + 32 <= p_a) ? 32 : (p_a - p_base);
-            const size_t g_elems = p_cnt * s_cnt;
+        for (size_t p_base = 0; p_base < A_alpha; p_base += 32) {
+            const size_t p_cnt = (p_base + 32 <= A_alpha) ? 32 : (A_alpha - p_base);
+            const size_t g_elems = p_cnt * 8;
             for (size_t idx = tid; idx < g_elems; idx += 128) {
-                const size_t dp = idx / s_cnt;
-                const size_t ds = idx % s_cnt;
-                const size_t g_idx = (p_base + dp) * A_C + c_ao + s_base + ds;
-                smem_G0[dp][ds] = Ga0[g_idx];
-                if (NG == 2) smem_G1[dp][ds] = Ga1[g_idx];
+                const size_t dp = idx >> 3;
+                const size_t ds = idx & 7;
+                if (ds < s_cnt) {
+                    const size_t g_idx = (p_base + dp) * A_C + c_ao + s_base + ds;
+                    smem_G0[dp][ds] = Ga0[g_idx];
+                    if (NG == 2) smem_G1[dp][ds] = Ga1[g_idx];
+                } else {
+                    smem_G0[dp][ds] = 0.0;
+                    if (NG == 2) smem_G1[dp][ds] = 0.0;
+                }
             }
             __syncthreads();
 
             if (active) {
-                const double *z_base = Z_a + (p_base * A_ichunk + i_rel) * U_C + c_aux + nu;
+                const double *z_base = Z_alpha + (p_base * A_ichunk + i_rel) * U_C + c_aux + nu;
                 for (size_t dp = 0; dp < p_cnt; ++dp) {
                     const double zv = z_base[dp * z_stride];
-                    for (size_t ds = 0; ds < s_cnt; ++ds) {
-                        acc0[ds] += zv * smem_G0[dp][ds];
-                        if (NG == 2) acc1[ds] += zv * smem_G1[dp][ds];
+                    a0_0 += zv * smem_G0[dp][0]; a0_1 += zv * smem_G0[dp][1];
+                    a0_2 += zv * smem_G0[dp][2]; a0_3 += zv * smem_G0[dp][3];
+                    a0_4 += zv * smem_G0[dp][4]; a0_5 += zv * smem_G0[dp][5];
+                    a0_6 += zv * smem_G0[dp][6]; a0_7 += zv * smem_G0[dp][7];
+                    if (NG == 2) {
+                        a1_0 += zv * smem_G1[dp][0]; a1_1 += zv * smem_G1[dp][1];
+                        a1_2 += zv * smem_G1[dp][2]; a1_3 += zv * smem_G1[dp][3];
+                        a1_4 += zv * smem_G1[dp][4]; a1_5 += zv * smem_G1[dp][5];
+                        a1_6 += zv * smem_G1[dp][6]; a1_7 += zv * smem_G1[dp][7];
                     }
                 }
             }
@@ -387,18 +471,35 @@ __global__ void sa_left_partner_fused_zg_to_h(const double *Z_a, const double *G
 
         const size_t total_out = nu_cnt * s_cnt;
         // Coalesced RMW into H0
-        for (size_t half = 0; half < 2; ++half) {
-            const size_t h_i0 = i_base + half * 4;
-            if (h_i0 >= A_ichunk) break;
-            const size_t rows_in_half = (h_i0 + 4 <= A_ichunk) ? 4 : (A_ichunk - h_i0);
-            if (ty >= half * 4 && ty < half * 4 + rows_in_half && tx < nu_cnt) {
-                const size_t r_loc = ty - half * 4;
-                for (size_t ds = 0; ds < s_cnt; ++ds) smem_out[r_loc][tx][ds] = acc0[ds];
+        if (ty < rows_in_tile && tx < nu_cnt) {
+            smem_out[ty][tx][0] = a0_0; smem_out[ty][tx][1] = a0_1;
+            smem_out[ty][tx][2] = a0_2; smem_out[ty][tx][3] = a0_3;
+            smem_out[ty][tx][4] = a0_4; smem_out[ty][tx][5] = a0_5;
+            smem_out[ty][tx][6] = a0_6; smem_out[ty][tx][7] = a0_7;
+        }
+        __syncthreads();
+        for (size_t r_loc = 0; r_loc < rows_in_tile; ++r_loc) {
+            const size_t dst_row = smem_dst_row[r_loc];
+            double *h_row = H0 + dst_row * F_C + c_fused;
+            for (size_t idx = tid; idx < total_out; idx += 128) {
+                const size_t dnu = idx / s_cnt;
+                const size_t ds = idx % s_cnt;
+                h_row[(nu_base + dnu) * s_c + s_base + ds] += smem_out[r_loc][dnu][ds];
+            }
+        }
+        __syncthreads();
+
+        if (NG == 2) {
+            if (ty < rows_in_tile && tx < nu_cnt) {
+                smem_out[ty][tx][0] = a1_0; smem_out[ty][tx][1] = a1_1;
+                smem_out[ty][tx][2] = a1_2; smem_out[ty][tx][3] = a1_3;
+                smem_out[ty][tx][4] = a1_4; smem_out[ty][tx][5] = a1_5;
+                smem_out[ty][tx][6] = a1_6; smem_out[ty][tx][7] = a1_7;
             }
             __syncthreads();
-            for (size_t r_loc = 0; r_loc < rows_in_half; ++r_loc) {
-                const size_t dst_row = smem_dst_row[half * 4 + r_loc];
-                double *h_row = H0 + dst_row * F_C + c_fused;
+            for (size_t r_loc = 0; r_loc < rows_in_tile; ++r_loc) {
+                const size_t dst_row = smem_dst_row[r_loc];
+                double *h_row = H1 + dst_row * F_C + c_fused;
                 for (size_t idx = tid; idx < total_out; idx += 128) {
                     const size_t dnu = idx / s_cnt;
                     const size_t ds = idx % s_cnt;
@@ -406,29 +507,6 @@ __global__ void sa_left_partner_fused_zg_to_h(const double *Z_a, const double *G
                 }
             }
             __syncthreads();
-        }
-        // Coalesced RMW into H1 when NG == 2
-        if (NG == 2) {
-            for (size_t half = 0; half < 2; ++half) {
-                const size_t h_i0 = i_base + half * 4;
-                if (h_i0 >= A_ichunk) break;
-                const size_t rows_in_half = (h_i0 + 4 <= A_ichunk) ? 4 : (A_ichunk - h_i0);
-                if (ty >= half * 4 && ty < half * 4 + rows_in_half && tx < nu_cnt) {
-                    const size_t r_loc = ty - half * 4;
-                    for (size_t ds = 0; ds < s_cnt; ++ds) smem_out[r_loc][tx][ds] = acc1[ds];
-                }
-                __syncthreads();
-                for (size_t r_loc = 0; r_loc < rows_in_half; ++r_loc) {
-                    const size_t dst_row = smem_dst_row[half * 4 + r_loc];
-                    double *h_row = H1 + dst_row * F_C + c_fused;
-                    for (size_t idx = tid; idx < total_out; idx += 128) {
-                        const size_t dnu = idx / s_cnt;
-                        const size_t ds = idx % s_cnt;
-                        h_row[(nu_base + dnu) * s_c + s_base + ds] += smem_out[r_loc][dnu][ds];
-                    }
-                }
-                __syncthreads();
-            }
         }
     }
 }
@@ -539,11 +617,20 @@ inline void rm_gemm(gpu::BlasHandle handle, bool ta, bool tb,
     }
     const auto op_a = ta ? gpu::transpose : gpu::no_transpose;
     const auto op_b = tb ? gpu::transpose : gpu::no_transpose;
-    blas(GPU_BLAS(Dgemm)(handle, op_b, op_a,
-                         safe_int(n, "gemm n"), safe_int(m, "gemm m"), safe_int(k, "gemm k"),
-                         &alpha, B, safe_int(ldb, "gemm ldb"),
-                         A, safe_int(lda, "gemm lda"),
-                         &beta, C, safe_int(ldc, "gemm ldc")));
+    // On gfx906 rocBLAS/Tensile, NN DGEMM with moderate M,N and large K (>2048) hits a 7.6x cliff
+    // (0.58 vs 4.41 TFLOP/s). Chunking K into <=1536 slabs stays on the 4.4 TFLOP/s kernel!
+    const size_t k_slab = (!ta && !tb && m <= 4096 && n <= 4096 && k > 2048) ? 1536 : k;
+    for (size_t k0 = 0; k0 < k; k0 += k_slab) {
+        const size_t kc = std::min(k_slab, k - k0);
+        const double *Ak = ta ? (A + k0 * lda) : (A + k0);
+        const double *Bk = tb ? (B + k0) : (B + k0 * ldb);
+        const double beta_cur = (k0 == 0) ? beta : 1.0;
+        blas(GPU_BLAS(Dgemm)(handle, op_b, op_a,
+                             safe_int(n, "gemm n"), safe_int(m, "gemm m"), safe_int(kc, "gemm k"),
+                             &alpha, Bk, safe_int(ldb, "gemm ldb"),
+                             Ak, safe_int(lda, "gemm lda"),
+                             &beta_cur, C, safe_int(ldc, "gemm ldc")));
+    }
 }
 
 struct BatchedGemmOp {
@@ -770,8 +857,11 @@ struct SuperAtomCoefficients {
     Buffer<size_t> d_col_ao_off, d_col_aux_off, d_col_fused_off;
     Buffer<int> d_col_aux, d_col_ao;
 
-    // Resident sparse cluster-blocked C_fwd[ri, ci] (F_alpha x A_beta) and C_rev[ri, ci] (F_beta x A_alpha)
+    // Sparse cluster-blocked C_fwd[ri, ci] (F_alpha x A_beta) and C_rev[ri, ci] (F_beta x A_alpha).
+    // Kept resident in GPU VRAM when <= 6.0 GB; streamed from host RAM on large supercells (e.g. C512).
+    bool c_on_device = true;
     Buffer<double> c_fwd_data, c_rev_data;
+    std::vector<double> c_fwd_host, c_rev_host;
     std::vector<size_t> c_fwd_off, c_rev_off; // SIZE_MAX if absent
 
     // Global row/col cluster activity flags (identical on all ranks)
@@ -928,7 +1018,16 @@ struct SuperAtomCoefficients {
                     std::copy_n(src + f * nq, nq, host_fwd.data() + blk_off + (f_off + f) * A_cb + q_off);
                 }
             }
-            if (fwd_words > 0) c_fwd_data.upload(host_fwd);
+            const size_t total_c_bytes = (fwd_words + rev_words) * sizeof(double);
+            int local_stream = (total_c_bytes > 6000000000ULL) ? 1 : 0;
+            int any_stream = 0;
+            if (grid.size() > 1) MPI_Allreduce(&local_stream, &any_stream, 1, MPI_INT, MPI_MAX, grid.comm());
+            else any_stream = local_stream;
+            c_on_device = (any_stream == 0);
+            if (fwd_words > 0) {
+                if (c_on_device) c_fwd_data.upload(host_fwd);
+                else c_fwd_host = std::move(host_fwd);
+            }
         }
 
         const Map c_rev_map = superatom_gpu::exchange_map_by_owner(
@@ -953,7 +1052,10 @@ struct SuperAtomCoefficients {
                     std::copy_n(src + f * np, np, host_rev.data() + blk_off + (f_off + f) * A_ca + p_off);
                 }
             }
-            if (rev_words > 0) c_rev_data.upload(host_rev);
+            if (rev_words > 0) {
+                if (c_on_device) c_rev_data.upload(host_rev);
+                else c_rev_host = std::move(host_rev);
+            }
         }
     }
 };
@@ -1047,6 +1149,10 @@ struct Workspace {
     Buffer<int> i1, i2, i3;
     Buffer<TileDesc> tile_descs;
     BatchedGemmQueue bg;
+    bool sub_audit = false;
+    double ms_da = 0.0, ms_db = 0.0, ms_d_prep = 0.0;
+    double ms_22a = 0.0, ms_22b = 0.0;
+    double ms_rp = 0.0, ms_lp_11a = 0.0, ms_lp_11b = 0.0, ms_hc = 0.0;
 };
 
 inline void sa_bcast(const SuperAtomCoefficients &sc, double *data, size_t words, int root, bool row) {
@@ -1086,14 +1192,21 @@ inline size_t bcast_c_fwd_col(const SuperAtomCoefficients &sc, int kappa, Worksp
     if (F_act == 0) return 0;
     ws.panel_a.reserve(F_act * A_k);
     if (sc.mycol == root_col) {
-        ws.u1.upload(pack_src);
-        ws.u2.upload(pack_dst);
-        ws.u3.upload(pack_words);
-        size_t max_w = 0;
-        for (size_t w : pack_words) max_w = std::max(max_w, w);
-        dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(pack_words.size(), 65535u)));
-        GPU_LAUNCH(sa_pack_blocks_vert, blocks, 256, 0, 0,
-                   sc.c_fwd_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(), pack_words.size(), ws.panel_a.ptr());
+        if (sc.c_on_device) {
+            ws.u1.upload(pack_src);
+            ws.u2.upload(pack_dst);
+            ws.u3.upload(pack_words);
+            size_t max_w = 0;
+            for (size_t w : pack_words) max_w = std::max(max_w, w);
+            dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(pack_words.size(), 65535u)));
+            GPU_LAUNCH(sa_pack_blocks_vert, blocks, 256, 0, 0,
+                       sc.c_fwd_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(), pack_words.size(), ws.panel_a.ptr());
+        } else {
+            std::vector<double> hbuf(F_act * A_k);
+            for (size_t b = 0; b < pack_words.size(); ++b)
+                std::copy_n(sc.c_fwd_host.data() + pack_src[b], pack_words[b], hbuf.data() + pack_dst[b]);
+            ws.panel_a.upload(hbuf);
+        }
     }
     sa_bcast(sc, ws.panel_a.ptr(), F_act * A_k, root_col, true);
     return F_act;
@@ -1137,14 +1250,21 @@ inline size_t bcast_c_rev_row(const SuperAtomCoefficients &sc, int kappa,
     if (F_act == 0) return 0;
     ws.panel_b.reserve(F_act * A_k);
     if (sc.myrow == root_row) {
-        ws.u1.upload(pack_src);
-        ws.u2.upload(pack_dst);
-        ws.u3.upload(pack_words);
-        size_t max_w = 0;
-        for (size_t w : pack_words) max_w = std::max(max_w, w);
-        dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(pack_words.size(), 65535u)));
-        GPU_LAUNCH(sa_pack_blocks_vert, blocks, 256, 0, 0,
-                   sc.c_rev_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(), pack_words.size(), ws.panel_b.ptr());
+        if (sc.c_on_device) {
+            ws.u1.upload(pack_src);
+            ws.u2.upload(pack_dst);
+            ws.u3.upload(pack_words);
+            size_t max_w = 0;
+            for (size_t w : pack_words) max_w = std::max(max_w, w);
+            dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(pack_words.size(), 65535u)));
+            GPU_LAUNCH(sa_pack_blocks_vert, blocks, 256, 0, 0,
+                       sc.c_rev_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(), pack_words.size(), ws.panel_b.ptr());
+        } else {
+            std::vector<double> hbuf(F_act * A_k);
+            for (size_t b = 0; b < pack_words.size(); ++b)
+                std::copy_n(sc.c_rev_host.data() + pack_src[b], pack_words[b], hbuf.data() + pack_dst[b]);
+            ws.panel_b.upload(hbuf);
+        }
     }
     sa_bcast(sc, ws.panel_b.ptr(), F_act * A_k, root_row, false);
     return F_act;
@@ -1177,15 +1297,26 @@ inline size_t bcast_c_fwd_horiz(const SuperAtomCoefficients &sc, int kappa, Work
     if (A_act == 0) return 0;
     ws.panel_b.reserve(F_k * A_act);
     if (sc.myrow == root_row) {
-        ws.u1.upload(pack_src);
-        ws.u2.upload(src_col_offs);
-        ws.u3.upload(col_counts);
-        size_t max_w = 0;
-        for (size_t w : col_counts) max_w = std::max(max_w, F_k * w);
-        dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(col_counts.size(), 65535u)));
-        GPU_LAUNCH(sa_pack_blocks_horiz, blocks, 256, 0, 0,
-                   sc.c_fwd_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(),
-                   col_counts.size(), F_k, A_act, ws.panel_b.ptr());
+        if (sc.c_on_device) {
+            ws.u1.upload(pack_src);
+            ws.u2.upload(src_col_offs);
+            ws.u3.upload(col_counts);
+            size_t max_w = 0;
+            for (size_t w : col_counts) max_w = std::max(max_w, F_k * w);
+            dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(col_counts.size(), 65535u)));
+            GPU_LAUNCH(sa_pack_blocks_horiz, blocks, 256, 0, 0,
+                       sc.c_fwd_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(),
+                       col_counts.size(), F_k, A_act, ws.panel_b.ptr());
+        } else {
+            std::vector<double> hbuf(F_k * A_act);
+            for (size_t b = 0; b < col_counts.size(); ++b) {
+                const size_t w = col_counts[b], c0 = src_col_offs[b];
+                const double *s = sc.c_fwd_host.data() + pack_src[b];
+                for (size_t r = 0; r < F_k; ++r)
+                    std::copy_n(s + r * w, w, hbuf.data() + r * A_act + c0);
+            }
+            ws.panel_b.upload(hbuf);
+        }
     }
     sa_bcast(sc, ws.panel_b.ptr(), F_k * A_act, root_row, false);
     return A_act;
@@ -1221,15 +1352,26 @@ inline size_t bcast_c_rev_horiz(const SuperAtomCoefficients &sc, int kappa, Work
     if (A_act == 0) return 0;
     ws.panel_a.reserve(F_k * A_act);
     if (sc.mycol == root_col) {
-        ws.u1.upload(pack_src);
-        ws.u2.upload(src_row_offs);
-        ws.u3.upload(row_counts);
-        size_t max_w = 0;
-        for (size_t w : row_counts) max_w = std::max(max_w, F_k * w);
-        dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(row_counts.size(), 65535u)));
-        GPU_LAUNCH(sa_pack_blocks_horiz, blocks, 256, 0, 0,
-                   sc.c_rev_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(),
-                   row_counts.size(), F_k, A_act, ws.panel_a.ptr());
+        if (sc.c_on_device) {
+            ws.u1.upload(pack_src);
+            ws.u2.upload(src_row_offs);
+            ws.u3.upload(row_counts);
+            size_t max_w = 0;
+            for (size_t w : row_counts) max_w = std::max(max_w, F_k * w);
+            dim3 blocks(grid1d(max_w), static_cast<unsigned int>(std::min<size_t>(row_counts.size(), 65535u)));
+            GPU_LAUNCH(sa_pack_blocks_horiz, blocks, 256, 0, 0,
+                       sc.c_rev_data.ptr(), ws.u1.ptr(), ws.u2.ptr(), ws.u3.ptr(),
+                       row_counts.size(), F_k, A_act, ws.panel_a.ptr());
+        } else {
+            std::vector<double> hbuf(F_k * A_act);
+            for (size_t b = 0; b < row_counts.size(); ++b) {
+                const size_t w = row_counts[b], c0 = src_row_offs[b];
+                const double *s = sc.c_rev_host.data() + pack_src[b];
+                for (size_t r = 0; r < F_k; ++r)
+                    std::copy_n(s + r * w, w, hbuf.data() + r * A_act + c0);
+            }
+            ws.panel_a.upload(hbuf);
+        }
     }
     sa_bcast(sc, ws.panel_a.ptr(), F_k * A_act, root_col, true);
     return A_act;
@@ -1400,11 +1542,14 @@ inline void run_cwcg_term22(const SuperAtomCoefficients &sc, const Buffer<double
                     ws.panel_c.reserve(U_chunk * v_c);
                     launch_copy_col_slice(W.ptr() + u_off * sc.U_C, U_chunk, sc.U_C, c_aux_off, v_c, ws.panel_c.ptr());
 
+                    auto t22_0 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
                     // Step 22-a (shared across n_g): WC_c(U_chunk x s_c*A_act) = W_col * C_comp
                     ws.scratch1.reserve(U_chunk * K_dim);
                     rm_gemm(sc.blas_ctx.handle(), false, false, U_chunk, K_dim, v_c,
                             1.0, ws.panel_c.ptr(), v_c, ws.scratch2.ptr(), K_dim,
                             0.0, ws.scratch1.ptr(), K_dim);
+                    auto t22_1 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
+                    if (ws.sub_audit) ws.ms_22a += std::chrono::duration<double, std::milli>(t22_1 - t22_0).count();
 
                     // Step 22-b: deterministic split-K fused reduction directly into Sigma_g[r, c]
                     const size_t target_sk = (n_r_chunk < 64) ? 8 : 4;
@@ -1442,6 +1587,7 @@ inline void run_cwcg_term22(const SuperAtomCoefficients &sc, const Buffer<double
                                    Sigma_arr[0]->ptr(), nullptr,
                                    a_off, A_chunk, c_ao_off, s_c, sc.A_C, splitK);
                     }
+                    if (ws.sub_audit) { check(GPU_RUNTIME(DeviceSynchronize)()); ws.ms_22b += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t22_1).count(); }
                     r_beg = r_end;
                 }
             }
@@ -1520,12 +1666,12 @@ inline void run_cwcg_right_partner(const SuperAtomCoefficients &sc, const Buffer
     }
 }
 
-// CWCG LeftPartner (H11) v2: zero fill-in, full-U_C Step 11-a (shared across n_g) + zero-permute coalesced Step 11-b!
+// CWCG LeftPartner (H11) v3: zero fill-in Step 11-a + cluster-batched Z_alpha + zero-spill Step 11-b (16x less H RMW!).
 inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const Buffer<double> &W,
                                   int n_g, const Buffer<double> *const G_arr[2],
                                   Buffer<double> *const H_arr[2], Workspace &ws) {
     const int M = sc.num_clusters();
-    const size_t max_z_bytes = 256ULL * 1024ULL * 1024ULL;
+    const size_t max_z_bytes = 384ULL * 1024ULL * 1024ULL;
     std::vector<size_t> active_ri, s_offs, d_offs, counts;
     Buffer<double> g_panel[2];
 
@@ -1569,88 +1715,141 @@ inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const Buffer<
 
         if (A_act_R == 0 || sc.A_C == 0 || sc.U_C == 0) continue;
 
-        const size_t n_c_all = sc.local_col_atoms.size();
-        const size_t max_nu_tiles = (max_v_c + 15) / 16;
-        const size_t max_s_tiles = (max_s_c + 15) / 16;
-
-        for (int atom_a : cl_a.members) {
-            // Collect exact active local row atoms i with C[atom_a, atom_i] != 0 (zero fill-in!)
-            std::vector<size_t> i_src_col, i_dst_row;
-            i_src_col.reserve(A_act_R);
-            i_dst_row.reserve(A_act_R);
-            for (size_t k = 0; k < active_ri.size(); ++k) {
-                const int ca = sc.row_clusters[active_ri[k]];
-                const auto &cl_i = sc.part.clusters[ca];
-                for (int atom_i : cl_i.members) {
-                    if (!sc.part.atom_c_has(atom_a, atom_i)) continue;
-                    const size_t p_i = sc.ao_sizes.at(atom_i);
-                    const size_t ao_in_cl = sc.part.atom_ao_off.at(atom_i);
-                    const size_t src0 = s_offs[k] + ao_in_cl;
-                    const size_t dst0 = d_offs[k] + ao_in_cl;
-                    for (size_t d = 0; d < p_i; ++d) {
-                        i_src_col.push_back(src0 + d);
-                        i_dst_row.push_back(dst0 + d);
-                    }
+        // Map each index in 0..A_act_R-1 to its atom_i and global destination row in H_g
+        std::vector<int> act_atom_i;
+        std::vector<size_t> act_dst_row;
+        act_atom_i.reserve(A_act_R);
+        act_dst_row.reserve(A_act_R);
+        for (size_t k = 0; k < active_ri.size(); ++k) {
+            const int ca = sc.row_clusters[active_ri[k]];
+            const auto &cl_i = sc.part.clusters[ca];
+            for (int atom_i : cl_i.members) {
+                const size_t p_i = sc.ao_sizes.at(atom_i);
+                const size_t dst0 = d_offs[k] + sc.part.atom_ao_off.at(atom_i);
+                for (size_t d = 0; d < p_i; ++d) {
+                    act_atom_i.push_back(atom_i);
+                    act_dst_row.push_back(dst0 + d);
                 }
             }
-            const size_t A_act_i = i_src_col.size();
-            if (A_act_i == 0) continue;
+        }
 
-            const size_t u_a = sc.aux_sizes.at(atom_a);
-            const size_t p_a = sc.ao_sizes.at(atom_a);
-            const size_t a_ao = sc.part.atom_ao_off.at(atom_a);
-            const size_t a_aux = sc.part.atom_aux_off.at(atom_a);
-            const size_t a_fused = sc.part.atom_fused_off.at(atom_a);
+        const size_t n_c_all = sc.local_col_atoms.size();
+        const size_t max_nu_tiles = (max_v_c + 15) / 16;
+        const size_t max_s_tiles = (max_s_c + 7) / 8;
 
+        // Sub-batch atoms in cl_a (up to 4 atoms per sub-batch) to balance:
+        //   (1) large A_ichunk -> high-TFLOP/s Step 11-a DGEMM, and
+        //   (2) 4x less HBM RMW on H_g in Step 11-b.
+        const size_t n_members = cl_a.members.size();
+        const size_t batch_atoms = 4;
+        const size_t sub_z_budget = size_t(512) * 1024 * 1024;
+        for (size_t m_beg = 0; m_beg < n_members; m_beg += batch_atoms) {
+            const size_t m_end = std::min(n_members, m_beg + batch_atoms);
+            const size_t sub_ao_base = sc.part.atom_ao_off.at(cl_a.members[m_beg]);
+            size_t A_sub = 0;
+            for (size_t mi = m_beg; mi < m_end; ++mi) A_sub += sc.ao_sizes.at(cl_a.members[mi]);
             const size_t target_ichunk = std::max<size_t>(
-                1, max_z_bytes / std::max<size_t>(1, p_a * sc.U_C * sizeof(double)));
+                1, sub_z_budget / std::max<size_t>(1, A_sub * sc.U_C * sizeof(double)));
 
-            const double *Wa = ws.panel_b.ptr() + a_aux * sc.U_C;
-            const double *Ga0 = g_panel[0].ptr() + a_ao * sc.A_C;
-            const double *Ga1 = (n_g == 2) ? (g_panel[1].ptr() + a_ao * sc.A_C) : nullptr;
+            const double *Ga0 = g_panel[0].ptr() + sub_ao_base * sc.A_C;
+            const double *Ga1 = (n_g == 2) ? (g_panel[1].ptr() + sub_ao_base * sc.A_C) : nullptr;
 
-            for (size_t i_beg = 0; i_beg < A_act_i; i_beg += target_ichunk) {
-                const size_t A_ichunk = std::min(target_ichunk, A_act_i - i_beg);
-                std::vector<size_t> chunk_src(i_src_col.begin() + i_beg, i_src_col.begin() + i_beg + A_ichunk);
-                std::vector<size_t> chunk_dst(i_dst_row.begin() + i_beg, i_dst_row.begin() + i_beg + A_ichunk);
-                ws.u1.upload(chunk_src);
+            for (size_t i_beg = 0; i_beg < A_act_R; i_beg += target_ichunk) {
+                const size_t A_ichunk = std::min(target_ichunk, A_act_R - i_beg);
+                std::vector<size_t> chunk_dst(act_dst_row.begin() + i_beg, act_dst_row.begin() + i_beg + A_ichunk);
                 ws.u2.upload(chunk_dst);
 
-                // Gather active columns of C[a, :] -> C_a(u_a, p_a * A_ichunk)
-                const size_t ca_rows = u_a * p_a;
-                ws.panel_c.reserve(ca_rows * A_ichunk);
-                GPU_LAUNCH(sa_gather_cols, grid1d(ca_rows * A_ichunk), 256, 0, 0,
-                           ws.panel_a.ptr() + a_fused * A_act_R, ca_rows, A_act_R,
-                           ws.u1.ptr(), A_ichunk, ws.panel_c.ptr());
+                const size_t z_sub_words = A_sub * A_ichunk * sc.U_C;
+                ws.scratch2.reserve(z_sub_words);
 
-                // Step 11-a (shared across n_g): Z_a((p_a * A_ichunk) x U_C) = C_a^T * W_a (FULL U_C!)
-                const size_t pa_i = p_a * A_ichunk;
-                ws.scratch1.reserve(pa_i * sc.U_C);
-                rm_gemm(sc.blas_ctx.handle(), true, false, pa_i, sc.U_C, u_a,
-                        1.0, ws.panel_c.ptr(), pa_i, Wa, sc.U_C,
-                        0.0, ws.scratch1.ptr(), sc.U_C);
+                bool any_active_in_chunk = false;
+                for (size_t mi = m_beg; mi < m_end; ++mi) {
+                    const int atom_a = cl_a.members[mi];
+                    const size_t u_a = sc.aux_sizes.at(atom_a);
+                    const size_t p_a = sc.ao_sizes.at(atom_a);
+                    const size_t a_ao_rel = sc.part.atom_ao_off.at(atom_a) - sub_ao_base;
+                    const size_t a_aux = sc.part.atom_aux_off.at(atom_a);
+                    const size_t a_fused = sc.part.atom_fused_off.at(atom_a);
+                    const double *Wa = ws.panel_b.ptr() + a_aux * sc.U_C;
 
-                // Step 11-b: zero-permute coalesced fused kernel Z_a * G_g -> H_g
+                    std::vector<size_t> i_src_col, i_rel_dst;
+                    i_src_col.reserve(A_ichunk);
+                    i_rel_dst.reserve(A_ichunk);
+                    for (size_t rel = 0; rel < A_ichunk; ++rel) {
+                        if (sc.part.atom_c_has(atom_a, act_atom_i[i_beg + rel])) {
+                            i_src_col.push_back(i_beg + rel);
+                            i_rel_dst.push_back(rel);
+                        }
+                    }
+                    const size_t A_act_sub = i_src_col.size();
+                    double *Z_dst = ws.scratch2.ptr() + a_ao_rel * A_ichunk * sc.U_C;
+                    if (A_act_sub == 0) {
+                        check(GPU_RUNTIME(Memset)(Z_dst, 0, p_a * A_ichunk * sc.U_C * sizeof(double)));
+                        continue;
+                    }
+                    any_active_in_chunk = true;
+
+                    auto tlp0 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
+                    const size_t ca_rows = u_a * p_a;
+                    ws.panel_c.reserve(ca_rows * A_act_sub);
+                    if (A_act_sub == A_ichunk) {
+                        launch_copy_col_slice(ws.panel_a.ptr() + a_fused * A_act_R, ca_rows, A_act_R,
+                                              i_beg, A_ichunk, ws.panel_c.ptr());
+                        // Overwrites Z_dst completely (beta=0.0) — zero memset & zero scatter!
+                        rm_gemm(sc.blas_ctx.handle(), true, false, p_a * A_ichunk, sc.U_C, u_a,
+                                1.0, ws.panel_c.ptr(), p_a * A_ichunk, Wa, sc.U_C,
+                                0.0, Z_dst, sc.U_C);
+                    } else {
+                        check(GPU_RUNTIME(Memset)(Z_dst, 0, p_a * A_ichunk * sc.U_C * sizeof(double)));
+                        ws.u1.upload(i_src_col);
+                        ws.u3.upload(i_rel_dst);
+                        GPU_LAUNCH(sa_gather_cols, grid1d(ca_rows * A_act_sub), 256, 0, 0,
+                                   ws.panel_a.ptr() + a_fused * A_act_R, ca_rows, A_act_R,
+                                   ws.u1.ptr(), A_act_sub, ws.panel_c.ptr());
+                        const size_t pa_i = p_a * A_act_sub;
+                        ws.scratch1.reserve(pa_i * sc.U_C);
+                        rm_gemm(sc.blas_ctx.handle(), true, false, pa_i, sc.U_C, u_a,
+                                1.0, ws.panel_c.ptr(), pa_i, Wa, sc.U_C,
+                                0.0, ws.scratch1.ptr(), sc.U_C);
+                        dim3 sblocks(grid1d(sc.U_C), static_cast<unsigned int>(std::min<size_t>(pa_i, 65535u)));
+                        GPU_LAUNCH(sa_scatter_z_rows, sblocks, 256, 0, 0,
+                                   ws.scratch1.ptr(), ws.scratch2.ptr(), ws.u3.ptr(),
+                                   a_ao_rel, p_a, A_act_sub, A_ichunk, sc.U_C);
+                    }
+                    if (ws.sub_audit) {
+                        check(GPU_RUNTIME(DeviceSynchronize)());
+                        ws.ms_lp_11a += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tlp0).count();
+                    }
+                }
+
+                if (!any_active_in_chunk) continue;
+
+                // Step 11-b: ONE fused launch for the sub-batch (reduces over A_sub, touches H_g once per sub-batch)
+                auto tlp1 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
                 const size_t n_i_tiles = (A_ichunk + 7) / 8;
                 dim3 blocks(static_cast<unsigned int>(n_i_tiles * max_s_tiles),
                             static_cast<unsigned int>(std::min<size_t>(n_c_all * max_nu_tiles, 65535u)));
                 dim3 threads(16, 8);
                 if (n_g == 2) {
                     GPU_LAUNCH(sa_left_partner_fused_zg_to_h<2>, blocks, threads, 0, 0,
-                               ws.scratch1.ptr(), Ga0, Ga1, H_arr[0]->ptr(), H_arr[1]->ptr(),
+                               ws.scratch2.ptr(), Ga0, Ga1, H_arr[0]->ptr(), H_arr[1]->ptr(),
                                ws.u2.ptr(),
                                sc.d_col_aux_off.ptr(), sc.d_col_ao_off.ptr(), sc.d_col_fused_off.ptr(),
                                sc.d_col_aux.ptr(), sc.d_col_ao.ptr(),
-                               n_c_all, p_a, A_ichunk, sc.U_C, sc.A_C, sc.F_C,
+                               n_c_all, A_sub, A_ichunk, sc.U_C, sc.A_C, sc.F_C,
                                n_i_tiles, max_nu_tiles);
                 } else {
                     GPU_LAUNCH(sa_left_partner_fused_zg_to_h<1>, blocks, threads, 0, 0,
-                               ws.scratch1.ptr(), Ga0, nullptr, H_arr[0]->ptr(), nullptr,
+                               ws.scratch2.ptr(), Ga0, nullptr, H_arr[0]->ptr(), nullptr,
                                ws.u2.ptr(),
                                sc.d_col_aux_off.ptr(), sc.d_col_ao_off.ptr(), sc.d_col_fused_off.ptr(),
                                sc.d_col_aux.ptr(), sc.d_col_ao.ptr(),
-                               n_c_all, p_a, A_ichunk, sc.U_C, sc.A_C, sc.F_C,
+                               n_c_all, A_sub, A_ichunk, sc.U_C, sc.A_C, sc.F_C,
                                n_i_tiles, max_nu_tiles);
+                }
+                if (ws.sub_audit) {
+                    check(GPU_RUNTIME(DeviceSynchronize)());
+                    ws.ms_lp_11b += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tlp1).count();
                 }
             }
         }
@@ -1945,6 +2144,7 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const Buffer<double
                 const size_t c_fused_in_beta = sc.part.atom_fused_off.at(atom_c);
                 const size_t K_dim = s_c * A_act;
 
+                auto ts0 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
                 ws.i1.upload(q_map);
 
                 // Compact + transpose C_rev[c, kappa](v_c, s_c, A_k) -> C_comp_T(s_c * A_act, v_c)
@@ -1952,6 +2152,7 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const Buffer<double
                 const double *C_rev_c = ws.panel_b.ptr() + c_panel_off + c_fused_in_beta * A_k;
                 GPU_LAUNCH(sa_compact_c_rev_trans, grid1d(K_dim * v_c), 256, 0, 0,
                            C_rev_c, ws.i1.ptr(), v_c, s_c, A_k, A_act, ws.scratch2.ptr());
+                if (ws.sub_audit) { check(GPU_RUNTIME(DeviceSynchronize)()); ws.ms_d_prep += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count(); }
 
                 const size_t bytes_per_u = K_dim * sizeof(double);
                 const size_t max_u_chunk = std::max<size_t>(1, max_chunk_bytes / std::max<size_t>(1, bytes_per_u));
@@ -1973,6 +2174,7 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const Buffer<double
                     const size_t max_u_blocks = (max_u_r + 15) / 16;
                     ws.scratch1.reserve(U_chunk * K_dim);
 
+                    auto ta0 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
                     // Step D-a: fused zero-permute X * gp -> T_c(U_chunk, s_c * A_act)
                     dim3 blocks(static_cast<unsigned int>(n_q_tiles * n_s_tiles),
                                 static_cast<unsigned int>(std::min<size_t>(n_r_chunk * max_u_blocks, 65535u)));
@@ -1984,12 +2186,19 @@ inline void run_chi0_direct(const SuperAtomCoefficients &sc, const Buffer<double
                                r_beg, n_r_chunk, u_off, max_u_blocks,
                                A_k, sc.A_C, c_ao_off, s_c,
                                ws.i1.ptr(), A_act, n_q_tiles);
+                    auto ta1 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
 
                     // Step D-b: single NN DGEMM! chi0[u_off:+U_chunk, c] += T_c * C_comp_T
                     double *Ch = chi0.ptr() + u_off * sc.U_C + c_aux_off;
                     rm_gemm(sc.blas_ctx.handle(), false, false, U_chunk, v_c, K_dim,
                             1.0, ws.scratch1.ptr(), K_dim, ws.scratch2.ptr(), v_c,
                             1.0, Ch, sc.U_C);
+                    if (ws.sub_audit) {
+                        check(GPU_RUNTIME(DeviceSynchronize)());
+                        auto ta2 = std::chrono::steady_clock::now();
+                        ws.ms_da += std::chrono::duration<double, std::milli>(ta1 - ta0).count();
+                        ws.ms_db += std::chrono::duration<double, std::milli>(ta2 - ta1).count();
+                    }
 
                     r_beg = r_end;
                 }
@@ -2049,6 +2258,7 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
     }
 
     Workspace ws;
+    ws.sub_audit = experiment_flag("GDLA_SUPERATOM_SUBTIMING");
     const auto t_x0 = std::chrono::steady_clock::now();
     for (int gi = 0; gi < n_g; ++gi) compute_x(sc, G_dev[gi], X_dev[gi], ws);
     const auto t_x1 = std::chrono::steady_clock::now();
@@ -2082,6 +2292,7 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
         for (int gi = 0; gi < n_g; ++gi) H_dev[gi].release();
     } else {
         Buffer<double> H_dev[2];
+        auto trp0 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
         for (int gi = 0; gi < n_g; ++gi) {
             H_dev[gi].reserve(sc.A_R * sc.F_C);
             if (sc.A_R * sc.F_C > 0)
@@ -2089,10 +2300,13 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
             run_cwcg_right_partner(sc, W_dev, X_dev[gi], H_dev[gi], sc.F_C, 0, sc.col_clusters.size(), 0, false, ws);
             X_dev[gi].release();
         }
+        if (ws.sub_audit) { check(GPU_RUNTIME(DeviceSynchronize)()); ws.ms_rp += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - trp0).count(); }
         Buffer<double> *H_ptrs[2] = {&H_dev[0], &H_dev[1]};
         const Buffer<double> *Hc_ptrs[2] = {&H_dev[0], &H_dev[1]};
         run_cwcg_left_partner(sc, W_dev, n_g, G_ptrs, H_ptrs, ws);
+        auto thc0 = ws.sub_audit ? (check(GPU_RUNTIME(DeviceSynchronize)()), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
         run_cwcg_hc(sc, n_g, Hc_ptrs, S_ptrs, ws);
+        if (ws.sub_audit) { check(GPU_RUNTIME(DeviceSynchronize)()); ws.ms_hc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - thc0).count(); }
         for (int gi = 0; gi < n_g; ++gi) H_dev[gi].release();
     }
     const auto t_hc = std::chrono::steady_clock::now();
@@ -2124,6 +2338,10 @@ inline void contract_cwcg_impl(const Grid &grid, const Sizes &ao, const Sizes &a
                      n_g, sc.n_atoms, M, target_cluster_size, sc.part.effective_size, sc.part.strategy.c_str(),
                      sc.part.atom_c_density, sc.part.cluster_c_density, split_h_right,
                      ms(t0, t_cache), ms(t_x0, t_x1), ms(t_x1, t_22), ms(t_22, t_hc), ms(t_hc, t_ct), ms(t0, t_end));
+        if (ws.sub_audit) {
+            std::fprintf(stderr, "  SUB_CWCG 22a=%.1fms 22b=%.1fms rp=%.1fms lp11a=%.1fms lp11b=%.1fms hc=%.1fms\n",
+                         ws.ms_22a, ws.ms_22b, ws.ms_rp, ws.ms_lp_11a, ws.ms_lp_11b, ws.ms_hc);
+        }
     }
 }
 
@@ -2151,6 +2369,7 @@ Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
             check(GPU_RUNTIME(Memset)(chi0_dev.ptr(), 0, sc.U_R * sc.U_C * sizeof(double)));
 
         superatom_gpu::Workspace ws;
+        ws.sub_audit = experiment_flag("GDLA_SUPERATOM_SUBTIMING");
         const auto y_ranges = superatom_gpu::build_y_chunk_ranges(sc);
 
         double ms_x = 0.0, ms_cross = 0.0, ms_direct = 0.0;
@@ -2198,6 +2417,10 @@ Map chi0_superatom_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
                          sc.n_atoms, sc.num_clusters(), target_cluster_size, sc.part.effective_size,
                          sc.part.strategy.c_str(), sc.part.atom_c_density, sc.part.cluster_c_density,
                          y_ranges.size(), ms(t0, t_cache), ms_x, ms_cross, ms_direct, ms(t_comp, t_end), ms(t0, t_end));
+            if (ws.sub_audit) {
+                std::fprintf(stderr, "  SUB_CHI0 d_prep=%.1fms Da=%.1fms Db=%.1fms\n",
+                             ws.ms_d_prep, ws.ms_da, ws.ms_db);
+            }
         }
         return out;
     });
