@@ -510,12 +510,12 @@ private:
         const auto words=budget/sizeof(T)/(two_signs ? 2 : 1);
         const auto& keys=owners_[slot];
         auto size=[&](const Key& k) { return std::size_t(count(shape(field(slot),k,ao_,aux_))); };
-        std::size_t remaining=words;
+        std::size_t held=0;
         bool split=false;
         for (const auto& [k,r]:keys) {
             const auto n=size(k);
-            if (n>remaining) { split=true; break; }
-            remaining-=n;
+            if (!fits_words(words,held,n)) { split=true; break; }
+            held+=n;
         }
         if (!split || keys.size()<2) return {};
         std::vector<Key> order;
@@ -529,15 +529,15 @@ private:
             return a<b;
         });
         std::vector<Slice> slices;
-        remaining=0;
+        held=0;
         for (const auto& k:order) {
             const auto n=size(k);
-            if (slices.empty() || n>remaining) {
+            if (slices.empty() || !fits_words(words,held,n)) {
                 slices.emplace_back();
-                remaining=words;
+                held=0;
             }
             slices.back().keys.emplace(k,keys.at(k));
-            remaining-=std::min(remaining,n);
+            held+=n;
         }
         return slices;
     }

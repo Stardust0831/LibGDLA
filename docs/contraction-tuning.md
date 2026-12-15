@@ -18,6 +18,38 @@ thresholds and cell for every comparison. Keep an unoptimized result for
 [validation](#checking-a-change). Changing a screening threshold can change the
 answer. Treat it as a separate accuracy study.
 
+## Shared periodic planning
+
+For changes to the set of reachable C–G products, start in
+[`periodic_planning.hpp`](../include/gdla/contractions/detail/periodic_planning.hpp).
+Both Loop3 (GW and EXX) and χ₀ use the same planner on host and device.
+It reads unique, screened translations in the canonical cell. For a fixed
+intermediate atom, let C and G contain m and n translations on a grid of
+N cells. If m + n > N, every relative translation is reachable, since C
+intersects every shifted copy of G or −G. At equality a cell can still be
+absent. The sparse path enumerates the actual sums or differences. This
+shortcut only determines which blocks exist. The product kernels still
+accumulate all contributing terms.
+
+Loop3 keeps byte-balanced CPU ownership and 3D device ownership. The grid
+search scores rank loads before constructing the winning directory. χ₀
+uses the same atom grid or a translation plan that accounts for closure
+work, held C and the device output budget. Output sectors restrict final keys. Intermediate products may still
+require translations outside those sectors. Both solvers use the same
+capacity check in scalar elements, with separate host and device limits.
+
+For shared χ₀ X, only ranks holding the corresponding C may produce a
+panel. Symmetry images can use a representative in the same exchange,
+including one computed by another rank. With unrestricted producers the
+host starts with largest-work-first assignment and the device with cyclic
+assignment. A second assignment gives each successive panel to the rank
+with the least estimated GEMM work. It is used only if the maximum work
+drops and neither the largest producer segment nor the largest receive
+volume grows. The estimate for a real panel with m rows, n columns and
+reduction width k is 2mnk FLOPs and mn exchanged elements. The complete X
+buffer size stays fixed. Identical signed G directories can share dependency
+lists, while the two numerical fields are transferred and evaluated separately.
+
 ## Periodic polarizability
 
 `PeriodicPolarizability<T>` assigns each screened C or G tile to one MPI

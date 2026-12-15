@@ -1,6 +1,7 @@
 // Unified 5-topology periodic Loop3 core covering all 18 RI::Label::ab_ab patterns.
 #pragma once
 #include "periodic_products.hpp"
+#include "periodic_planning.hpp"
 #include <RI/ri/Label_Tools.h>
 #include <algorithm>
 #include <cstdint>
@@ -318,7 +319,7 @@ void visit_loop3(Loop3Stage stage,
                  Emit emit) {
     if (stage == Loop3Stage::CloseCrossed) {
         for (const auto& [x, owner] : tmp_dir) {
-            const Key y = key(x[1], x[0], displacement({}, {}, cell(x), period));
+            const Key y = reversed_key(x, period);
             if (tmp2_dir.count(y)) emit(Term{x, {x, y, {}}});
         }
         return;
@@ -363,19 +364,21 @@ void visit_loop3(Loop3Stage stage,
     const Directory& c_dir = reverse ? a_dir : b_dir;
     for (const auto& [c, owner] : c_dir) by_atom[c[0]].push_back(c);
     for (const auto& [w, owner] : w_dir) {
-        for (const auto& c : by_atom[w[reverse ? 0 : 1]]) {
-            Key x, out;
-            if (stage == Loop3Stage::Close22) {
-                x = key(w[0], c[1], displacement(cell(w), cell(c), {}, period));
-                out = w;
-            } else if (reverse) {
-                x = key(w[1], w[0], displacement({}, {}, cell(w), period));
-                out = key(c[1], w[1], displacement(cell(w), {}, cell(c), period));
-            } else {
-                x = w;
-                out = key(w[0], c[1], displacement(cell(w), cell(c), {}, period));
+        // Close21 and Close12 read one intermediate per W, independent
+        // of the C neighbour. Screen it once before expanding that row.
+        if (stage == Loop3Stage::Close22) {
+            for (const auto& c : by_atom[w[1]]) {
+                const Key x = key(w[0], c[1], displacement(cell(w), cell(c), {}, period));
+                if (tmp_dir.count(x)) emit(Term{w, {x, w, c}});
             }
-            if (tmp_dir.count(x)) emit(Term{out, {x, w, c}});
+            continue;
+        }
+        const Key x = reverse ? reversed_key(w, period) : w;
+        if (!tmp_dir.count(x)) continue;
+        for (const auto& c : by_atom[w[reverse ? 0 : 1]]) {
+            const Key out = reverse ? key(c[1], w[1], displacement(cell(w), {}, cell(c), period))
+                                    : key(w[0], c[1], displacement(cell(w), cell(c), {}, period));
+            emit(Term{out, {x, w, c}});
         }
     }
 }

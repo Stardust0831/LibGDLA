@@ -191,12 +191,16 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
     if (ranks <= 1 || keys.empty()) return place(keys, ranks, weight);
     std::map<int, std::size_t> weight_a, weight_b;
     std::set<Cell> all_r_set;
+    struct TileCost { int a,b,r; std::size_t bytes; };
+    std::vector<TileCost> tiles;
+    tiles.reserve(keys.size());
     double total_bytes = 0.0;
     for (const Key& k : keys) {
         const std::size_t w = std::max<std::size_t>(1, weight(k));
         weight_a[k[0]] += w;
         weight_b[k[1]] += w;
         all_r_set.insert(cell(k));
+        tiles.push_back({0,0,0,w});
         total_bytes += double(w);
     }
     const int na = int(weight_a.size());
@@ -227,10 +231,26 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
         bool valid = false;
         int pr = 1, pc = 1, pR = 1;
         double imbalance = 1e30;
-        Directory owners;
     };
     Candidate best_balanced, best_any;
 
+    // Compute the tile cost and axis indices once. Grid trials need only
+    // rank loads, not a full directory of map nodes for every factorization.
+    std::map<int,int> a_index,b_index;
+    for (int i=0;i<na;++i) a_index.emplace(atoms_a[i],i);
+    for (int i=0;i<nb;++i) b_index.emplace(atoms_b[i],i);
+    std::size_t index=0;
+    for (const auto& k:keys) {
+        auto& tile=tiles[index++];
+        tile.a=a_index.at(k[0]);
+        tile.b=b_index.at(k[1]);
+        tile.r=r_index.at(cell(k));
+    }
+    auto stripe=[](int i,int n) { return (i/n)%2 ? n-1-i%n : i%n; };
+    auto owner=[&](const TileCost& t,int pr,int pc,int pR) {
+        return (stripe(t.a,pr)*pc+stripe(t.b,pc))*pR+t.r%pR;
+    };
+    std::vector<double> rank_bytes(ranks);
     for (int pr = 1; pr <= ranks; ++pr) {
         if (ranks % pr != 0 || pr > na) continue;
         const int rem = ranks / pr;
@@ -239,28 +259,8 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
             const int pR = rem / pc;
             if (pR > nr) continue;
 
-            std::map<int, int> row_of, col_of;
-            for (int i = 0; i < na; ++i) {
-                const int stripe = i / pr;
-                const int pos = i % pr;
-                row_of[atoms_a[i]] = (stripe % 2 == 0) ? pos : (pr - 1 - pos);
-            }
-            for (int j = 0; j < nb; ++j) {
-                const int stripe = j / pc;
-                const int pos = j % pc;
-                col_of[atoms_b[j]] = (stripe % 2 == 0) ? pos : (pc - 1 - pos);
-            }
-
-            Directory owners;
-            std::vector<double> rank_bytes(ranks, 0.0);
-            for (const Key& k : keys) {
-                const int rr = row_of[k[0]];
-                const int cc = col_of[k[1]];
-                const int kk = r_index[cell(k)] % pR;
-                const int owner = (rr * pc + cc) * pR + kk;
-                owners.emplace(k, owner);
-                rank_bytes[owner] += double(std::max<std::size_t>(1, weight(k)));
-            }
+            std::fill(rank_bytes.begin(),rank_bytes.end(),0.);
+            for (const auto& t:tiles) rank_bytes[owner(t,pr,pc,pR)]+=double(t.bytes);
             double max_b = 0.0;
             for (double b : rank_bytes) max_b = std::max(max_b, b);
             const double imb = (avg_bytes > 0.0) ? (max_b / avg_bytes) : 1.0;
@@ -273,17 +273,21 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
                 return imb < cur.imbalance;
             };
             if (imb <= max_imbalance && better_balanced(best_balanced)) {
-                best_balanced = {true, pr, pc, pR, imb, std::move(owners)};
+                best_balanced = {true, pr, pc, pR, imb};
             } else if (!best_any.valid || imb < best_any.imbalance ||
                        (imb == best_any.imbalance && pr * pc > best_any.pr * best_any.pc)) {
-                best_any = {true, pr, pc, pR, imb, std::move(owners)};
+                best_any = {true, pr, pc, pR, imb};
             }
         }
     }
 
-    if (best_balanced.valid) return best_balanced.owners;
-    if (best_any.valid && best_any.imbalance <= 1.5) return best_any.owners;
-    return place(keys, ranks, weight);
+    const auto& best=best_balanced.valid ? best_balanced : best_any;
+    if (!best_balanced.valid && (!best.valid || best.imbalance>1.5)) return place(keys,ranks,weight);
+    Directory owners;
+    auto it=tiles.begin();
+    for (const auto& k:keys)
+        owners.emplace_hint(owners.end(),k,owner(*it++,best.pr,best.pc,best.pR));
+    return owners;
 }
 // Owners of the outputs (A,B,R) on the translation grid. The outputs of a left
 // atom A are split over all ranks (the GPU closes X batches in lockstep, the CPU

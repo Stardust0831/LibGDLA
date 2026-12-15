@@ -983,8 +983,8 @@ private:
                     spec.shape_fn = [&b0, &b1, &b2](const Key& k) -> RI::Shape_Vector {
                         return {b0.at(k[0]), b1.at(k[0]), b2.at(k[1])};
                     };
-                    visit_loop3(Stage::LeftCG, a->store.owner, empty, empty, g->store.owner,
-                                empty, empty, period_, [&](const Term& t) { spec.dir.try_emplace(t.out, -1); });
+                    visit_cg_support(a->store.owner, g->store.owner, period_, false,
+                                     [&](const Key& k) { spec.dir.try_emplace(k, -1); });
                     interms.push_back(std::move(spec));
                 }
                 return it->second;
@@ -1006,8 +1006,8 @@ private:
                     spec.shape_fn = [&b0, &b1, &b2](const Key& k) -> RI::Shape_Vector {
                         return {b0.at(k[0]), b1.at(k[0]), b2.at(k[1])};
                     };
-                    visit_loop3(Stage::RightCG, empty, b->store.owner, empty, m->store.owner,
-                                empty, empty, period_, [&](const Term& t) { spec.dir.try_emplace(t.out, -1); });
+                    visit_cg_support(b->store.owner, m->store.owner, period_, true,
+                                     [&](const Key& k) { spec.dir.try_emplace(k, -1); });
                     interms.push_back(std::move(spec));
                 }
                 return it->second;
@@ -1106,11 +1106,8 @@ private:
             }
             if (outputs.empty()) return;
             auto place_stage = [&](const auto& keys, auto bytes) {
-#if DDLA_HAS_GPU
-                if (device_) return place_3d(keys, ranks_, bytes);
-#endif
-                // The CPU balances bytes; interleaved batches keep every owner busy.
-                return place(keys, ranks_, bytes);
+                const auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::ByBytes;
+                return place_periodic(keys, ranks_, policy, bytes);
             };
             for (auto& spec : interms) {
                 std::vector<Key> needed;

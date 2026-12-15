@@ -27,10 +27,8 @@ inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_
     }
     std::set<Key> outputs;
     auto close=[&](const Directory& inner,const Directory& outer) {
-        std::map<int,std::vector<const Key*>> from;
-        for (const auto& [g,owner]:inner)
-            if (partners.count(g[1])) from[g[0]].push_back(&g);
-        if (from.empty()) return;
+        const CGSupport support(inner,period,false,&partners);
+        if (support.empty()) return;
         for (const auto& entry:c_by_atom) {
             const int a=entry.first;
             constexpr int lo=std::numeric_limits<int>::min();
@@ -38,10 +36,8 @@ inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_
             if (row==outer.end() || row->first[0]!=a) continue;
             // Keep only one row of X_A,K(T+V) = C_A,I(T) G_I,K(V).
             std::set<Key> xs;
-            for (const auto& ck:entry.second)
-                if (const auto it=from.find(ck[1]); it!=from.end())
-                    for (const Key* g:it->second)
-                        xs.insert(key(a,(*g)[1],displacement(cell(ck),cell(*g),{},period)));
+            support.visit(entry.second,[](const Key& k)->const Key& { return k; },
+                          [&](const Key& k) { xs.insert(k); });
             if (xs.empty()) continue;
             // Crossed: X_A,B(R) with C_B,I(T) and G_A,I(T+R).
             for (const auto& k:xs) {
@@ -316,6 +312,9 @@ public:
         ledger.mark("begin");
         Verdict verdict(comm_->value);
         try {
+            // Identical signed directories have identical dependency sets.
+            // Their numerical tiles and transfers remain independent.
+            const bool same_support=pos_store.owner==neg_store.owner;
             std::map<int,std::vector<Key>> c_by_atom;
             std::vector<Key> local;
             std::map<Key,Key> mirrors;
@@ -353,7 +352,7 @@ public:
                                                          std::numeric_limits<double>::infinity();
                     owners=translation_owners(outputs,ranks_,aux_,ao_,cost,bytes,held,cap);
                 } else {
-                    owners=place_3d(outputs,ranks_,bytes);
+                    owners=place_periodic(outputs,ranks_,Placement::AtomGrid,bytes);
                 }
                 for (const auto& [k,owner]:owners) {
                     left_all[owner].insert(k[0]);
@@ -517,11 +516,11 @@ public:
             std::vector<std::set<Key>> want_pos,want_neg;
             verdict.run([&] {
                 want_pos=build_want_g(pos_store);
-                want_neg=build_want_g(neg_store);
+                if (!same_support) want_neg=build_want_g(neg_store);
             });
             verdict.agree();
             Tiles pos=fetch_needed(G,pos_store,want_pos,verdict);
-            Tiles neg=fetch_needed(G,neg_store,want_neg,verdict);
+            Tiles neg=fetch_needed(G,neg_store,same_support?want_pos:want_neg,verdict);
             ChiCharge g_charge(ChiBuffer::G,tile_bytes(pos)+tile_bytes(neg));
             ledger.mark("g_fetched");
 
@@ -567,10 +566,10 @@ public:
             verdict.run([&] {
                 if (sectors_.active()) {
                     required_x[0]=chi_required_x(local_all,rank_,share,c_by_atom,pos_store.owner,period_);
-                    required_x[1]=chi_required_x(local_all,rank_,share,c_by_atom,neg_store.owner,period_);
+                    if (!same_support) required_x[1]=chi_required_x(local_all,rank_,share,c_by_atom,neg_store.owner,period_);
                 }
                 if (stream_y)
-                    for (const auto& k:local) crossed.insert(key(k[1],k[0],displacement({},{},cell(k),period_)));
+                    for (const auto& k:local) crossed.insert(reversed_key(k,period_));
                 if (gpu) return;
                 keys.assign(local.begin(),local.end());
                 scratch.resize(std::size_t(thread_count()));
@@ -587,7 +586,7 @@ public:
             for (bool swapped:{false,true}) {
                 const auto& outer=swapped?neg:pos;
                 const auto& inner=swapped?pos:neg;
-                const auto* demand=sectors_.active()?&required_x[swapped]:nullptr;
+                const auto* demand=sectors_.active()?&required_x[swapped && !same_support]:nullptr;
                 if (gpu) {
                     verdict.run([&] {
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
@@ -640,7 +639,7 @@ public:
                         have[i]=fresh?0:1;
                         const auto g=outer.find(k);
                         direct_g[i]=g==outer.end()?nullptr:g->second.ptr();
-                        const auto m=y.find(key(k[1],k[0],displacement({},{},cell(k),period_)));
+                        const auto m=y.find(reversed_key(k,period_));
                         crossed_y[i]=m==y.end()?nullptr:m->second.ptr();
                     }
                 });
@@ -710,7 +709,7 @@ private:
         std::set<Key> kept;
         std::map<std::pair<int,int>,std::size_t> pairs;
         for (const auto& k:outputs) {
-            const auto m=key(k[1],k[0],displacement({},{},cell(k),period_));
+            const auto m=reversed_key(k,period_);
             // A missing mirror, for example after screening, is contracted directly.
             if (m==k || !outputs.count(m)) {
                 kept.insert(k);

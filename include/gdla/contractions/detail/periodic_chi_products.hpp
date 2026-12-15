@@ -1,6 +1,7 @@
 // Site-centered panels for the direct and crossed periodic polarizability terms.
 #pragma once
 #include "periodic_products.hpp"
+#include "periodic_planning.hpp"
 #include "periodic_chi_stars.hpp"
 #include "periodic_chi_memory.hpp"
 #include <algorithm>
@@ -204,6 +205,58 @@ template<class T> struct ChiHalfPanel {
     std::vector<ChiNeighbor> columns;
 };
 
+// One agreed X window, before either MPI or device offsets are formed.
+// A panel costs 2*rows*width*K real FLOPs (a common factor for complex),
+// exchanges rows*width words. Keep the initial assignment
+// unless the alternative reduces the critical rank without growing either
+// the largest producer segment or the largest receive volume. All ranks
+// already hold the same total X, and a panel stays indivisible.
+template<class T>
+std::vector<int> chi_producers(const std::vector<ChiHalfPanel<T>>& panels,
+                               std::size_t lo,std::size_t hi,int ranks,std::size_t offset,
+                               const std::vector<std::size_t>* initial=nullptr) {
+    if (ranks<2 || hi-lo<=std::size_t(ranks)) return {};
+    struct Load {
+        double work=0;
+        std::size_t words=0;
+        void add(const ChiHalfPanel<T>& p) {
+            const auto n=std::size_t(p.site->aux)*p.site->ao*p.width;
+            work+=2.*n*p.site->width;
+            words+=n;
+        }
+    };
+    std::vector<Load> baseline(ranks),balanced(ranks);
+    using Entry=std::pair<double,int>;
+    std::priority_queue<Entry,std::vector<Entry>,std::greater<Entry>> next;
+    for (int r=0;r<ranks;++r) next.emplace(0,r);
+    std::vector<int> owners;
+    owners.reserve(hi-lo);
+    for (auto i=lo;i<hi;++i) {
+        baseline[initial ? (*initial)[i-lo] : (offset+i-lo)%ranks].add(panels[i]);
+        const int r=next.top().second;
+        next.pop();
+        balanced[r].add(panels[i]);
+        next.emplace(balanced[r].work,r);
+        owners.push_back(r);
+    }
+    auto peak=[](const auto& loads) {
+        Load result;
+        for (const auto& l:loads) {
+            result.work=std::max(result.work,l.work);
+            result.words=std::max(result.words,l.words);
+        }
+        return result;
+    };
+    const auto before=peak(baseline),after=peak(balanced);
+    if (after.work>=before.work || after.words>before.words) return {};
+    auto smallest=[](const auto& loads) {
+        return std::min_element(loads.begin(),loads.end(),
+            [](const Load& a,const Load& b){ return a.words<b.words; })->words;
+    };
+    if (smallest(balanced)<smallest(baseline)) return {};
+    return owners;
+}
+
 // Appends the sorted keys (A,K,V) of site a as panels of up to 256 AO
 // columns, which bounds the translation expansion of G. With one_partner a
 // panel holds a single partner atom K, so GPU X batches can end at K; the
@@ -283,28 +336,30 @@ std::set<Key> chi_reachable_columns(const ChiSite<T>& a,int atom,const ChiTiles<
     return keys;
 }
 
+// Both host rounds and resident batches use the same reachable columns.
+template<class T,class Emit>
+void visit_chi_columns(const std::map<int,ChiSite<T>>& sites,const ChiTiles<T>& gs,
+        const std::set<int>& active,Cell period,bool reverse,const std::set<Key>* required,Emit emit) {
+    const ChiTiles<T> empty;
+    const CGSupport support(required?empty:gs,period,reverse);
+    for (int atom:active) {
+        const auto& a=sites.at(atom);
+        std::set<Key> keys;
+        if (required) keys=chi_reachable_columns(a,atom,gs,period,reverse,*required);
+        else support.visit(a.neighbors,[](const ChiNeighbor& e)->const Key& { return e.key; },
+                           [&](const Key& k) { keys.insert(k); });
+        emit(atom,a,keys);
+    }
+}
+
 template<class T>
 std::vector<ChiHalfPanel<T>> chi_half_panels(const std::map<int,ChiSite<T>>& sites,
         const ChiTiles<T>& gs,const std::set<int>& active,const Basis& ao,Cell period,bool reverse,
         const std::set<Key>* required=nullptr,bool one_partner=false) {
-    std::map<int,std::vector<Key>> next;
-    if (!required)
-        for (const auto& [g,t]:gs) next[g[reverse?1:0]].push_back(g);
     std::vector<ChiHalfPanel<T>> panels;
-    for (int atom:active) {
-        const auto& a=sites.at(atom);
-        std::set<Key> keys;
-        if (required) {
-            keys=chi_reachable_columns(a,atom,gs,period,reverse,*required);
-        } else {
-            for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]]) {
-                const auto r=reverse?displacement(cell(e.key),{},cell(g),period):
-                                     displacement(cell(e.key),cell(g),{},period);
-                keys.insert(key(atom,g[reverse?0:1],r));
-            }
-        }
+    visit_chi_columns(sites,gs,active,period,reverse,required,[&](int,const auto& a,const auto& keys) {
         append_chi_panels(a,keys.begin(),keys.end(),ao,panels,one_partner);
-    }
+    });
     return panels;
 }
 
@@ -490,21 +545,12 @@ template<class T>
 std::vector<ChiHalfPanel<T>> chi_x_panels(const std::map<int,ChiSite<T>>& sites,const ChiTiles<T>& gs,
         const std::set<int>& active,const Basis& ao,Cell period,std::size_t budget,
         std::vector<std::size_t>& ends,const std::set<Key>* required=nullptr) {
-    std::map<int,std::vector<Key>> next;
-    if (!required)
-        for (const auto& [g,t]:gs) next[g[0]].push_back(g);
     // Cells in lexicographic order follow the flat index, because displacement
     // wraps every coordinate into [-n/2, n-n/2).
     std::map<Cell,std::map<int,std::vector<Key>>> by_cell;
-    for (int atom:active) {
-        const auto& a=sites.at(atom);
-        std::set<Key> mine;
-        if (required) mine=chi_reachable_columns(a,atom,gs,period,false,*required);
-        else
-            for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]])
-                mine.insert(key(atom,g[1],displacement(cell(e.key),cell(g),{},period)));
+    visit_chi_columns(sites,gs,active,period,false,required,[&](int atom,const auto&,const auto& mine) {
         for (const auto& k:mine) by_cell[cell(k)][atom].push_back(k);
-    }
+    });
     auto tile_words=[&](const Key& k) {
         const auto& a=sites.at(k[0]);
         return std::size_t(a.aux)*std::size_t(a.ao)*ao.at(k[1]);
@@ -513,7 +559,7 @@ std::vector<ChiHalfPanel<T>> chi_x_panels(const std::map<int,ChiSite<T>>& sites,
     ends.clear();
     std::map<int,std::vector<Key>> round;
     std::size_t held=0;
-    auto fits=[&](std::size_t words) { return held<=budget && words<=budget-held; };
+    auto fits=[&](std::size_t words) { return fits_words(budget,held,words); };
     auto close=[&] {
         for (auto& [atom,in]:round) {
             std::sort(in.begin(),in.end());
@@ -641,6 +687,11 @@ public:
                                     : std::size_t(std::min_element(load.begin(),load.end())-load.begin());
             producer_[i-lo]=p;
             load[p]+=cost(i);
+        }
+        // The alternate walk can use all ranks only when every rank holds C.
+        if (!producers_) {
+            const auto owners=chi_producers(panels_,lo,hi,ranks,0,&producer_);
+            if (!owners.empty()) std::copy(owners.begin(),owners.end(),producer_.begin());
         }
         std::fill(counts_.begin(),counts_.end(),0);
         for (std::size_t i=lo;i<hi;++i) counts_[producer_[i-lo]]+=int(words(i));
@@ -793,7 +844,7 @@ public:
         std::size_t size=0;
         for (const auto& k:local) {
             Output out{&k,&sites.at(k[0]),&sites.at(k[1]),size};
-            if (out.size()>output_limit-size) return false;
+            if (!fits_words(output_limit,size,out.size())) return false;
             outputs_.push_back(out);
             size+=out.size();
         }

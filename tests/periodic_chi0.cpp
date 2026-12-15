@@ -70,7 +70,7 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
             RI::Shape_Vector shape{p,q};
             if (f==0) shape={aux.at(a),p,q};
 
-            auto add=[&](int owner,Cell r,double fraction) {
+            auto add=[&,a=a,b=b](int owner,Cell r,double fraction) {
                 if (rank!=owner) return;
                 RI::Tensor<T> t(shape);
                 for (size_t i=0;i<shape.get_shape_all();++i) {
@@ -858,6 +858,26 @@ void check_x_stars(int rank,int ranks,bool gpu) {
             if (solver.chi0s.at(a).at(br).ptr()[i]!=t.ptr()[i]) MPI_Abort(MPI_COMM_WORLD,6);
 }
 
+void check_producers() {
+    using namespace periodic_detail;
+    ChiSite<double> heavy,light;
+    heavy.aux=heavy.ao=light.aux=light.ao=1;
+    heavy.width=9;
+    light.width=1;
+    std::vector<ChiHalfPanel<double>> panels{{&heavy,1,{}},{&light,1,{}},{&heavy,1,{}},{&light,1,{}}};
+    // Cyclic assignment aliases the two expensive panels. Both assignments
+    // send the same number of words and use the same X buffer.
+    if (chi_producers(panels,0,4,2,0)!=std::vector<int>{0,1,1,0})
+        throw std::runtime_error("Periodic X producer imbalance");
+    panels[1].width=panels[2].width=2;
+    // Put the two wide panels on different cyclic ranks but the same
+    // greedy rank. Even a compute win cannot grow the peak segment.
+    if (!chi_producers(panels,0,4,2,1).empty())
+        throw std::runtime_error("Periodic X producer communication growth");
+    if (!chi_producers(panels,0,2,4,0).empty())
+        throw std::runtime_error("Unexpected reassignment of short X batch");
+}
+
 // chi_x_panels cuts X into rounds of at most the budget and splits a
 // translation between its tiles; only a single tile larger than the budget
 // makes a larger round. Every X key lands in one round, an empty cell of a
@@ -1258,6 +1278,7 @@ int main(int argc,char** argv) {
     rejects(rank,gpu,layout_env);
     rejects_budgets(rank,ranks,gpu);
     check_output_keys(rank);
+    check_producers();
     check_rounds(rank);
     check_owners(rank);
     check_x_stars(rank,ranks,gpu);

@@ -75,7 +75,7 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=fals
             RI::Shape_Vector shape{p,q};
             if (f==0) shape={aux.at(a),p,q};
             if (f==1) shape={aux.at(a),aux.at(b)};
-            auto add=[&](int owner,Cell r,double fraction) {
+            auto add=[&,a=a,b=b](int owner,Cell r,double fraction) {
                 if (rank!=owner) return;
                 RI::Tensor<T> t(shape);
                 for (size_t i=0;i<shape.get_shape_all();++i) {

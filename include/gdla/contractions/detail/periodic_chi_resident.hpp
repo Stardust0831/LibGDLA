@@ -45,7 +45,7 @@ public:
                 const auto rows=count({std::size_t(panel.site->aux),std::size_t(panel.site->ao)});
                 for (const auto& col:panel.columns) {
                     const auto size=std::size_t(rows)*col.width;
-                    if (size>budget-words) return false;
+                    if (!fits_words(budget,words,size)) return false;
                     offsets.emplace(col.key,words);
                     words+=size;
                 }
@@ -120,7 +120,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     // Without streamed Y the crossed half of every right atom, built once.
     YGroup whole_y;
     auto crossed_key=[&](const Key& k) {
-        return key(k[1],k[0],displacement({},{},cell(k),period));
+        return reversed_key(k,period);
     };
     ChiResidentField<T> x(queue_,ChiBuffer::DeviceX),y(queue_,ChiBuffer::DeviceY);
     std::size_t x_peak=0,y_peak=0;
@@ -288,8 +288,8 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         const std::size_t reserve=stream_y ? std::size_t(y_reserve) : y_peak;
         const std::size_t x_budget=budget>reserve ? budget-reserve : 0;
         // Both closures only read X for their output's left atom, so the
-        // arena is recycled by atom. With shared X the panels keep their
-        // global panel-to-rank mapping; without it this rank produces
+        // arena is recycled by atom. With shared X each batch plans its
+        // producers before exchange; without it this rank produces
         // every panel. An atom whose X exceeds the arena runs in
         // consecutive panel ranges. Ranges end where the partner atom K
         // changes: the closure walks an output's neighbours in (J,T')
@@ -313,13 +313,13 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                     const int partner=panels[hi].columns.front().key[1];
                     std::size_t end=hi,block=0;
                     while (end<panel && panels[end].columns.front().key[1]==partner) block+=panel_words(end++);
-                    if (words+block<=x_budget) {
+                    if (fits_words(x_budget,words,block)) {
                         words+=block;
                         hi=end;
                         continue;
                     }
                     if (hi>lo) break;
-                    while (hi<end && (hi==lo || words+panel_words(hi)<=x_budget)) words+=panel_words(hi++);
+                    while (hi<end && (hi==lo || fits_words(x_budget,words,panel_words(hi)))) words+=panel_words(hi++);
                     break;
                 }
                 auto& batch=batches.emplace_back();
@@ -330,12 +330,17 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                     for (const auto& col:panels[i].columns) segment.partners.insert(col.key[1]);
                 std::vector<Panels> owned(ranks);
                 std::vector<Key> images;
+                auto assign=[&](Panels& src,std::size_t begin,std::size_t end) {
+                    const auto owners=chi_producers(src,begin,end,ranks,lo);
+                    for (auto i=begin;i<end;++i) {
+                        const int r=owners.empty()?int((lo+i-begin)%ranks):owners[i-begin];
+                        owned[r].push_back(std::move(src[i]));
+                    }
+                };
                 if (stars) {
                     auto direct=chi_x_sources(panels,lo,hi,ao,*stars,images);
-                    for (std::size_t i=0;i<direct.size();++i)
-                        owned[(lo+i)%ranks].push_back(std::move(direct[i]));
-                } else
-                    for (std::size_t i=lo;i<hi;++i) owned[i%ranks].push_back(std::move(panels[i]));
+                    assign(direct,0,direct.size());
+                } else assign(panels,lo,hi);
                 batch.offsets.push_back(0);
                 for (const auto& producer:owned) {
                     if (!batch.layout.append(producer,budget)) return false;
