@@ -393,6 +393,55 @@ int main(int argc, char **argv) {
         require_true(MPI_COMM_WORLD, max_err < 1e-12, "cal_chi0s_batch error exceeded 1e-12");
     }
 
+    // Case 2c: Symmetric G+ / G- (exercises CHI0 upper_only=true triangle optimization & DCU mirror)
+    {
+        int nprocs = 1; MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+        Basis ao, aux;
+        for (int i = 0; i < 16; ++i) { ao[i] = 3 + (i % 3); aux[i] = 6 + (i % 4); }
+        std::map<int, Position> pos;
+        for (int i = 0; i < 16; ++i) pos[i] = {double(i % 4) * 2.1, double((i / 4) % 4) * 2.1, 0.0};
+        const std::array<Position, 3> lattice = {Position{8.4, 0, 0}, Position{0, 8.4, 0}, Position{0, 0, 8.4}};
+        const std::array<int, 3> period = {1, 1, 1};
+
+        Native C_loc, Gp_loc, Gn_loc;
+        for (int a = rank; a < 16; a += nprocs) {
+            for (int b = 0; b < 16; ++b) {
+                if (a == b || ((a + b) % 2 == 0)) {
+                    Tensor<double> tc_t({aux[a], ao[a], ao[b]});
+                    for (size_t k = 0; k < tc_t.shape.get_shape_all(); ++k)
+                        tc_t.ptr()[k] = 0.2 * std::sin(0.5 + 0.17 * (a * 31 + b * 17 + k + 1));
+                    C_loc[a][{b, {0, 0, 0}}] = std::move(tc_t);
+                }
+                Tensor<double> tp({ao[a], ao[b]}), tn({ao[a], ao[b]});
+                const int lo = std::min(a, b), hi = std::max(a, b);
+                for (size_t r = 0; r < ao[a]; ++r) {
+                    for (size_t c = 0; c < ao[b]; ++c) {
+                        const size_t r_can = (a < b || (a == b && r <= c)) ? r : c;
+                        const size_t c_can = (a < b || (a == b && r <= c)) ? c : r;
+                        tp.ptr()[r * ao[b] + c] = 0.2 * std::cos(0.3 + 0.11 * (lo * 29 + hi * 13 + r_can * 7 + c_can + 1));
+                        tn.ptr()[r * ao[b] + c] = 0.2 * std::sin(0.7 + 0.09 * (lo * 23 + hi * 19 + r_can * 5 + c_can + 1));
+                    }
+                }
+                Gp_loc[a][{b, {0, 0, 0}}] = std::move(tp);
+                Gn_loc[a][{b, {0, 0, 0}}] = std::move(tn);
+            }
+        }
+        Polarizability rpa_ref, rpa_sa;
+        rpa_ref.use_atom_pairs(ao, aux); rpa_ref.use_gpu(use_gpu); rpa_ref.use_superatom_clusters(0);
+        rpa_ref.set_parallel(MPI_COMM_WORLD, pos, lattice, period); rpa_ref.set_Cs(C_loc, 0.0);
+        rpa_ref.set_Gs_pos(Gp_loc, 0.0); rpa_ref.set_Gs_neg(Gn_loc, 0.0);
+        rpa_ref.cal_chi0s();
+
+        rpa_sa.use_atom_pairs(ao, aux); rpa_sa.use_gpu(use_gpu); rpa_sa.use_superatom_clusters(4);
+        rpa_sa.set_parallel(MPI_COMM_WORLD, pos, lattice, period); rpa_sa.set_Cs(C_loc, 0.0);
+        rpa_sa.set_Gs_pos(Gp_loc, 0.0); rpa_sa.set_Gs_neg(Gn_loc, 0.0);
+        rpa_sa.cal_chi0s();
+
+        const double err = max_diff_native(MPI_COMM_WORLD, rpa_ref.chi0s, rpa_sa.chi0s);
+        if (rank == 0) std::printf("PASS case=chi0_sym_n16_c4 gpu=%d max_err=%.2e\n", int(use_gpu), err);
+        require_true(MPI_COMM_WORLD, err < 1e-12, "chi0_sym_n16_c4 error exceeded 1e-12");
+    }
+
     // Case 3: Small edge case where cluster_size > N / nr (tests effective clamping)
     {
         Basis ao, aux;

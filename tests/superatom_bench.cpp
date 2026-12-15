@@ -152,6 +152,7 @@ int main(int argc, char **argv) {
     int iters = 2;
     bool dummy_coords = false;
     bool check_err = true;
+    bool sym_g = false;
     int chi0_batch = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -165,6 +166,7 @@ int main(int argc, char **argv) {
         else if (arg == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
         else if (arg == "--dummy-coords") dummy_coords = true;
         else if (arg == "--no-check") check_err = false;
+        else if (arg == "--sym-g") sym_g = true;
         else if (arg == "--batch" && i + 1 < argc) chi0_batch = std::stoi(argv[++i]);
     }
 
@@ -242,9 +244,20 @@ int main(int argc, char **argv) {
                 Tensor<double> tg0({ao_dim, ao_dim});
                 Tensor<double> tg1({ao_dim, ao_dim});
                 const size_t sz = tg0.shape.get_shape_all();
-                for (size_t k = 0; k < sz; ++k) {
-                    tg0.ptr()[k] = synth_val(3, a, b, k);
-                    tg1.ptr()[k] = synth_val(4, a, b, k);
+                if (sym_g) {
+                    const int lo = std::min(a, b), hi = std::max(a, b);
+                    for (size_t r = 0; r < ao_dim; ++r) {
+                        for (size_t c = 0; c < ao_dim; ++c) {
+                            const size_t rc = (a < b || (a == b && r <= c)) ? (r * ao_dim + c) : (c * ao_dim + r);
+                            tg0.ptr()[r * ao_dim + c] = synth_val(3, lo, hi, rc);
+                            tg1.ptr()[r * ao_dim + c] = synth_val(4, lo, hi, rc);
+                        }
+                    }
+                } else {
+                    for (size_t k = 0; k < sz; ++k) {
+                        tg0.ptr()[k] = synth_val(3, a, b, k);
+                        tg1.ptr()[k] = synth_val(4, a, b, k);
+                    }
                 }
                 G0_loc[a].emplace(std::make_pair(b, zero), std::move(tg0));
                 G1_loc[a].emplace(std::make_pair(b, zero), std::move(tg1));
@@ -253,8 +266,8 @@ int main(int argc, char **argv) {
     }
 
     if (rank == 0) {
-        std::printf("=== Super-Atom Benchmark: N=%d ao=%zu aux=%zu ranks=%d C_dens=%.3f coords=%s ===\n",
-                    n_atoms, ao_dim, aux_dim, nprocs, actual_density, dummy_coords ? "dummy_graph" : "spatial_3d");
+        std::printf("=== Super-Atom Benchmark: N=%d ao=%zu aux=%zu ranks=%d C_dens=%.3f coords=%s sym_g=%d ===\n",
+                    n_atoms, ao_dim, aux_dim, nprocs, actual_density, dummy_coords ? "dummy_graph" : "spatial_3d", int(sym_g));
         std::printf("Exact atom-level FLOPs: chi0=%.3f TFLOPs, single_GW=%.3f TFLOPs, pair_GW=%.3f TFLOPs\n",
                     chi0_flops * 1e-12, gw_flops * 1e-12, 2.0 * gw_flops * 1e-12);
         std::fflush(stdout);
