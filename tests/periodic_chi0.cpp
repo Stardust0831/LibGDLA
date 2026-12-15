@@ -871,6 +871,27 @@ void check_rounds(int rank) {
             same=plain[i].columns[c].key==whole[i].columns[c].key && plain[i].columns[c].width==whole[i].columns[c].width;
     }
     if (!same) bad=1;
+    // The direct dependency wraps from 1+2 to -2. A remote owner needs
+    // a crossed column but its G is screened, so it adds no shifted X.
+    const Key near=key(0,1,{1,0,0}),far=key(0,4,{0,0,0}),shift=key(0,2,{-2,0,0});
+    const std::vector<std::set<Key>> outputs{{near},{far}};
+    const std::map<int,std::vector<Key>> cs{{1,{key(1,2,{2,0,0})}},{4,{key(4,3,{1,0,0})}}};
+    const Directory outer{{near,1}};
+    const Cell period{5,1,1};
+    const auto local=chi_required_x(outputs,0,false,cs,outer,period);
+    const auto shared=chi_required_x(outputs,1,true,cs,outer,period);
+    if (local!=std::set<Key>{near,shift} || shared!=std::set<Key>{near,shift,far} ||
+        shared!=chi_required_x(outputs,0,true,cs,outer,period)) bad=1;
+    std::vector<std::size_t> ends;
+    const auto streamed=chi_x_panels(sites,gs,active,basis,period,24,ends,&shared);
+    const auto resident=chi_half_panels(sites,gs,active,basis,period,false,&shared);
+    for (const auto* panels:{&streamed,&resident}) {
+        std::set<Key> produced;
+        for (const auto& panel:*panels)
+            for (const auto& c:panel.columns)
+                if (!produced.insert(c.key).second) bad=1;
+        if (produced!=shared || panels->size()!=3) bad=1;
+    }
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"X round planner bad="<<bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,3);

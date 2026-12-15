@@ -544,15 +544,20 @@ public:
             route.shared_x=x_comm!=MPI_COMM_NULL;
             const bool share=x_comm!=MPI_COMM_NULL;
             const bool gpu=blas_->uses_gpu();
-            // The translation grid and local-y layouts build only the crossed
-            // half Y of the outputs they own.
-            const bool stream_y=translation_grid_ || local_y_;
+            // With sectors, build only the crossed Y of local outputs and
+            // the direct/crossed X needed by this rank or its sharing group.
+            const bool stream_y=translation_grid_ || local_y_ || sectors_.active();
+            std::array<std::set<Key>,2> required_x;
             std::set<Key> crossed;
             Tiles sums;
             ChiCharge out_charge;
             std::vector<Key> keys;
             std::vector<ChiCloseScratch<T>> scratch;
             verdict.run([&] {
+                if (sectors_.active()) {
+                    required_x[0]=chi_required_x(local_all,rank_,share,c_by_atom,pos_store.owner,period_);
+                    required_x[1]=chi_required_x(local_all,rank_,share,c_by_atom,neg_store.owner,period_);
+                }
                 if (stream_y)
                     for (const auto& k:local) crossed.insert(key(k[1],k[0],displacement({},{},cell(k),period_)));
                 if (gpu) return;
@@ -570,6 +575,7 @@ public:
             for (bool swapped:{false,true}) {
                 const auto& outer=swapped?neg:pos;
                 const auto& inner=swapped?pos:neg;
+                const auto* demand=sectors_.active()?&required_x[swapped]:nullptr;
                 if (gpu) {
                     verdict.run([&] {
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
@@ -577,7 +583,7 @@ public:
                         if (!producers.empty() && !share)
                             throw std::logic_error("Periodic chi0 holds part of C without shared X");
                         if (!device_closures->add_resident_sign(cs,left,right,ao_,period_,inner,outer,stream_y,x_comm,
-                                                                device_x_words_,
+                                                                device_x_words_,demand,
                                                                 producers.empty() ? nullptr : &producers))
                             throw std::runtime_error("Periodic chi0 GPU intermediates exceed device budget");
 #else
@@ -602,7 +608,7 @@ public:
                     crossed_y.assign(keys.size(),nullptr);
                     have.assign(keys.size(),0);
                     std::vector<std::size_t> ends;
-                    auto panels=chi_x_panels(cs,inner,left,ao_,period_,round_words,ends);
+                    auto panels=chi_x_panels(cs,inner,left,ao_,period_,round_words,ends,demand);
                     // Restricted producers presume shared X; the planning above ensures it.
                     if (!producers.empty() && !share)
                         throw std::logic_error("Periodic chi0 holds part of C without shared X");

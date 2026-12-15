@@ -125,6 +125,22 @@ half-products intact. Inspect `transpose_symmetry`, `conjugate` and the local
 `mirrored` count. The rank computing a mirror pair returns both blocks, so
 compare outputs by global key across ranks.
 
+### Crystal output sectors
+
+`set_symmetry(true, sectors)` selects a set of periodic output keys before
+mirror pairing. Both CPU and resident GPU plans trace these outputs back
+to the half-products separately for each time ordering. For an owned
+`(A,B,R)` the crossed product needs `X_AB(R)` and `Y_BA(-R)`. When the
+outer G contains `G_AB(R)`, retain `X_AJ(R+T)` for every surviving
+`C_BJ(T)`, wrapping the translation to the periodic cell. A shifted key
+may lie outside the selected sectors. Shared X uses the union over output
+owners so that every rank generates identical panel offsets. Screening
+the inner G may remove a column only if no C–G path reaches it.
+
+Count the remaining columns separately from the output blocks. Dense C
+neighbourhoods can still require most X columns. The solver leaves
+restoration of omitted crystal images to the caller.
+
 ## Periodic GW
 
 Use `GW::use_atom_pairs(ao, aux)` for real multi-cell GW. The Γ dense-block

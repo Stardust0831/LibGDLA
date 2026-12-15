@@ -74,6 +74,7 @@ public:
     const std::set<Key>& placement_keys(const std::set<Key>& present) const {
         return active_ ? keys_ : present;
     }
+    bool active() const { return active_; }
     bool accepts(const Key& k) const { return !active_ || keys_.count(k); }
 
     // Compare the exact canonical set before changing any rank's plan.

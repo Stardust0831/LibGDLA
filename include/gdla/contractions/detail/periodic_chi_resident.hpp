@@ -68,6 +68,7 @@ template<class T>
 bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<int>& left,
         const std::set<int>& right,const Basis& ao,Cell period,const ChiTiles<T>& inner,
         const ChiTiles<T>& outer,bool stream_y,MPI_Comm shared_x,std::size_t arena_words,
+        const std::set<Key>* required_x,
         const std::map<int,std::vector<int>>* producers) {
     static_assert(sizeof(T)==4 || sizeof(T)==8 || sizeof(T)==16,"Unsupported chi0 GPU scalar");
     using Layout=typename ChiResidentField<T>::Layout;
@@ -244,7 +245,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         }
     };
     auto plan_half=[&] {
-        auto panels=chi_half_panels(sites,inner,left,ao,period,false,nullptr,true);
+        auto panels=chi_half_panels(sites,inner,left,ao,period,false,required_x,true);
         // Without streamed Y every X batch leaves room for the whole Y.
         if (!stream_y) {
             whole_y.panels=chi_half_panels(sites,outer,right,ao,period,true);

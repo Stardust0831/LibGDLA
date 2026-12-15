@@ -223,6 +223,41 @@ void append_chi_panels(const ChiSite<T>& a,It it,It end,const Basis& ao,std::vec
     }
 }
 
+// Trace the two closures back to X. The crossed product reads X_AB(R);
+// direct G_AB(R) also reads X_AJ(R+T) for each C_BJ(T), even outside
+// the output sector. Shared panels must use the same union on every rank.
+inline std::set<Key> chi_required_x(const std::vector<std::set<Key>>& outputs,int rank,bool shared,
+        const std::map<int,std::vector<Key>>& c_by_atom,const Directory& outer,Cell period) {
+    std::set<Key> required;
+    for (std::size_t r=0;r<outputs.size();++r) {
+        if (!shared && r!=std::size_t(rank)) continue;
+        for (const auto& k:outputs[r]) {
+            required.insert(k);
+            if (!outer.count(k)) continue;
+            for (const auto& c:c_by_atom.at(k[1]))
+                required.insert(key(k[0],c[1],displacement(cell(k),cell(c),{},period)));
+        }
+    }
+    return required;
+}
+
+template<class T>
+std::set<Key> chi_reachable_columns(const ChiSite<T>& a,int atom,const ChiTiles<T>& gs,
+                                    Cell period,bool reverse,const std::set<Key>& required) {
+    std::set<Key> keys;
+    for (const auto& col:required) {
+        if (col[0]!=atom) continue;
+        const auto found=std::any_of(a.neighbors.begin(),a.neighbors.end(),[&](const auto& e) {
+            const auto delta=reverse?displacement(cell(e.key),{},cell(col),period):
+                                     displacement(cell(col),{},cell(e.key),period);
+            const auto g=reverse?key(col[1],e.key[1],delta):key(e.key[1],col[1],delta);
+            return gs.count(g)>0;
+        });
+        if (found) keys.insert(col);
+    }
+    return keys;
+}
+
 template<class T>
 std::vector<ChiHalfPanel<T>> chi_half_panels(const std::map<int,ChiSite<T>>& sites,
         const ChiTiles<T>& gs,const std::set<int>& active,const Basis& ao,Cell period,bool reverse,
@@ -235,16 +270,7 @@ std::vector<ChiHalfPanel<T>> chi_half_panels(const std::map<int,ChiSite<T>>& sit
         const auto& a=sites.at(atom);
         std::set<Key> keys;
         if (required) {
-            for (const auto& col:*required) {
-                if (col[0]!=atom) continue;
-                const auto found=std::any_of(a.neighbors.begin(),a.neighbors.end(),[&](const auto& e) {
-                    const auto delta=reverse?displacement(cell(e.key),{},cell(col),period):
-                                             displacement(cell(col),{},cell(e.key),period);
-                    const auto g=reverse?key(col[1],e.key[1],delta):key(e.key[1],col[1],delta);
-                    return gs.count(g)>0;
-                });
-                if (found) keys.insert(col);
-            }
+            keys=chi_reachable_columns(a,atom,gs,period,reverse,*required);
         } else {
             for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]]) {
                 const auto r=reverse?displacement(cell(e.key),{},cell(g),period):
@@ -438,17 +464,20 @@ std::size_t chi_budget_words(const char* name,double fallback_mib) {
 template<class T>
 std::vector<ChiHalfPanel<T>> chi_x_panels(const std::map<int,ChiSite<T>>& sites,const ChiTiles<T>& gs,
         const std::set<int>& active,const Basis& ao,Cell period,std::size_t budget,
-        std::vector<std::size_t>& ends) {
+        std::vector<std::size_t>& ends,const std::set<Key>* required=nullptr) {
     std::map<int,std::vector<Key>> next;
-    for (const auto& [g,t]:gs) next[g[0]].push_back(g);
+    if (!required)
+        for (const auto& [g,t]:gs) next[g[0]].push_back(g);
     // Cells in lexicographic order follow the flat index, because displacement
     // wraps every coordinate into [-n/2, n-n/2).
     std::map<Cell,std::map<int,std::vector<Key>>> by_cell;
     for (int atom:active) {
         const auto& a=sites.at(atom);
         std::set<Key> mine;
-        for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]])
-            mine.insert(key(atom,g[1],displacement(cell(e.key),cell(g),{},period)));
+        if (required) mine=chi_reachable_columns(a,atom,gs,period,false,*required);
+        else
+            for (const auto& e:a.neighbors) for (const auto& g:next[e.key[1]])
+                mine.insert(key(atom,g[1],displacement(cell(e.key),cell(g),{},period)));
         for (const auto& k:mine) by_cell[cell(k)][atom].push_back(k);
     }
     auto tile_words=[&](const Key& k) {
@@ -722,6 +751,7 @@ public:
     bool add_resident_sign(const Sites& sites,const std::set<int>& left,const std::set<int>& right,
                            const Basis& ao,Cell period,const ChiTiles<T>& inner,const ChiTiles<T>& outer,
                            bool stream_y,MPI_Comm shared_x,std::size_t arena_words,
+                           const std::set<Key>* required_x,
                            const std::map<int,std::vector<int>>* producers=nullptr);
 #endif
     void finish(Native<T>& result) {
