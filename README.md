@@ -292,6 +292,40 @@ gw.export_Sigmas(Sigma_matrix, cell);    // extract a specific real-space Cell
 
 Real `Structure::Hermitian` (`Uplo::Upper` / `Uplo::Lower`) inputs are supported on `Tiled` formats; complex GPU matrix imports require `Structure::General`. See [the matrix-bridge test](tests/periodic_matrix_bridge.cpp).
 
+### Exchange derivatives, Hartree and linear response
+
+These interfaces keep LibRI tensor storage. Their production algorithms live
+in LibGDLA. The tests use LibRI physics classes as independent references.
+
+- [PeriodicEXX<T>](include/gdla/contractions/periodic_exx.hpp) accepts real or
+  complex FP64. Set the communicator, C, V and D before calling `cal_Hs()`.
+  The four exchange terms use the periodic Loop3 schedule. `Hs` is distributed
+  and `energy` is the global inner product with the **unscreened** density.
+  Pass the new total D to `set_Ds_delta` after a successful `cal_Hs`. A
+  threshold applies to the difference from the last effective density.
+  Call `set_dCs` and `set_dVs` before `cal_force()`, and `set_dCRs` and
+  `set_dVRs` before `cal_stress()`. Pass `true` to retain dH. The caller
+  applies the physical sign, spin factors and volume normalization.
+- [PeriodicHartree::compute](include/gdla/contractions/periodic_hartree.hpp)
+  accepts complex FP64 C blocks, replicated weighted AO densities and a
+  replicated bare q=0 metric. Supply one owner for each original (I,J,R).
+  Supply fractional k points and include any removed mesh-origin phase in C.
+  The solver reduces the auxiliary charge and the final dense AO matrices.
+  It never gathers C. Returned matrices use the input k order.
+- [PeriodicLR](include/gdla/contractions/periodic_lr.hpp) takes replicated
+  complex FP64 orbitals ordered by occupied then virtual bands. Call
+  `cal_Csk_ao_mo(C, psi)` once, then `compute(V, Kernel::Hartree)` or
+  `compute(W, Kernel::Exchange)`. Keep the orbital tensors unchanged between
+  calls. The direct term uses q=0 and exchange uses q=k2−k1. Each k pair
+  has one owner for its A and B blocks in (j,b,i,a) order. The AO–MO
+  intermediate and one dense auxiliary metric at a time are replicated.
+  Supply a unique owner for each C, V and W image.
+
+For Hartree and LR, the GPU flag offloads local GEMMs to DDLA. Phases,
+packing and MPI reductions use host memory. Real data can be supplied
+with zero imaginary parts. See the [EXX](tests/periodic_exx.cpp),
+[Hartree](tests/periodic_hartree.cpp) and [LR](tests/periodic_lr.cpp) tests.
+
 ## Periodic polarizability
 
 For periodic cells, construct `gdla::contractions::PeriodicPolarizability<T> chi(ao, aux)`. Real and complex FP64 use the same interface. Select `chi.use_gpu()` before parallel setup for a GPU build of LibDDLA. Each rank supplies its additive real-space blocks through the ordinary setters.

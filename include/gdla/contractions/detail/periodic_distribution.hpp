@@ -570,7 +570,8 @@ struct Store {
 
 template<class T, class ShapeFn>
 Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
-                           const ShapeFn& shape_fn,const Native<T>& input,double threshold) {
+                           const ShapeFn& shape_fn,const Native<T>& input,double threshold,
+                           const Directory* destinations=nullptr) {
     using Tile = RI::Tensor<T>;
     Verdict verdict(comm);
     std::map<Key,std::vector<const Tile*>> aliases;
@@ -706,7 +707,14 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
     Store<T> result;
     std::map<int,std::vector<std::pair<Key,int>>> recv_items;
     verdict.run([&] {
-        result.owner = place(retained,ranks,weight);
+        // A distributed inner product needs only the intersection, at the
+        // owners of the other operand. Ordinary inputs are balanced by size.
+        if (destinations) {
+            for (const Key& k : retained) {
+                auto it = destinations->find(k);
+                if (it != destinations->end()) result.owner.insert(*it);
+            }
+        } else result.owner = place(retained,ranks,weight);
         send_bufs.clear(); recv_bufs.clear();
         for (const auto& [k,to] : result.owner) {
             int from = first.at(k);
