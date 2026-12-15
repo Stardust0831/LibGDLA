@@ -415,9 +415,9 @@ public:
                   std::size_t jobs, Input view, Output output) {
         products_impl(stage, groups.size(), jobs,
                       [&](auto&& group_fn) {
-                          for (const auto& [k, terms] : groups) {
-                              group_fn(k, terms.size(), [&](auto&& term_fn) {
-                                  for (const Term* t : terms) term_fn(t);
+                          for (const auto& group : groups) {
+                              group_fn(group.first, group.second.size(), [&](auto&& term_fn) {
+                                  for (const Term* t : group.second) term_fn(t);
                               });
                           }
                       },
