@@ -740,15 +740,55 @@ void gw_stars(int rank,int ranks,bool gpu) {
     if (gw.try_cal_Sigmas_pair("","",{"","minus"},pair)) {
         check(pair[0],4); check(pair[1],-8);
     }
+    // Distinct screened holes break the reflection covariance. An
+    // already filtered-out value must remain zero after redistribution.
+    if (gw.uses_compact_gpu() && gw.can_try_Sigmas_pair()) {
+        for (int common : {0, 6}) {
+            auto positive=g, negative=minus;
+            for (int sign : {0,1}) {
+                auto& field=sign ? negative : positive;
+                for (auto& [a,row]:field) for (auto& [br,t]:row) {
+                    const int r=br.second[0];
+                    if (r==(sign ? -3 : 5) || (r>=10 && r<10+common)) {
+                        RI::Tensor<double> tiny({2,2});
+                        tiny.ptr()[0]=0.0125;
+                        t=std::move(tiny);
+                    }
+                }
+            }
+            gw.set_Gs_pair(positive,negative,.1,{"p","m"});
+            if (!gw.try_cal_Sigmas_pair("","",{"p","m"},pair)) MPI_Abort(MPI_COMM_WORLD,9);
+            for (int sign : {0,1}) {
+                int found=0;
+                for (const auto& [a,row]:pair[sign]) for (const auto& [br,t]:row) {
+                    const int r=br.second[0];
+                    const bool hole=r==(sign ? -3 : 5) || (r>=10 && r<10+common);
+                    for (int i=0;i<4;++i)
+                        if (t.ptr()[i]!=(hole ? 0. : (sign ? -8. : 4.)*value(r,i)))
+                            MPI_Abort(MPI_COMM_WORLD,9);
+                    ++found;
+                }
+                MPI_Allreduce(MPI_IN_PLACE,&found,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+                if (found!=n-common) MPI_Abort(MPI_COMM_WORLD,9);
+            }
+        }
+        Native little;
+        if (!rank) little[0][{0,{0,0,0}}]=RI::Tensor<double>({2,2});
+        if (!rank) little.at(0).begin()->second.ptr()[0]=1.;
+        gw.set_Gs_pair(g,little,0,{"p","m"});
+        if (gw.try_cal_Sigmas_pair("","",{"p","m"},pair)) MPI_Abort(MPI_COMM_WORLD,9);
+        gw.free_Gs("p"); gw.free_Gs("m");
+    }
     gw.set_symmetry(false,{});
     gw.cal_Sigmas();
     check(gw.Sigmas,4);
     if (gw.restored_x_blocks()) MPI_Abort(MPI_COMM_WORLD,7);
 }
 
-// Each stage has 257^2 terms on one rank, just over the topology cache limit.
+// On one rank, 1025^2 terms exceed the compact planner's 2^20 term cap.
 void streaming_panel(int rank,int ranks) {
-    constexpr int cells=257;
+    const char* mode=std::getenv("LIBGDLA_PERIODIC_GW_COMPACT");
+    const int cells=mode && std::string_view(mode)=="1" ? 1025 : 257;
     PeriodicGW<> gw({{0,1}},{{0,1}},256);
     gw.use_device_residency();
     gw.set_parallel(MPI_COMM_WORLD,{{0,{}}},lattice,{cells,1,1});
@@ -757,13 +797,16 @@ void streaming_panel(int rank,int ranks) {
         auto key=std::make_pair(0,Cell{i,0,0});
         RI::Tensor<double> coeff({1,1,1}), scalar({1,1});
         // Leave one large image on the original XW path, including in
-        // streamed plans. The other 256 images share WC across signs.
+        // streamed plans. The other images share WC across signs.
         coeff.ptr()[0]=i==0 ? 32. : 1.;
         scalar.ptr()[0]=1.;
         c[0][key]=coeff; w[0][key]=scalar; g[0][key]=scalar;
     }
     gw.set_Cs(c,0); gw.set_Ws(w,0); gw.set_Gs(g,0);
     gw.cal_Sigmas();
+#if DDLA_HAS_GPU
+    if (gw.uses_compact_gpu() && !gw.compact_profile().streamed) MPI_Abort(MPI_COMM_WORLD,5);
+#endif
     int blocks=0;
     double error=0;
     for (auto& row:gw.Sigmas) for (auto& entry:row.second) {
@@ -774,8 +817,8 @@ void streaming_panel(int rank,int ranks) {
     MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
     if (blocks!=cells || error!=0) MPI_Abort(MPI_COMM_WORLD,5);
     if (gw.can_try_Sigmas_pair()) {
-        // 129 and 128 X images per slice exercise both panel tails and a
-        // streamed traversal. Keep the two signs distinguishable.
+        // An odd X count exercises the panel tail in a streamed traversal.
+        // Keep the two signs distinguishable.
         Native other;
         for (const auto& [k,t]:g.at(0)) {
             RI::Tensor<double> scalar({1,1});
@@ -785,6 +828,9 @@ void streaming_panel(int rank,int ranks) {
         gw.set_Gs(other,0,"other");
         std::array<Native,2> pair;
         if (!gw.try_cal_Sigmas_pair("","",{"","other"},pair)) MPI_Abort(MPI_COMM_WORLD,6);
+#if DDLA_HAS_GPU
+        if (gw.uses_compact_gpu() && !gw.compact_profile().streamed) MPI_Abort(MPI_COMM_WORLD,6);
+#endif
         for (int i=0;i<2;++i) {
             if (pair[i].size()!=1 || pair[i].at(0).size()!=gw.Sigmas.at(0).size())
                 MPI_Abort(MPI_COMM_WORLD,7);

@@ -72,6 +72,7 @@ class PeriodicLoop3 {
     struct Input {
         std::uint64_t id = 0;
         Store store;
+        bool padded = false;
         std::function<RI::Shape_Vector(const Key&)> shape_fn;
 #if DDLA_HAS_GPU
         std::unique_ptr<periodic_detail::Loop3Arena<T>> device;
@@ -504,6 +505,14 @@ private:
             return loop3_tensor_shape(role, k, left_, right_);
         };
         auto next_store = distribute_shaped(comm_->value, rank_, ranks_, period_, shape_fn, values, threshold);
+        return finish_input(role, std::move(next_store), false);
+    }
+
+    std::shared_ptr<Input> finish_input(Link role, Store next_store, bool padded) {
+        using namespace periodic_detail;
+        auto shape_fn = [this, role](const Key& k) {
+            return loop3_tensor_shape(role, k, left_, right_);
+        };
         Verdict verdict(comm_->value);
         std::shared_ptr<Input> input;
         const std::uint64_t id = ++next_input_id_;
@@ -511,6 +520,7 @@ private:
             input = std::make_shared<Input>();
             input->id = id;
             input->store = std::move(next_store);
+            input->padded = padded;
             input->shape_fn = std::move(shape_fn);
 #if DDLA_HAS_GPU
             if (device_) {
@@ -534,6 +544,76 @@ private:
         }
 #endif
         return input;
+    }
+
+    // Fold periodic aliases and threshold the two fields independently
+    // before comparing their directories. Added tiles are exact zeros.
+    void set_signed_g(const Native& plus, const Native& minus, double threshold,
+                      const std::array<std::string,2>& names) {
+        using namespace periodic_detail;
+        if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
+        const auto comm = comm_->value;
+        const auto roles = {Link::a1b1, Link::a1b2, Link::a2b1, Link::a2b2};
+        validate_shared_roles(roles, false);
+        double root = threshold;
+        MPI_Bcast(&root, 1, MPI_DOUBLE, 0, comm);
+        require(comm, root == threshold && names[0] != names[1], "Invalid signed GW fields or threshold");
+        auto dims = [this](const Key& k) { return loop3_tensor_shape(Link::a1b1, k, left_, right_); };
+        Store a = distribute_shaped(comm, rank_, ranks_, period_, dims, plus, threshold);
+        Store b = distribute_shaped(comm, rank_, ranks_, period_, dims, minus, threshold);
+        Verdict verdict(comm);
+        bool padded = false;
+        if (!a.owner.empty() && !b.owner.empty() && a.owner != b.owner) {
+            Directory both;
+            Native moving;
+            verdict.run([&] {
+                both = a.owner;
+                both.insert(b.owner.begin(), b.owner.end());
+                // Limit added work both by tile count and by byte weight.
+                // Each sign must cover at least 7/8 of the common layout.
+                if (both.size() - std::min(a.owner.size(), b.owner.size()) > both.size()/8) return;
+                std::uint64_t total=0, missing_a=0, missing_b=0;
+                for (const auto& [k,r] : both) {
+                    const auto n = count(dims(k));
+                    total += n;
+                    if (!a.owner.count(k)) missing_a += n;
+                    if (!b.owner.count(k)) missing_b += n;
+                }
+                if (std::max(missing_a,missing_b) > total/8) return;
+                padded = true;
+                for (auto& [k,t] : b.local)
+                    if (both.at(k) != rank_) moving[k[0]][{k[1],cell(k)}] = std::move(t);
+            });
+            verdict.agree();
+            if (padded) {
+                // Retain all first-sign owners. Only displaced second-sign
+                // blocks travel. There is one contributor per folded block.
+                auto arrived = distribute_shaped(comm, rank_, ranks_, period_, dims, moving, -1., &both);
+                verdict.run([&] {
+                    for (const auto& [k,r] : both) {
+                        if (r != rank_) { b.local.erase(k); continue; }
+                        if (!a.owner.count(k)) a.local.try_emplace(k, dims(k));
+                        if (!b.owner.count(k)) b.local.try_emplace(k, dims(k));
+                    }
+                    b.local.merge(arrived.local);
+                    a.owner = both;
+                    b.owner = std::move(both);
+                });
+                verdict.agree();
+            }
+        }
+        auto first = finish_input(Link::a1b1, std::move(a), padded);
+        auto second = finish_input(Link::a1b1, std::move(b), padded);
+        decltype(fields_) staged;
+        verdict.run([&] {
+            for (Link r : roles) {
+                staged.try_emplace(RoleKey{r, names[0]}, first);
+                staged.try_emplace(RoleKey{r, names[1]}, second);
+            }
+        });
+        verdict.agree();
+        for (Link r : roles) for (const auto& name : names) erase_field(RoleKeyView{r, name});
+        fields_.merge(staged);
     }
 
     std::shared_ptr<Input> make_input_from_matrix(Link role, const Matrix<T>& matrix,
@@ -670,6 +750,9 @@ private:
         Verdict verdict(comm_->value);
 
         restored_x_ = 0;
+#if DDLA_HAS_GPU
+        if (compact_gw_) compact_gw_->profile() = {};
+#endif
         // Collective agreement on labels and fac_add.
         int nlabels = int(nlabels_sz), root_nlabels = nlabels;
         MPI_Bcast(&root_nlabels, 1, MPI_INT, 0, comm_->value);
@@ -813,8 +896,14 @@ private:
         // the same Loop3 directories and the same GPU input allocations.
         const auto& gw = patterns.front();
         const std::array<const Store*, 5> stores{&gw.a->store, &gw.w->store, &gw.g->store};
+        const double plan_start = compact_gw_ ? MPI_Wtime() : 0.;
         auto run_compact = [&] {
+            compact_gw_->profile().plan = MPI_Wtime() - plan_start;
             device_result_.clear();
+            // A numerically screened zero may break covariance of one
+            // star. Contract its blocks directly even on a now full grid.
+            const bool padded = gw.g->padded || (partner && partner->padded);
+            compact_gw_->profile().padded = padded;
             auto other = compact_gw_->run({gw.a->device.get(), gw.w->device.get(), gw.g->device.get()},
                                           verdict, gw_stars_, restored_x_,
                                           partner ? partner->device.get() : nullptr);
@@ -836,6 +925,7 @@ private:
         };
         if (compact_gw_) {
             if (compact_gw_->matches(stores, partner != nullptr)) {
+                compact_gw_->profile().reused = true;
                 run_compact();
                 return;
             }

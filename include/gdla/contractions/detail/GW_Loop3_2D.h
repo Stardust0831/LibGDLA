@@ -148,6 +148,17 @@ public:
         periodic_->set_x_stars(std::move(stars));
     }
     std::size_t restored_x_blocks() const { return periodic_ ? periodic_->restored_x_blocks() : 0; }
+#if DDLA_HAS_GPU
+    periodic_detail::ResidentGWProfile compact_profile() const {
+        return periodic_ ? periodic_->compact_profile() : periodic_detail::ResidentGWProfile{};
+    }
+#endif
+    void set_Gs_pair(const Native& plus, const Native& minus, double threshold,
+                     const std::array<std::string,2>& names) {
+        if (periodic_) return periodic_->set_Gs_pair(plus, minus, threshold, names);
+        set_Gs(plus,threshold,names[0]);
+        set_Gs(minus,threshold,names[1]);
+    }
     static constexpr bool supports_output_sectors=PeriodicGW<double>::supports_output_sectors;
     void set_symmetry(bool active, const periodic_detail::OutputSectors::Map& sectors) {
         if (periodic_) return periodic_->set_symmetry(active, sectors);

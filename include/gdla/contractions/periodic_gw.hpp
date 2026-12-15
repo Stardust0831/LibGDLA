@@ -33,6 +33,11 @@ public:
         prefer_compact_ = enabled;
     }
     bool uses_compact_gpu() const { return compact_; }
+#if DDLA_HAS_GPU
+    periodic_detail::ResidentGWProfile compact_profile() const {
+        return engine_.compact_gw_ ? engine_.compact_gw_->profile() : periodic_detail::ResidentGWProfile{};
+    }
+#endif
     bool can_try_Sigmas_pair() const { return paired_; }
 
     // Kept as an alias for callers that explicitly selected device residency.
@@ -100,6 +105,14 @@ public:
     }
     void set_Gs(const Matrix<T>& m, double t = 0.0, const std::string& s = "", Cell cell = {0, 0, 0}) {
         engine_.set_tensors({Link::a1b1, Link::a1b2, Link::a2b1, Link::a2b2}, m, t, s, cell);
+    }
+    // The joint setter permits screened, zero-filled blocks in either
+    // output. Existing individual setters retain their strict semantics.
+    void set_Gs_pair(const Native& plus, const Native& minus, double threshold,
+                     const std::array<std::string,2>& names) {
+        if (paired_ && compact_) return engine_.set_signed_g(plus,minus,threshold,names);
+        set_Gs(plus,threshold,names[0]);
+        set_Gs(minus,threshold,names[1]);
     }
     void free_Cs(const std::string& s = "") { engine_.free_AB(s); }
     void free_Ws(const std::string& s = "") { engine_.free_tensor(Link::a0b0, s); }

@@ -15,6 +15,21 @@ void permute_gw_coeff(void* stream,void* scratch,void* block,int bytes,
                       int v,int s,int j,int before,int after);
 #endif
 
+// Wall times on this rank. Product time includes batched argument uploads
+// and the existing queue fences. No extra barriers or device events.
+struct ResidentGWProfile {
+    double plan=0,exchange=0,agreement=0,products=0,packed_cg=0,local_work=0;
+    std::array<double,7> stages{};
+    std::size_t cached=0,streamed=0,slices=0,green=0;
+    bool reused=false,padded=false;
+};
+
+struct GWInterval {
+    double& seconds;
+    double start=MPI_Wtime();
+    ~GWInterval() { seconds+=MPI_Wtime()-start; }
+};
+
 template<class T>
 class PeriodicDevice {
     gpu::Queue queue_;
@@ -29,6 +44,7 @@ class PeriodicDevice {
         gpu::upload(n,units_.data(),ones_.data(),queue_);
     }
 public:
+    ResidentGWProfile profile;
     gpu::Queue queue() const { return queue_; }
     using View=typename Loop3Arena<T>::View;
     explicit PeriodicDevice(gpu::Queue q)
@@ -68,6 +84,7 @@ public:
             if (other_g) second_.add(j*v,g.shape[1],p,tmp,other_g,other_h(t.out).ptr);
             tmp+=p*j*v;
         }
+        GWInterval timer{profile.products};
         first_.launch();
         second_.launch(T(1));
         gpu::sync(queue_);
@@ -102,6 +119,7 @@ public:
         }
         reduce_.add(1,elements,int(n),ones_.data(),partials_.data(),plus.ptr);
         reduce_.add(1,elements,int(n),ones_.data(),partials_.data()+n*elements,minus.ptr);
+        GWInterval timer{profile.products};
         first_.launch();
         second_.launch();
         reduce_.launch(T(1));
@@ -168,6 +186,7 @@ public:
                 pi+=elements;
             }
         }
+        GWInterval timer{profile.products};
         first_.launch();
         if (ops.count==3) second_.launch();
         reduce_.launch(T(1)); gpu::sync(queue_);
@@ -277,6 +296,7 @@ public:
     using Inputs=std::array<Arena*,3>;
 private:
     Engine engine_;
+    ChiXStars no_stars_;
     PeriodicLoop3Transport<T>& transport_;
     MPI_Comm comm_;
     int rank_,ranks_;
@@ -321,6 +341,7 @@ private:
     }
 
     std::unique_ptr<Arena> exchange(Slot s,Arena& local,Verdict& verdict,const Route* subset=nullptr) {
+        GWInterval timer{engine_.profile.exchange};
         const auto& route=subset ? *subset : routes_[s];
         auto* ccl=transport_.ccl();
         if (!ccl)
@@ -371,6 +392,28 @@ private:
         });
         verdict.agree();
         if (ranks_==1) return halo;
+        // With contiguous windows no pack buffer is needed. If every
+        // sender qualifies, group all peer transfers in one CCL launch.
+        int direct=outgoing.size()==0;
+        MPI_Allreduce(MPI_IN_PLACE,&direct,1,MPI_INT,MPI_MIN,comm_);
+        if (direct) {
+            std::vector<PeriodicCCLTransfer> sends,recvs;
+            verdict.run([&] {
+                for (int r=0;r<ranks_;++r) {
+                    if (sizes[r]) sends.push_back({r,spans[r],gpu::bytes<T>(sizes[r])});
+                    if (recv_sizes[r]) recvs.push_back({r,halo->values.data()+recv_offsets[r],
+                                                         gpu::bytes<T>(recv_sizes[r])});
+                }
+            });
+            verdict.agree();
+            verdict.run([&] {
+                exchange_periodic_ccl(ccl,ddla::ddlaGetStream(queue),
+                                      sends.data(),sends.size(),recvs.data(),recvs.size());
+                gpu::sync(queue);
+            });
+            verdict.agree();
+            return halo;
+        }
         // Rotate over peers to bound the outgoing buffer by the largest peer.
         for (int step=1;step<ranks_;++step) {
             const int to=(rank_+step)%ranks_, from=(rank_+ranks_-step)%ranks_;
@@ -428,34 +471,89 @@ private:
                                                           0,gpu::bytes<T>(out->length)));
         return out;
     }
-    // Partition the replicated X directory identically on senders and receivers.
-    // Balance bytes per owner, including when atom pairs have unequal dimensions.
     struct Slice {
         Directory keys;
         Route route;
+        std::array<std::vector<std::uint32_t>,7> tasks;
     };
-    void split_left(std::array<Slice,2>& slices) const {
+    std::vector<Slice> left_,right_,pairs_,shared_;
+    // Index local work once, preserving the traversal (and FP64 reduction)
+    // order within each slice. The key is always the intermediate tile.
+    void index_slices(Slot slot,std::vector<Slice>& parts,std::initializer_list<Stage> stages_in_slice) {
+        if (parts.empty()) return;
+        std::map<Key,Slice*> lookup;
+        for (auto& part:parts) for (const auto& [k,r]:part.keys) lookup.emplace(k,&part);
+        // Both endpoints use the same global intermediate key. Keep
+        // each peer's ordering even when its slice spans disjoint rows.
+        auto select=[&](const PeerKeys& peers,PeerKeys Route::* side) {
+            for (const auto& [peer,keys]:peers) for (const auto& k:keys)
+                (lookup.at(k)->route.*side)[peer].insert(k);
+        };
+        select(routes_[slot].send,&Route::send);
+        select(routes_[slot].recv,&Route::recv);
+        for (auto s:stages_in_slice) {
+            auto idx=static_cast<std::size_t>(s);
+            const auto& terms=work_[idx];
+            for (std::size_t i=0;i<terms.size();++i) {
+                const auto& t=terms[i];
+                auto* part=lookup.at(output_slot(s)==Sigma ? t.input[0] : t.out);
+                part->tasks[idx].push_back(static_cast<std::uint32_t>(i));
+            }
+        }
+    }
+    // One tile lives either on its owner or in its receiver's halo. Bound
+    // their combined size per sign using the globally ordered directory,
+    // so every rank enters the same exchanges (including empty local slices).
+    // Keep a single oversized tile indivisible.
+    std::vector<Slice> split_large(Slot slot,bool two_signs) const {
+        constexpr std::size_t budget=std::size_t(2)<<30;
+        const auto words=budget/sizeof(T)/(two_signs ? 2 : 1);
+        const auto& keys=owners_[slot];
+        auto size=[&](const Key& k) { return std::size_t(count(shape(field(slot),k,ao_,aux_))); };
+        std::size_t remaining=words;
+        bool split=false;
+        for (const auto& [k,r]:keys) {
+            const auto n=size(k);
+            if (n>remaining) { split=true; break; }
+            remaining-=n;
+        }
+        if (!split || keys.size()<2) return {};
+        std::vector<Key> order;
+        order.reserve(keys.size());
+        for (const auto& [k,r]:keys) order.push_back(k);
+        // The 3D placement groups atom-pair rows on a few ranks. Cut
+        // across translations first so those rows advance together at
+        // each collective. Retain deterministic key order inside a slice.
+        if (ranks_>1) std::sort(order.begin(),order.end(),[](const Key& a,const Key& b) {
+            if (cell(a)!=cell(b)) return cell(a)<cell(b);
+            return a<b;
+        });
+        std::vector<Slice> slices;
+        remaining=0;
+        for (const auto& k:order) {
+            const auto n=size(k);
+            if (slices.empty() || n>remaining) {
+                slices.emplace_back();
+                remaining=words;
+            }
+            slices.back().keys.emplace(k,keys.at(k));
+            remaining-=std::min(remaining,n);
+        }
+        return slices;
+    }
+    void split_left(std::vector<Slice>& slices) const {
         std::vector<std::array<std::size_t,2>> load(ranks_);
         for (const auto& [k,r]:owners_[Left]) {
             const auto i=load[r][0]<=load[r][1] ? 0 : 1;
             slices[i].keys.emplace(k,r);
             load[r][i]+=count(shape(X,k,ao_,aux_));
         }
-        const auto& route=routes_[Left];
-        auto split=[&](const PeerKeys& peers,PeerKeys Route::* side) {
-            for (const auto& [peer,keys]:peers) for (const auto& k:keys) {
-                auto& slice=slices[slices[0].keys.count(k) ? 0 : 1];
-                (slice.route.*side)[peer].insert(k);
-            }
-        };
-        split(route.send,&Route::send);
-        split(route.recv,&Route::recv);
     }
     template<class Emit>
     void local_terms(Stage s,const Slice* slice,Emit emit) const {
         const auto index=static_cast<std::size_t>(s);
         auto take=[&](const Term& t) {
-            if (!slice || slice->keys.count(s==Stage::LeftCG ? t.out : t.input[0])) emit(t);
+            if (!slice || slice->keys.count(output_slot(s)==Sigma ? t.input[0] : t.out)) emit(t);
         };
         if (streaming_[index]) {
             const auto& assigned=destination(s);
@@ -463,7 +561,9 @@ private:
                 auto it=assigned.find(t.out);
                 if (it!=assigned.end() && it->second==rank_) take(t);
             });
-        } else for (const auto& t:work_[index]) take(t);
+        } else if (slice) {
+            for (auto i:slice->tasks[index]) emit(work_[index][i]);
+        } else for (const auto& t:work_[index]) emit(t);
     }
     std::unique_ptr<Arena> remote_output() {
         auto remote=arena();
@@ -600,6 +700,7 @@ public:
         verdict.agree();
     }
 
+    ResidentGWProfile& profile() { return engine_.profile; }
     bool matches(const Stores& stores,bool paired) const {
         return planned_ && paired_plan_==paired && owners_[Coeff]==stores[C]->owner &&
                owners_[Screened]==stores[W]->owner && owners_[Green]==stores[G]->owner;
@@ -630,9 +731,10 @@ public:
                 for (const auto& [k,r]:close22_)
                     routes_[Sigma].add(k,r,owners_[Sigma].at(k),rank_);
             }
-            // Cache small topologies. For larger stages regenerate local work by
-            // visiting the sparse directories, retaining at most one numerical panel.
-            constexpr std::size_t max_cached_stage_terms=65536;
+            left_.clear(); right_.clear(); pairs_.clear(); shared_.clear();
+            // Keep at most 2^20 terms (80 MiB) per stage, plus 32-bit
+            // slice indices. Larger stages retain the streaming fallback.
+            constexpr std::size_t max_cached_stage_terms=1u<<20;
             for (auto s:stages) {
                 const auto ops=operands(s);
                 const auto& dest=destination(s);
@@ -650,6 +752,20 @@ public:
                     } else work_[index].push_back(t);
                 });
             }
+            left_=split_large(Left,false);
+            right_=split_large(Right,false);
+            pairs_=split_large(Pair,paired);
+            index_slices(Left,left_,{Stage::LeftCG,Stage::Close22,Stage::Close21});
+            index_slices(Right,right_,{Stage::RightCG,Stage::Close12});
+            index_slices(Pair,pairs_,{Stage::Pair11,Stage::Close11});
+            if (paired) {
+                shared_=split_large(Left,true);
+                if (shared_.empty()) {
+                    shared_.resize(2);
+                    split_left(shared_);
+                }
+                index_slices(Left,shared_,{Stage::LeftCG,Stage::Close22});
+            }
         });
         verdict.agree();
         planned_=true;
@@ -658,7 +774,17 @@ public:
     // cached plan and inputs, so the next call rebuilds them consistently.
     std::unique_ptr<Arena> run(const Inputs& inputs,Verdict& verdict,
                                const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr) {
+        // Count only the existing agreements between stages. Exchanges
+        // and planning include their own synchronization in their timers.
+        auto agree=[&] {
+            GWInterval timer{profile().agreement};
+            verdict.agree();
+        };
         try {
+            for (const auto& work:work_) profile().cached+=work.size();
+            profile().streamed=std::count(streaming_.begin(),streaming_.end(),true);
+            profile().green=owners_[Green].size();
+            profile().slices=left_.size()+right_.size()+pairs_.size()+shared_.size();
             for (auto s:{Coeff,Screened,Green}) load_halo(s,*inputs[s],verdict);
             ddla::vector<T> scratch(engine_.queue());
             verdict.run([&]{
@@ -668,13 +794,14 @@ public:
                     for (const auto& [k,b]:a->blocks) mx=std::max(mx,std::size_t(b.size));
                 scratch.resize(mx);
             });
-            verdict.agree();
+            agree();
             std::unique_ptr<Arena> intermediate,halo,other_sigma,other_h,other_g_halo;
-            auto stage=[&](Stage s,bool second=false,const Slice* slice=nullptr) {
+            auto stage=[&](Stage s,bool second=false,const Slice* slice=nullptr,bool last=true) {
                 auto dest=output_slot(s);
                 const bool moved=s==Stage::Close22 && !close22_.empty();
                 std::unique_ptr<Arena> remote;
                 verdict.run([&] {
+                    GWInterval stage_timer{profile().stages[static_cast<std::size_t>(s)]};
                     const int layout=s==Stage::Close22 ? 1 :
                                      (s==Stage::Close21 || s==Stage::Close12) ? 2 : 0;
                     arrange(*inputs[Coeff],layout,scratch);
@@ -682,7 +809,7 @@ public:
                     if (dest!=Sigma) {
                         halo.reset(); intermediate.reset();
                         intermediate=zero_output(dest,slice ? &slice->keys : nullptr);
-                        if (partner && s==Stage::Pair11) other_h=zero_output(Pair);
+                        if (partner && s==Stage::Pair11) other_h=zero_output(Pair,slice ? &slice->keys : nullptr);
                     }
                     Arena& output=dest==Sigma ? *sigma_ : *intermediate;
                     if (moved) remote=remote_output();
@@ -702,11 +829,17 @@ public:
                         return owners_[slot].at(k)==rank_ ? intermediate->view(k) : halo->view(k);
                     };
 #if GDLA_HAS_CHI0_KERNELS
-                    if (packed_cg<T>(engine_.queue(),s,owners_[Coeff],owners_[Green],
-                                                 output.blocks,output.values.data(),ao_,aux_,period_,limit_,input,target,
-                                                 stars,restored))
-                        return;
+                    if (s==Stage::LeftCG || s==Stage::RightCG) {
+                        const double start=MPI_Wtime();
+                        if (packed_cg<T>(engine_.queue(),s,owners_[Coeff],owners_[Green],
+                                         output.blocks,output.values.data(),ao_,aux_,period_,limit_,input,target,
+                                         profile().padded ? no_stars_ : stars,restored)) {
+                            profile().packed_cg+=MPI_Wtime()-start;
+                            return;
+                        }
+                    }
 #endif
+                    GWInterval local{profile().local_work};
                     const auto index=static_cast<std::size_t>(s);
                     if (s==Stage::Pair11) {
                         const auto capacity=std::min<std::size_t>(limit_,128);
@@ -776,54 +909,79 @@ public:
                     }
                 });
                 if (moved) {
-                    verdict.agree();
-                    return_close22(*remote,*sigma_,verdict,partner!=nullptr);
+                    agree();
+                    // A moved tile may already contain contributions from earlier slices.
+                    return_close22(*remote,*sigma_,verdict,partner!=nullptr || slice!=nullptr);
                 }
                 if (dest!=Sigma) {
                     verdict.run([&] {
                         // The reduction panel is dead before the next halo is allocated.
                         engine_.release_work();
-                        if (s==Stage::Pair11) {
+                        if (s==Stage::Pair11 && last) {
                             // Close11 uses H and C only. All ranks reload W on the next sign.
                             halos_[Screened].reset();
                             sources_[Screened]=nullptr;
                         }
                     });
-                    verdict.agree();
+                    agree();
                     halo=exchange(dest,*intermediate,verdict,slice ? &slice->route : nullptr);
                 }
             };
-            if (!partner) {
-                for (auto s:stages) {
-                    if (s==Stage::Pair11) break;
-                    stage(s);
+            auto slices=[&](const std::vector<Slice>& parts,auto process) {
+                if (parts.empty()) {
+                    process(nullptr,true);
+                    return;
                 }
+                for (const auto& part:parts) {
+                    process(&part,&part==&parts.back());
+                    verdict.run([&] {
+                        engine_.release_work();
+                        intermediate.reset();
+                        halo.reset();
+                    });
+                    agree();
+                }
+            };
+            auto single_sign=[&](bool second) {
+                slices(left_,[&](const Slice* slice,bool) {
+                    stage(Stage::LeftCG,second,slice);
+                    if (!partner || !inputs[Coeff]->direct.empty()) stage(Stage::Close22,second,slice);
+                    stage(Stage::Close21,second,slice);
+                });
+                slices(right_,[&](const Slice* slice,bool) {
+                    stage(Stage::RightCG,second,slice);
+                    stage(Stage::Close12,second,slice);
+                });
+            };
+            if (!partner) {
+                single_sign(false);
             } else {
-                std::array<Slice,2> slices;
                 std::unique_ptr<Arena> remote,other_remote;
                 verdict.run([&] {
                     other_sigma=zero_output(Sigma);
-                    split_left(slices);
                     if (!close22_.empty()) {
                         remote=remote_output();
                         other_remote=remote_output();
                     }
                 });
-                verdict.agree();
+                agree();
                 other_g_halo=exchange(Green,*partner,verdict);
-                for (const auto& slice:slices) {
+                auto shared_slice=[&](const Slice& slice) {
                     // Keep only matching slices of X and their halos live.
                     stage(Stage::LeftCG,false,&slice);
                     auto x=std::move(intermediate),xh=std::move(halo);
                     stage(Stage::LeftCG,true,&slice);
                     verdict.run([&] {
+                        GWInterval stage_timer{profile().stages[static_cast<std::size_t>(Stage::Close22)]};
+                        GWInterval local{profile().local_work};
                         shared_close22(inputs,slice,*x,*xh,*intermediate,*halo,*other_sigma,
                                        remote.get(),other_remote.get(),scratch);
                         intermediate.reset();
                         halo.reset();
                     });
-                    verdict.agree();
-                }
+                    agree();
+                };
+                for (const auto& slice:shared_) shared_slice(slice);
                 if (!close22_.empty()) {
                     return_close22(*remote,*sigma_,verdict);
                     return_close22(*other_remote,*other_sigma,verdict);
@@ -833,11 +991,7 @@ public:
                 // X costs less memory than retaining both unsliced fields.
                 for (bool second:{false,true}) {
                     if (second) sigma_.swap(other_sigma);
-                    stage(Stage::LeftCG,second);
-                    if (!inputs[Coeff]->direct.empty()) stage(Stage::Close22,second);
-                    stage(Stage::Close21,second);
-                    stage(Stage::RightCG,second);
-                    stage(Stage::Close12,second);
+                    single_sign(second);
                     if (second) sigma_.swap(other_sigma);
                     verdict.run([&] {
                         intermediate.reset();
@@ -846,23 +1000,25 @@ public:
                     });
                 }
             }
-            stage(Stage::Pair11);
-            stage(Stage::Close11);
-            if (partner) {
-                // Exchange one H at a time, with the same plan on both signs.
-                verdict.run([&] {
-                    engine_.release_work();
-                    halo.reset();
-                    intermediate=std::move(other_h);
-                });
-                verdict.agree();
-                halo=exchange(Pair,*intermediate,verdict);
-                sigma_.swap(other_sigma);
-                stage(Stage::Close11);
-                sigma_.swap(other_sigma);
-            }
+            slices(pairs_,[&](const Slice* slice,bool last) {
+                stage(Stage::Pair11,false,slice,last);
+                stage(Stage::Close11,false,slice);
+                if (partner) {
+                    // Exchange only the matching H slice of the second sign.
+                    verdict.run([&] {
+                        engine_.release_work();
+                        halo.reset();
+                        intermediate=std::move(other_h);
+                    });
+                    agree();
+                    halo=exchange(Pair,*intermediate,verdict,slice ? &slice->route : nullptr);
+                    sigma_.swap(other_sigma);
+                    stage(Stage::Close11,false,slice);
+                    sigma_.swap(other_sigma);
+                }
+            });
             verdict.run([&]{ gpu::sync(engine_.queue()); });
-            verdict.agree();
+            agree();
             return other_sigma;
         } catch (...) {
             planned_=false;

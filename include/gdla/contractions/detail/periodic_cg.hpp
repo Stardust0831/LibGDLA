@@ -18,15 +18,17 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
     if (blocks.empty()) return true;
     if (limit<256 || blocks.size()<16) return false;
 
-    // With complete G each owned output needs every C neighbour of its
-    // left atom. Sparse inputs keep the original term/halo traversal.
-    std::size_t remaining=gs.size();
+    // Use the same panel product for a moderately screened G. Fill holes
+    // with a device zero tile, never with the original unscreened data.
+    // Below half coverage the sparse term traversal avoids too much work.
+    std::size_t full=1;
     for (std::size_t dim:{ao.size(),ao.size(),std::size_t(period[0]),
                           std::size_t(period[1]),std::size_t(period[2])}) {
-        if (!dim || remaining%dim) return false;
-        remaining/=dim;
+        if (!dim || full>std::numeric_limits<std::size_t>::max()/dim) return false;
+        full*=dim;
     }
-    if (remaining!=1) return false;
+    if (gs.size()<full-full/2) return false;
+    const bool sparse=gs.size()!=full;
 
     // Bound the two tall panels separately. The small G panel is at most
     // 512 by 512. At most 16 neighbours times 16 outputs per product.
@@ -44,6 +46,11 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
     std::vector<ChiCopy> copies;
     const auto batch=std::min<std::size_t>(16,width/max_ao);
     a.resize(rows*width); b.resize(width*width); x.resize(rows*width);
+    ddla::vector<T> zero(queue);
+    if (sparse) {
+        zero.resize(std::max(rows,max_ao)*max_ao);
+        ddla::DDLA_CHECK(ddla::ddlaMemset(queue,zero.data(),0,gpu::bytes<T>(zero.size())));
+    }
     device.resize(batch*(batch+1));
     copies.reserve(device.size());
     auto pack=[&](const T* from,T* to,int m,int n,std::size_t ld,std::size_t stride,bool trans=false) {
@@ -62,7 +69,7 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
     direct.reserve(blocks.size());
     for (const auto& [k,dst]:blocks) {
         if constexpr (std::is_same_v<T,double>) {
-            if (const auto* source=stars.source(k)) {
+            if (const auto* source=sparse ? nullptr : stars.source(k)) {
                 const auto src=blocks.find(*source);
                 if (src!=blocks.end() && src->second.offset<=std::size_t(INT_MAX-src->second.size)
                                       && dst.offset<=std::size_t(INT_MAX-dst.size)) {
@@ -94,14 +101,18 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
             for (auto c=begin;c!=end;++c) {
                 const auto& ck=c->first;
                 const int l=ck[1],nl=int(ao.at(l));
-                pack(input(C,ck).ptr,a.data()+row,m,nl,nl,k);
+                bool needed=false;
                 int col=0;
                 for (auto out=first;out!=last;++out,col+=nj) {
                     const auto r=cell(*out);
                     const auto g=right ? key(j,l,displacement(cell(ck),{},r,period))
                                        : key(l,j,displacement(r,{},cell(ck),period));
-                    pack(input(G,g).ptr,b.data()+row*n+col,nl,nj,right?nl:nj,n,right);
+                    const bool have=!sparse || gs.count(g);
+                    needed=needed || have;
+                    pack(have ? input(G,g).ptr : zero.data(),b.data()+row*n+col,nl,nj,right?nl:nj,n,right);
                 }
+                // The halo plan need not have routed C if every G is absent.
+                pack(needed ? input(C,ck).ptr : zero.data(),a.data()+row,m,nl,nl,k);
                 row+=nl;
             }
             launch();
