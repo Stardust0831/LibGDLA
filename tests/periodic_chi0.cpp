@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <tuple>
 
 namespace {
 using namespace gdla::contractions;
@@ -646,8 +647,9 @@ private:
 // arena (review of #23), on the first two ranks. With on-site C only, right
 // atom 0 has 6 left atoms, 1 has 10 and 2 has 4, at four translations: atom
 // order gives the ranks 32 and 48 blocks. On the GPU, with an arena of 44
-// blocks the outputs are cut to 40 each and match LibRI; with 36 no plan fits,
-// both ranks throw and keep the previous chi0. The CPU has no such cap.
+// blocks the outputs are cut to 40 each and match LibRI. Adding 9 blocks
+// exceeds the combined capacity by one. Exactly one rank must overflow,
+// and the other must receive the collective error. The CPU has no such cap.
 // With unequal blocks, atom order fits exactly (192 bytes each), but the
 // slightly cheaper cost-based plan needs 224 and 160 bytes.
 void verify_device_cap(int rank,bool gpu,bool unequal) {
@@ -667,7 +669,7 @@ void verify_device_cap(int rank,bool gpu,bool unequal) {
         aux={{0,4},{1,4},{2,4},{3,4},{4,3},{5,3},{6,4},{7,2}};
     }
     const Cell period{4,1,1};
-    auto tiles=[&](int f,bool all) {
+    auto tiles=[&](int f,bool all,bool grow=false) {
         Input<T> out;
         int id=0;
         for (auto [a,p]:ao) for (auto [b,q]:ao) for (int x=-2;x<2;++x,++id) {
@@ -676,7 +678,8 @@ void verify_device_cap(int rank,bool gpu,bool unequal) {
             } else if (unequal) {
                 constexpr int partner[]{0,2,1,3};
                 if (x || a<4 || b!=partner[a-4]) continue;
-            } else if (!((b==0 && a<6) || b==1 || (b==2 && a<4))) continue;
+            } else if (!((b==0 && a<6) || b==1 || (b==2 && a<4) ||
+                         (grow && b==3 && (a<2 || (a==2 && x==0))))) continue;
             if (!all && id%2!=rank) continue;
             RI::Shape_Vector shape{p,q};
             if (f==0) shape={aux.at(a),p,q};
@@ -698,42 +701,89 @@ void verify_device_cap(int rank,bool gpu,bool unequal) {
         ref=std::move(original.chi0s);
     }
     const long long limit=unequal ? 192 : 44*128;
-    const long long too_small=unequal ? 184 : 36*128;
     PeriodicPolarizability<T> solver(ao,aux);
     long long arena=0;
-    int caught=0,kept=1;
-    auto run=[&](long long bytes) {
+    int bad=0,errors[2]={},kept=0,retried=0;
+    if (pair!=MPI_COMM_NULL) {
         char value[64];
-        std::snprintf(value,sizeof value,"%.17g",double(bytes)/(1024.0*1024.0));
+        std::snprintf(value,sizeof value,"%.17g",double(limit)/(1024.0*1024.0));
         std::optional<EnvValue> budget;
         if (gpu) budget.emplace("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB",value);
         configure(solver,gpu,Layout::automatic,Symmetry::off);
         solver.set_parallel(pair,positions,lattice,period);
         solver.set_Cs(tiles(0,false),.15,"c");
-        solver.set_Gs_pos(tiles(1,false),.15,"w");
-        solver.set_Gs_neg(tiles(2,false),.15,"g");
+        auto set_g=[&](bool grow) {
+            solver.set_Gs_pos(tiles(1,false,grow),.15,"w");
+            solver.set_Gs_neg(tiles(2,false,grow),.15,"g");
+        };
+        set_g(false);
         solver.cal_chi0s({"c","w","g"});
-    };
-    if (pair!=MPI_COMM_NULL) {
-        run(limit);
         arena=periodic_detail::ChiMemoryLedger::instance().peak(periodic_detail::ChiBuffer::DeviceOut);
-        if (gpu) {
-            const auto previous=values(solver.chi0s);
-            try { run(too_small); }
-            catch (const std::exception&) { caught=1; }
-            kept=values(solver.chi0s)==previous;
+        if (gpu && arena!=(unequal ? 192 : 40*128)) bad=1;
+        if (gpu && !unequal) {
+            // RI tensor copies share storage. Save independent values and shapes.
+            auto snapshot=[&] {
+                using Block=std::tuple<std::size_t,std::size_t,std::vector<T>>;
+                std::map<periodic_detail::Key,Block> blocks;
+                for (const auto& [a,row]:solver.chi0s) for (const auto& [bc,t]:row) {
+                    if (t.shape.size()!=2) { bad=1; continue; }
+                    blocks.emplace(periodic_detail::key(a,bc.first,bc.second),
+                                   Block{t.shape[0],t.shape[1],std::vector<T>(t.ptr(),t.ptr()+t.shape.get_shape_all())});
+                }
+                if (blocks.empty()) bad=1;
+                const auto& d=solver.last_dispatch();
+                return std::make_tuple(std::move(blocks),d.translation_grid,d.shared_x,
+                                       d.transpose_symmetry,d.conjugate,d.mirrored);
+            };
+            const auto previous=snapshot();
+            set_g(true);
+            try { solver.cal_chi0s({"c","w","g"}); }
+            catch (const std::runtime_error& e) {
+                const std::string message=e.what();
+                if (message=="Periodic chi0 GPU output exceeds device budget") ++errors[0];
+                else if (message=="Periodic contraction failed on another MPI rank") ++errors[1];
+                else throw;
+            }
+            MPI_Allreduce(MPI_IN_PLACE,errors,2,MPI_INT,MPI_SUM,pair);
+            kept=snapshot()==previous;
+            set_g(false);
+            solver.cal_chi0s({"c","w","g"});
+            retried=snapshot()==previous;
+            if (errors[0]!=1 || errors[1]!=1 || !kept || !retried) bad=1;
         }
     }
-    int bad=0;
     const double error=reference_error<T>(rank,period,solver.chi0s,ref,bad);
-    if (gpu && pair!=MPI_COMM_NULL && (arena!=(unequal ? 192 : 40*128) || !caught || !kept)) bad=1;
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&arena,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
     if (pair!=MPI_COMM_NULL) MPI_Comm_free(&pair);
     ao=ao0; aux=aux0; positions=positions0;
     if (!rank) std::cout<<"Device cap gpu="<<gpu<<" arena_bytes max="<<arena<<" cap="<<limit
-                        <<" caught="<<caught<<" kept="<<kept<<" max_abs="<<error<<" bad="<<bad<<std::endl;
+                        <<" budget_errors="<<errors[0]<<" peer_errors="<<errors[1]
+                        <<" kept="<<kept<<" retried="<<retried<<" max_abs="<<error<<" bad="<<bad<<std::endl;
     if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
+// Neither I nor J has centered C. The direct term still needs X_A,J.
+// The crossed term instead uses X_A,B and G_A,J. Test both sign orders.
+void check_output_keys(int rank) {
+    using namespace periodic_detail;
+    const Cell period{4,1,1};
+    constexpr int a=0,b=1,i=2,j=3;
+    const std::map<int,std::vector<Key>> cs{{a,{key(a,i,{1,0,0})}},{b,{key(b,j,{-1,0,0})}}};
+    const std::set<Key> expected{key(a,b,{-2,0,0})};
+    int bad=0;
+    for (bool direct:{true,false}) {
+        const Directory inner{{key(i,direct ? j : b,{direct ? 0 : 1,0,0}),0}};
+        const Directory outer{{key(a,direct ? b : j,{direct ? -2 : 1,0,0}),1}};
+        if (chi_output_keys(cs,inner,outer,period)!=expected ||
+            chi_output_keys(cs,outer,inner,period)!=expected ||
+            !chi_output_keys(cs,inner,inner,period).empty()) bad=1;
+    }
+    Directory disjoint;
+    for (int k=4;k<128;++k) disjoint.emplace(key(i,k,{}),0);
+    if (!chi_output_keys(cs,disjoint,disjoint,period).empty()) bad=1;
+    if (!rank) std::cout<<"Symbolic chi0 support bad="<<bad<<std::endl;
+    if (bad) MPI_Abort(MPI_COMM_WORLD,2);
 }
 
 // chi_x_panels cuts X into rounds of at most the budget and splits a
@@ -1088,6 +1138,7 @@ int main(int argc,char** argv) {
     rejects(rank,gpu,symmetry_env);
     rejects(rank,gpu,layout_env);
     rejects_budgets(rank,ranks,gpu);
+    check_output_keys(rank);
     check_rounds(rank);
     check_owners(rank);
     if (!x_transport) rejects_gpu_shared_x(rank);

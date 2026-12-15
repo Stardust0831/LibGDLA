@@ -13,6 +13,64 @@
 #include <type_traits>
 
 namespace gdla::contractions {
+namespace periodic_detail {
+// Exact structural support before distributing outputs. X_A,K can close a
+// crossed term at B=K or a direct term at any B with C_B,K, even when K
+// has no C of its own. Both terms require an opposite-sign G row at A.
+inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_atom,
+                                     const Directory& pos,const Directory& neg,const Cell& period) {
+    std::set<int> partners;
+    for (const auto& [a,cs]:c_by_atom) {
+        partners.insert(a);
+        for (const auto& ck:cs) partners.insert(ck[1]);
+    }
+    std::set<Key> outputs;
+    auto close=[&](const Directory& inner,const Directory& outer) {
+        std::map<int,std::vector<const Key*>> from;
+        for (const auto& [g,owner]:inner)
+            if (partners.count(g[1])) from[g[0]].push_back(&g);
+        if (from.empty()) return;
+        for (const auto& entry:c_by_atom) {
+            const int a=entry.first;
+            constexpr int lo=std::numeric_limits<int>::min();
+            auto row=outer.lower_bound(Key{a,lo,lo,lo,lo});
+            if (row==outer.end() || row->first[0]!=a) continue;
+            // Keep only one row of X_A,K(T+V) = C_A,I(T) G_I,K(V).
+            std::set<Key> xs;
+            for (const auto& ck:entry.second)
+                if (const auto it=from.find(ck[1]); it!=from.end())
+                    for (const Key* g:it->second)
+                        xs.insert(key(a,(*g)[1],displacement(cell(ck),cell(*g),{},period)));
+            if (xs.empty()) continue;
+            // Crossed: X_A,B(R) with C_B,I(T) and G_A,I(T+R).
+            for (const auto& k:xs) {
+                const auto c=c_by_atom.find(k[1]);
+                if (c!=c_by_atom.end() && std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
+                        return outer.count(key(a,ck[1],displacement(cell(ck),cell(k),{},period)))>0;
+                    }))
+                    outputs.insert(k);
+            }
+            // Direct: G_A,B(R) with C_B,J(T) and X_A,J(R+T).
+            for (;row!=outer.end() && row->first[0]==a;++row) {
+                const auto& k=row->first;
+                const auto c=c_by_atom.find(k[1]);
+                if (c!=c_by_atom.end() && !outputs.count(k) &&
+                    std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
+                        return xs.count(key(a,ck[1],displacement(cell(k),cell(ck),{},period)))>0;
+                    }))
+                    outputs.insert(k);
+            }
+        }
+    };
+    close(pos,neg);
+    // Only support matters here, regardless of values and MPI owners.
+    if (pos.size()!=neg.size() || !std::equal(pos.begin(),pos.end(),neg.begin(),
+            [](const auto& x,const auto& y){return x.first==y.first;}))
+        close(neg,pos);
+    return outputs;
+}
+} // namespace periodic_detail
+
 template<class T=double> class PeriodicPolarizability {
     using Tiles=periodic_detail::ChiTiles<T>;
     using Sites=std::map<int,periodic_detail::ChiSite<T>>;
@@ -258,45 +316,7 @@ public:
                 std::map<int,double> width;
                 for (const auto& [a,ckeys]:c_by_atom)
                     for (const auto& ck:ckeys) width[a]+=double(ao_.at(ck[1]));
-                // The outputs that get a term, as chi_close and the device
-                // closures add them, with X of one sign and G of the other:
-                // crossed, X_A,B(R) Y_B,A(-R)^T, where Y_B,A(-R) needs some
-                // C_B,I(T) with G_A,I(T+R); direct, G_A,B(R) with X_A,J(R+T')
-                // of some neighbour C_B,J(T') of B. Every output then holds
-                // useful work, so the owners balance what the ranks return and
-                // the device arena holds no empty block.
-                const std::array<const Directory*,2> signs{&pos_store.owner,&neg_store.owner};
-                // X_A,K(T+V) = C_A,I(T) G_I,K(V) of each sign.
-                std::array<std::set<Key>,2> x_keys;
-                for (int s:{0,1}) {
-                    std::map<int,std::vector<Key>> from;
-                    for (const auto& [g,owner]:*signs[s]) from[g[0]].push_back(g);
-                    for (const auto& [a,ckeys]:c_by_atom)
-                        for (const auto& ck:ckeys)
-                            if (const auto it=from.find(ck[1]); it!=from.end())
-                                for (const auto& g:it->second)
-                                    x_keys[s].insert(key(a,g[1],displacement(cell(ck),cell(g),{},period_)));
-                }
-                std::set<Key> outputs;
-                for (int s:{0,1}) {
-                    const auto& xs=x_keys[s];
-                    const auto& gs=*signs[1-s];
-                    for (const auto& k:xs) {
-                        const auto c=c_by_atom.find(k[1]);
-                        if (c!=c_by_atom.end() && std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
-                                return gs.count(key(k[0],ck[1],displacement(cell(ck),cell(k),{},period_)))>0;
-                            }))
-                            outputs.insert(k);
-                    }
-                    for (const auto& [k,owner]:gs) {
-                        const auto c=c_by_atom.find(k[1]);
-                        if (c!=c_by_atom.end() && c_by_atom.count(k[0]) && !outputs.count(k) &&
-                            std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
-                                return xs.count(key(k[0],ck[1],displacement(cell(k),cell(ck),{},period_)))>0;
-                            }))
-                            outputs.insert(k);
-                    }
-                }
+                auto outputs=chi_output_keys(c_by_atom,pos_store.owner,neg_store.owner,period_);
                 std::map<Key,int> owners;
                 // Only the contracted block of each mirror pair gets an owner.
                 if (route.transpose_symmetry) outputs=mirror_pairs(outputs,mirrors);
