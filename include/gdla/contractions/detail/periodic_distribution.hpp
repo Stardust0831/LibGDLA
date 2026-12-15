@@ -15,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -246,17 +247,29 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
 //    cost, the costliest first to the least loaded rank, lowers the largest
 //    rank's estimated cost, as when atoms with fewer neighbours (at a surface
 //    or a vacancy) fall on one rank. Atoms of equal cost (dense supercells)
-//    always keep atom order.
+//    always keep atom order. Feasibility under the cap and the balance
+//    limit takes precedence over a reduction in estimated cost.
 //  - The atoms left over when a species does not divide by N are cut, per A,
 //    into one contiguous range per rank of equal estimated cost, in an order
 //    that interleaves the species.
-// Sparse support can still leave a rank far more cost or output bytes than the
-// mean, for example when most pairs share one right atom. If a rank gets more
-// than max_imbalance times the mean and dealing every output round-robin in key
-// order, as the plain translation grid does, balances better, that is used.
-template<class Cost, class Bytes>
+// This plan is kept when no rank gets more output bytes than cap (the device
+// arena) and none more than max_imbalance times the mean estimated cost or
+// output bytes. Sparse support can break that, for example when most pairs
+// share one right atom, one right atom has far more neighbours than the rest,
+// or right atoms of one species are too few to deal. The whole runs are then
+// cut again: the outputs of each right atom, in the order that interleaves
+// the species, are laid end to end and cut into one contiguous range per rank
+// of equal estimated cost, of equal output bytes, or of equal sum of the two
+// shares. A right atom then spans one rank, or two, unless it alone exceeds a
+// rank's share. Of these cuts, the first plan, and every output dealt
+// round-robin in key order (as on the plain translation grid), the planner
+// takes one within cap, then one within max_imbalance, then the one whose
+// largest rank holds the fewest packed C bytes of its right atoms (held(b)
+// for atom b), then the best balanced.
+template<class Cost, class Bytes, class Held>
 Directory translation_owners(const std::set<Key>& outputs, int ranks, const Basis& aux, const Basis& ao,
-                             Cost cost, Bytes bytes, double max_imbalance = 1.25) {
+                             Cost cost, Bytes bytes, Held held,
+                             double cap = std::numeric_limits<double>::infinity(), double max_imbalance = 1.25) {
     constexpr std::size_t long_run = 8;
     const auto n = std::size_t(ranks);
     struct Run { std::set<Key>::const_iterator begin, end; std::size_t n = 0; double cost = 0; bool dealt = false; };
@@ -369,25 +382,118 @@ Directory translation_owners(const std::set<Key>& outputs, int ranks, const Basi
         auto worst = [&](const std::vector<double>& v, double total) {
             return total > 0 ? *std::max_element(v.begin(), v.end())*double(ranks)/total : 1.;
         };
-        return std::make_pair(worst(load, total_load), worst(size, total_size));
+        return std::make_tuple(worst(load, total_load), worst(size, total_size),
+                               *std::max_element(size.begin(), size.end()));
+    };
+    // Once a species plan is discarded the later cuts cannot recover it.
+    // Prefer a feasible plan even if the other one saves a little work.
+    auto priority = [&](const Directory& plan) {
+        const auto [load, size, most] = imbalance(plan);
+        return std::make_tuple(most > cap, std::max(load, size) > max_imbalance, load);
     };
     const auto in_order = deal(false);
     Directory owners = build(in_order);
-    if (ranks > 1) {
-        if (const auto by_cost = deal(true); by_cost != in_order) {
-            Directory costed = build(by_cost);
-            if (imbalance(costed).first < imbalance(owners).first) owners = std::move(costed);
-        }
-        const auto [load, size] = imbalance(owners);
-        const double mine = std::max({1., load, size});
-        if (mine > max_imbalance) {
-            Directory dealt_all;
-            std::size_t index = 0;
-            for (const auto& k : outputs) dealt_all.emplace_hint(dealt_all.end(), k, int(index++%n));
-            const auto [l, s] = imbalance(dealt_all);
-            if (std::max({1., l, s}) < mine) return dealt_all;
+    if (ranks == 1) return owners;
+    auto first = priority(owners);
+    if (const auto by_cost = deal(true); by_cost != in_order) {
+        Directory costed = build(by_cost);
+        if (const auto candidate = priority(costed); candidate < first) {
+            owners = std::move(costed);
+            first = candidate;
         }
     }
+    if (!std::get<0>(first) && !std::get<1>(first)) return owners;
+    // Over cap, over max_imbalance, the largest packed C of right atoms on a
+    // rank, and the worse imbalance: the smaller the better.
+    auto score = [&](const Directory& plan) {
+        const auto [load, size, most] = imbalance(plan);
+        const double worse = std::max({1., load, size});
+        std::vector<std::set<int>> right(n);
+        for (const auto& [k, r] : plan) right[std::size_t(r)].insert(k[1]);
+        double c = 0;
+        for (const auto& atoms : right) {
+            double mine = 0;
+            for (const int b : atoms) mine += held(b);
+            c = std::max(c, mine);
+        }
+        return std::make_tuple(most > cap, worse > max_imbalance, c, worse);
+    };
+    auto best = score(owners);
+    auto consider = [&](Directory plan) {
+        if (const auto mine = score(plan); mine < best) {
+            best = mine;
+            owners = std::move(plan);
+        }
+    };
+    // The outputs of the whole runs, right atom by right atom in the
+    // species-interleaved order.
+    std::vector<int> order(whole_b.begin(), whole_b.end());
+    std::sort(order.begin(), order.end(), [&](int x, int y) {
+        return std::make_pair(place.at(x), x) < std::make_pair(place.at(y), y);
+    });
+    std::map<int, std::vector<const Run*>> runs_of;
+    double whole_cost = 0, whole_bytes = 0;
+    for (const auto& runs : by_left)
+        for (const auto& run : runs)
+            if (!run.dealt) {
+                runs_of[(*run.begin)[1]].push_back(&run);
+                for (auto k = run.begin; k != run.end; ++k) {
+                    whole_cost += cost(*k);
+                    whole_bytes += double(bytes(*k));
+                }
+            }
+    std::vector<Key> line;
+    for (const int b : order)
+        for (const Run* run : runs_of.at(b))
+            for (auto k = run->begin; k != run->end; ++k) line.push_back(*k);
+    // The same outputs, those of the i-th of m atoms of a species spread evenly
+    // over [i/m, (i+1)/m) and all species laid over each other, so any range of
+    // them mixes the species in proportion. One species keeps the order above.
+    struct Mark { double at; int b; Key k; };
+    std::vector<Mark> marks;
+    marks.reserve(line.size());
+    for (const auto& [shape, atoms] : species)
+        for (std::size_t i = 0; i < atoms.size(); ++i) {
+            const auto& runs = runs_of.at(atoms[i]);
+            std::size_t m = 0, j = 0;
+            for (const Run* run : runs) m += run->n;
+            for (const Run* run : runs)
+                for (auto k = run->begin; k != run->end; ++k, ++j)
+                    marks.push_back({(double(i)+(double(j)+.5)/double(m))/double(atoms.size()), atoms[i], *k});
+        }
+    std::sort(marks.begin(), marks.end(), [](const Mark& x, const Mark& y) {
+        return std::tie(x.at, x.b, x.k) < std::tie(y.at, y.b, y.k);
+    });
+    std::vector<Key> mixed;
+    mixed.reserve(marks.size());
+    for (const auto& mark : marks) mixed.push_back(mark.k);
+    // Deals the long runs as before and cuts the whole runs, in the given
+    // order, into one range of equal weight per rank.
+    auto cut = [&](const std::vector<Key>& keys, auto weight) {
+        Directory plan;
+        std::size_t dealt = 0;
+        for (const auto& runs : by_left)
+            for (const auto& run : runs)
+                if (run.dealt)
+                    for (auto k = run.begin; k != run.end; ++k) plan.emplace(*k, int(dealt++%n));
+        double total = 0, done = 0;
+        for (const Key& k : keys) total += weight(k);
+        for (const Key& k : keys) {
+            const double w = weight(k);
+            plan.emplace(k, int(std::min(double(ranks-1), std::floor(double(ranks)*(done+w/2)/total))));
+            done += w;
+        }
+        return plan;
+    };
+    if (!line.empty()) {
+        consider(cut(line, [&](const Key& k) { return cost(k); }));
+        consider(cut(line, [&](const Key& k) { return double(bytes(k)); }));
+        consider(cut(mixed, [&](const Key& k) { return cost(k)/whole_cost + double(bytes(k))/whole_bytes; }));
+    }
+    Directory dealt_all;
+    std::size_t index = 0;
+    for (const auto& k : outputs) dealt_all.emplace_hint(dealt_all.end(), k, int(index++%n));
+    consider(std::move(dealt_all));
     return owners;
 }
 // Exchange keys only. Chunk broadcasts to avoid a global MPI int displacement limit.

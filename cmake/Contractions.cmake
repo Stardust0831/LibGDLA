@@ -102,7 +102,8 @@ if(BUILD_TESTING)
     add_executable(gdla_periodic_chi0_test tests/periodic_chi0.cpp)
     target_include_directories(gdla_periodic_chi0_test PRIVATE "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
     target_link_libraries(gdla_periodic_chi0_test PRIVATE gdla OpenMP::OpenMP_CXX)
-    foreach(np IN ITEMS 1 4)
+    # 6 and 8 ranks leave right atoms that no species dealing balances.
+    foreach(np IN ITEMS 1 4 6 8)
         add_test(NAME periodic_chi0_cpu_${np}
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_chi0_test> ${MPIEXEC_POSTFLAGS})

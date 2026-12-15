@@ -86,6 +86,11 @@ public:
         const double t=std::chrono::duration<double>(std::chrono::steady_clock::now()-start_).count();
         marks_[marks_used_++]={label,t,host_.load(),device_.load(),host_peak_.load(),device_peak_.load()};
     }
+    // Whether this call reports, so diagnostics may wait for queued work.
+    bool recording() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return recording_;
+    }
     void time(ChiPhase p,double seconds) {
         std::lock_guard<std::mutex> lock(mutex_);
         seconds_[int(p)]+=seconds;

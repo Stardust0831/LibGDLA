@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -132,8 +133,8 @@ Input<T> real_part(Input<T> input) {
 
 // Every per-call buffer is released when cal_chi0s returns. The last output
 // charge is the returned blocks, mirrors included, so the output peak covers
-// them. On the CPU without mirrors the peak is the candidate blocks, below
-// twice the returned ones in these fixtures, so a double charge shows.
+// them. On the CPU without mirrors the peak is the planned blocks, which all
+// get a term, so a double charge shows.
 template<class T>
 int ledger_bad(const Input<T>& chi0s,bool gpu,bool mirror) {
     using periodic_detail::ChiBuffer;
@@ -425,9 +426,11 @@ void verify_held_c(int rank,int ranks,bool gpu) {
 // of one species (N ranks), or every atom to atom 0 only (hub); C has uneven
 // neighbours. The right atoms of the outputs are then four atoms, which species
 // dealing over every atom with C gave all to rank 0, or one atom, whose
-// outputs must be dealt round-robin. Every rank must own at most 1.25 times
-// its share of the output blocks and bytes and match LibRI; on the GPU also of
-// the device output arena, and the outputs must fit a device budget of the
+// outputs must be cut over the ranks. Only the outputs between these atoms
+// get a term, and only they are planned: the planned output bytes of every
+// rank are its returned ones. Every rank must own at most 1.25 times its share
+// of the output blocks and bytes and match LibRI; on the GPU also of the
+// device output arena, and the outputs must fit a device budget of the
 // largest arena, which is below all outputs on one rank.
 template<class T>
 void verify_sparse_owners(int rank,int ranks,bool gpu,bool hub) {
@@ -483,6 +486,13 @@ void verify_sparse_owners(int rank,int ranks,bool gpu,bool hub) {
         most[0]+=(long long)row.size();
         most[1]+=(long long)periodic_detail::tile_bytes(row);
     }
+    // Every planned block gets a term, so the planned output bytes (the host
+    // output charge, or the device arena) are the returned ones on every rank.
+    {
+        using periodic_detail::ChiBuffer;
+        const auto& ledger=periodic_detail::ChiMemoryLedger::instance();
+        if (ledger.peak(gpu ? ChiBuffer::DeviceOut : ChiBuffer::Output)!=most[1]) bad=1;
+    }
     long long all[2]={most[0],most[1]};
     MPI_Allreduce(MPI_IN_PLACE,most,2,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,all,2,MPI_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
@@ -490,8 +500,8 @@ void verify_sparse_owners(int rank,int ranks,bool gpu,bool hub) {
         if (all[i]==0 || 4*most[i]*ranks>5*all[i]) bad=1;
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
     if (gpu) {
-        // The device arena holds every planned output, also those that get no
-        // term. Take the largest arena of the first run plus one word for rounding.
+        // Retry with a cap just above the largest arena in the first run.
+        // One extra word covers rounding in the conversion to MiB.
         const long long arena=periodic_detail::ChiMemoryLedger::instance().peak(periodic_detail::ChiBuffer::DeviceOut);
         long long budget=arena,arenas=arena;
         MPI_Allreduce(MPI_IN_PLACE,&budget,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
@@ -513,6 +523,216 @@ void verify_sparse_owners(int rank,int ranks,bool gpu,bool hub) {
     if (!rank) std::cout<<"Sparse owners "<<(hub ? "hub" : "stride")<<" ranks="<<ranks<<" scalar_bytes="<<sizeof(T)
                         <<" blocks max="<<most[0]<<" all="<<all[0]<<" bytes max="<<most[1]<<" all="<<all[1]
                         <<" max_abs="<<error<<" bad="<<bad<<std::endl;
+    if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
+std::vector<double> values(const Input<double>& chi0s) {
+    std::vector<double> out;
+    for (const auto& [a,row]:chi0s) for (const auto& [key,t]:row)
+        out.insert(out.end(),t.ptr(),t.ptr()+t.shape.get_shape_all());
+    return out;
+}
+
+// Uneven neighbours (review of #23). Atom 0 has C to every atom, the others
+// to atom 0, themselves and two ring neighbours each way, with dense symmetric
+// G and transpose symmetry. From 4 ranks on, atom order puts atom 0 and light
+// atoms on one rank, over 1.25 times the mean cost, and dealing every output
+// round-robin would hold every C on every rank. The outputs are cut instead:
+// no rank may hold more than half of all packed C or return more than 1.25
+// times the mean bytes, and the blocks must match LibRI.
+template<class T>
+void verify_uneven_c(int rank,int ranks,bool gpu) {
+    using periodic_detail::ChiBuffer;
+    const auto& ledger=periodic_detail::ChiMemoryLedger::instance();
+    const Basis ao0=ao,aux0=aux;
+    const auto positions0=positions;
+    ao.clear(); aux.clear(); positions.clear();
+    const int atoms=std::max(16,8*ranks);
+    for (int a=0;a<atoms;++a) {
+        ao[a]=2;
+        aux[a]=8;
+        positions[a]={double(a)/atoms,.25*(a%4),.5*(a%2)};
+    }
+    const Cell period{2,1,1};
+    auto near=[&](int a,int b) {
+        const int d=std::abs(a-b),ring=atoms-1;
+        return !a || !b || std::min(d,ring-d)<=2;
+    };
+    // The tiles of this rank (id%ranks), or all of them for the reference.
+    auto tiles=[&](int f,bool all) {
+        Input<T> out;
+        int id=0;
+        for (auto [a,p]:ao) for (auto [b,q]:ao) for (int x=0;x<period[0];++x,++id) {
+            if (f==0 && (x || !near(a,b))) continue;
+            if (!all && id%ranks!=rank) continue;
+            RI::Shape_Vector shape{p,q};
+            if (f==0) shape={aux.at(a),p,q};
+            RI::Tensor<T> t(shape);
+            for (std::size_t i=0;i<t.shape.get_shape_all();++i) {
+                const double v=double((id*3+i*5+f)%13+1)/19;
+                t.ptr()[i]=T((id+i)%3 ? v : -v);
+            }
+            out[a][{b,Cell{x,0,0}}]=std::move(t);
+        }
+        return f ? symmetric<T>(out) : out;
+    };
+    Input<T> ref;
+    long long full=0;
+    if (!rank) {
+        RI::RPA<int,int,3,T> original;
+        original.set_parallel(MPI_COMM_SELF,positions,lattice,period);
+        original.set_symmetry(false,{});
+        original.set_Cs(tiles(0,true),.15);
+        original.set_Gs_pos(tiles(1,true),.15);
+        original.set_Gs_neg(tiles(2,true),.15);
+        original.cal_chi0s();
+        ref=std::move(original.chi0s);
+        // All packed C, as one rank holds it.
+        PeriodicPolarizability<T> one(ao,aux);
+        configure(one,gpu,Layout::automatic,Symmetry::transpose);
+        one.set_parallel(MPI_COMM_SELF,positions,lattice,period);
+        one.set_Cs(tiles(0,true),.15,"c");
+        one.set_Gs_pos(tiles(1,true),.15,"w");
+        one.set_Gs_neg(tiles(2,true),.15,"g");
+        one.cal_chi0s({"c","w","g"});
+        full=ledger.peak(ChiBuffer::CLeft);
+    }
+    MPI_Bcast(&full,1,MPI_LONG_LONG,0,MPI_COMM_WORLD);
+    PeriodicPolarizability<T> solver(ao,aux);
+    configure(solver,gpu,Layout::automatic,Symmetry::transpose);
+    solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+    solver.set_Cs(tiles(0,false),.15,"c");
+    solver.set_Gs_pos(tiles(1,false),.15,"w");
+    solver.set_Gs_neg(tiles(2,false),.15,"g");
+    solver.cal_chi0s({"c","w","g"});
+    int bad=0;
+    const double error=reference_error<T>(rank,period,solver.chi0s,ref,bad);
+    long long held=ledger.peak(ChiBuffer::CLeft),most=0;
+    for (const auto& [a,row]:solver.chi0s) most+=(long long)periodic_detail::tile_bytes(row);
+    long long all=most;
+    MPI_Allreduce(MPI_IN_PLACE,&held,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&most,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&all,1,MPI_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+    if (ranks>=4 && (2*held>full || 4*most*ranks>5*all)) bad=1;
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    ao=ao0; aux=aux0; positions=positions0;
+    if (!rank) std::cout<<"Uneven C ranks="<<ranks<<" scalar_bytes="<<sizeof(T)<<" atoms="<<atoms
+                        <<" c_left_bytes max="<<held<<" all="<<full<<" bytes max="<<most<<" all="<<all
+                        <<" max_abs="<<error<<" bad="<<bad<<std::endl;
+    if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
+// Sets (or, with nullptr, clears) one variable for its lifetime, then restores it.
+class EnvValue {
+public:
+    EnvValue(const char* name,const char* value) : name_(name) {
+        if (const char* old=std::getenv(name)) { had_=true; old_=old; }
+        if (value) setenv(name,value,1);
+        else unsetenv(name);
+    }
+    EnvValue(const EnvValue&)=delete;
+    EnvValue& operator=(const EnvValue&)=delete;
+    ~EnvValue() {
+        if (had_) setenv(name_,old_.c_str(),1);
+        else unsetenv(name_);
+    }
+private:
+    const char* name_;
+    bool had_=false;
+    std::string old_;
+};
+
+// A plan within 1.25 times the mean whose outputs exceed the device output
+// arena (review of #23), on the first two ranks. With on-site C only, right
+// atom 0 has 6 left atoms, 1 has 10 and 2 has 4, at four translations: atom
+// order gives the ranks 32 and 48 blocks. On the GPU, with an arena of 44
+// blocks the outputs are cut to 40 each and match LibRI; with 36 no plan fits,
+// both ranks throw and keep the previous chi0. The CPU has no such cap.
+// With unequal blocks, atom order fits exactly (192 bytes each), but the
+// slightly cheaper cost-based plan needs 224 and 160 bytes.
+void verify_device_cap(int rank,bool gpu,bool unequal) {
+    using T=double;
+    MPI_Comm pair=MPI_COMM_NULL;
+    MPI_Comm_split(MPI_COMM_WORLD,rank<2 ? 0 : MPI_UNDEFINED,rank,&pair);
+    const Basis ao0=ao,aux0=aux;
+    const auto positions0=positions;
+    ao.clear(); aux.clear(); positions.clear();
+    for (int a=0;a<(unequal ? 8 : 10);++a) {
+        ao[a]=2;
+        aux[a]=4;
+        positions[a]={.1*a,.25*(a%4),.5*(a%2)};
+    }
+    if (unequal) {
+        ao={{0,1},{1,1},{2,1},{3,1},{4,3},{5,3},{6,2},{7,2}};
+        aux={{0,4},{1,4},{2,4},{3,4},{4,3},{5,3},{6,4},{7,2}};
+    }
+    const Cell period{4,1,1};
+    auto tiles=[&](int f,bool all) {
+        Input<T> out;
+        int id=0;
+        for (auto [a,p]:ao) for (auto [b,q]:ao) for (int x=-2;x<2;++x,++id) {
+            if (f==0) {
+                if (a!=b || x) continue;
+            } else if (unequal) {
+                constexpr int partner[]{0,2,1,3};
+                if (x || a<4 || b!=partner[a-4]) continue;
+            } else if (!((b==0 && a<6) || b==1 || (b==2 && a<4))) continue;
+            if (!all && id%2!=rank) continue;
+            RI::Shape_Vector shape{p,q};
+            if (f==0) shape={aux.at(a),p,q};
+            RI::Tensor<T> t(shape);
+            for (std::size_t i=0;i<t.shape.get_shape_all();++i) t.ptr()[i]=double((id*7+i*3+f)%11+1)/13;
+            out[a][{b,Cell{x,0,0}}]=std::move(t);
+        }
+        return out;
+    };
+    Input<T> ref;
+    if (!rank) {
+        RI::RPA<int,int,3,T> original;
+        original.set_parallel(MPI_COMM_SELF,positions,lattice,period);
+        original.set_symmetry(false,{});
+        original.set_Cs(tiles(0,true),.15);
+        original.set_Gs_pos(tiles(1,true),.15);
+        original.set_Gs_neg(tiles(2,true),.15);
+        original.cal_chi0s();
+        ref=std::move(original.chi0s);
+    }
+    const long long limit=unequal ? 192 : 44*128;
+    const long long too_small=unequal ? 184 : 36*128;
+    PeriodicPolarizability<T> solver(ao,aux);
+    long long arena=0;
+    int caught=0,kept=1;
+    auto run=[&](long long bytes) {
+        char value[64];
+        std::snprintf(value,sizeof value,"%.17g",double(bytes)/(1024.0*1024.0));
+        std::optional<EnvValue> budget;
+        if (gpu) budget.emplace("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB",value);
+        configure(solver,gpu,Layout::automatic,Symmetry::off);
+        solver.set_parallel(pair,positions,lattice,period);
+        solver.set_Cs(tiles(0,false),.15,"c");
+        solver.set_Gs_pos(tiles(1,false),.15,"w");
+        solver.set_Gs_neg(tiles(2,false),.15,"g");
+        solver.cal_chi0s({"c","w","g"});
+    };
+    if (pair!=MPI_COMM_NULL) {
+        run(limit);
+        arena=periodic_detail::ChiMemoryLedger::instance().peak(periodic_detail::ChiBuffer::DeviceOut);
+        if (gpu) {
+            const auto previous=values(solver.chi0s);
+            try { run(too_small); }
+            catch (const std::exception&) { caught=1; }
+            kept=values(solver.chi0s)==previous;
+        }
+    }
+    int bad=0;
+    const double error=reference_error<T>(rank,period,solver.chi0s,ref,bad);
+    if (gpu && pair!=MPI_COMM_NULL && (arena!=(unequal ? 192 : 40*128) || !caught || !kept)) bad=1;
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&arena,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
+    if (pair!=MPI_COMM_NULL) MPI_Comm_free(&pair);
+    ao=ao0; aux=aux0; positions=positions0;
+    if (!rank) std::cout<<"Device cap gpu="<<gpu<<" arena_bytes max="<<arena<<" cap="<<limit
+                        <<" caught="<<caught<<" kept="<<kept<<" max_abs="<<error<<" bad="<<bad<<std::endl;
     if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }
 
@@ -578,33 +798,6 @@ void check_rounds(int rank) {
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"X round planner bad="<<bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,3);
-}
-
-// Sets (or, with nullptr, clears) one variable for its lifetime, then restores it.
-class EnvValue {
-public:
-    EnvValue(const char* name,const char* value) : name_(name) {
-        if (const char* old=std::getenv(name)) { had_=true; old_=old; }
-        if (value) setenv(name,value,1);
-        else unsetenv(name);
-    }
-    EnvValue(const EnvValue&)=delete;
-    EnvValue& operator=(const EnvValue&)=delete;
-    ~EnvValue() {
-        if (had_) setenv(name_,old_.c_str(),1);
-        else unsetenv(name_);
-    }
-private:
-    const char* name_;
-    bool had_=false;
-    std::string old_;
-};
-
-std::vector<double> values(const Input<double>& chi0s) {
-    std::vector<double> out;
-    for (const auto& [a,row]:chi0s) for (const auto& [key,t]:row)
-        out.insert(out.end(),t.ptr(),t.ptr()+t.shape.get_shape_all());
-    return out;
 }
 
 // A budget of the active backend must be a finite positive number of MiB. A
@@ -719,42 +912,55 @@ void rejects_complex_c(int rank,int ranks,bool gpu) {
     if (!caught || !retried) MPI_Abort(MPI_COMM_WORLD,3);
 }
 }
-// translation_owners on the planner counterexample of the review of #23:
+// translation_owners on the planner counterexamples of the review of #23:
 // 128 atoms of one species with 600 ABFs, 8 ranks, outputs only between the
 // atoms 0, 8, ..., 120 at two translations. Each rank gets 64 blocks (175.78
 // MiB in FP64) and each right atom stays on one rank; species dealing over
-// every atom gave all 512 to rank 0. With atom 0 the only right atom the plan
-// falls back to dealing round-robin (32 blocks each). Two species of 8 atoms
-// on 4 ranks keep each right atom on one rank, 2 atoms of each species per rank.
-// Atoms with fewer neighbours are dealt by cost where that lowers the largest
-// rank's cost (4 ranks), and keep atom order where it would not (8 ranks).
+// every atom gave all 512 to rank 0. With atom 0 the only right atom its
+// outputs are cut into one range per rank (32 blocks each). Two species of 8
+// atoms on 4 ranks keep each right atom on one rank, 2 atoms of each species
+// per rank. Atoms with fewer neighbours are dealt by cost where that lowers
+// the largest rank's cost (4 ranks). Where no dealing keeps the ranks within
+// 1.25 times the mean cost (8 ranks), or one right atom neighbours every atom,
+// or the plan exceeds the device output cap, the right atoms are cut by cost
+// or bytes: each stays on at most two ranks, or three for the atom costing
+// more than a rank's share, and its C is held only there.
 void check_owners(int rank) {
     using namespace periodic_detail;
     int bad=0;
     // width: the C neighbour width of a right atom (its AO count if absent);
-    // even_work: every rank must then get the same estimated work.
+    // even_work: every rank must then get the same estimated work; blocks or
+    // bytes 0: not checked; spread: ranks per right atom (1 = whole).
     auto check=[&](const Basis& aux,const Basis& ao,const std::set<Key>& outputs,int ranks,
-                   std::size_t blocks,std::size_t bytes,bool whole_b,const Basis& width={},bool even_work=true) {
+                   std::size_t blocks,std::size_t bytes,std::size_t spread,const Basis& width={},
+                   bool even_work=true,double cap=std::numeric_limits<double>::infinity()) {
         auto cost=[&](const Key& k) {
             const double u=double(aux.at(k[0])),p=double(ao.at(k[0])),v=double(aux.at(k[1])),q=double(ao.at(k[1]));
             const double w=double(width.count(k[1]) ? width.at(k[1]) : ao.at(k[1]));
             return u*q*(w*(p+v)+v*p);
         };
         auto size=[&](const Key& k){ return sizeof(double)*aux.at(k[0])*aux.at(k[1]); };
-        const auto owners=translation_owners(outputs,ranks,aux,ao,cost,size);
+        auto held=[&](int b){ return double(aux.at(b)*ao.at(b)*(width.count(b) ? width.at(b) : ao.at(b))); };
+        const auto owners=translation_owners(outputs,ranks,aux,ao,cost,size,held,cap);
         std::vector<std::size_t> count(std::size_t(ranks),0),total(std::size_t(ranks),0);
         std::vector<double> work(std::size_t(ranks),0);
         std::map<int,std::set<int>> b_ranks;
+        double all_work=0,all_bytes=0;
         for (const auto& [k,r]:owners) {
             ++count[std::size_t(r)];
             total[std::size_t(r)]+=size(k);
             work[std::size_t(r)]+=cost(k);
+            all_work+=cost(k);
+            all_bytes+=double(size(k));
             b_ranks[k[1]].insert(r);
         }
         if (owners.size()!=outputs.size()) bad=1;
-        for (int r=0;r<ranks;++r)
-            if (count[std::size_t(r)]!=blocks || (bytes && total[std::size_t(r)]!=bytes)) bad=1;
-        if (whole_b) for (const auto& [b,rs]:b_ranks) if (rs.size()!=1) bad=1;
+        for (int r=0;r<ranks;++r) {
+            if ((blocks && count[std::size_t(r)]!=blocks) || (bytes && total[std::size_t(r)]!=bytes)) bad=1;
+            if (4*work[std::size_t(r)]*ranks>5*all_work || 4*double(total[std::size_t(r)])*ranks>5*all_bytes ||
+                double(total[std::size_t(r)])>cap) bad=1;
+        }
+        for (const auto& [b,rs]:b_ranks) if (rs.size()>spread) bad=1;
         if (!width.empty() && even_work && *std::max_element(work.begin(),work.end())!=*std::min_element(work.begin(),work.end())) bad=1;
         return b_ranks;
     };
@@ -766,13 +972,13 @@ void check_owners(int rank) {
             hub.insert(key(a,0,{x,0,0}));
             if (a%8==0) for (int b=0;b<128;b+=8) stride.insert(key(a,b,{x,0,0}));
         }
-    check(aux,ao,stride,8,64,std::size_t(64)*600*600*sizeof(double),true);
-    check(aux,ao,hub,8,32,std::size_t(32)*600*600*sizeof(double),false);
+    check(aux,ao,stride,8,64,std::size_t(64)*600*600*sizeof(double),1);
+    check(aux,ao,hub,8,32,std::size_t(32)*600*600*sizeof(double),8);
     Basis aux2,ao2;
     std::set<Key> dense;
     for (int a=0;a<16;++a) { aux2[a]=a<8 ? 97 : 72; ao2[a]=a<8 ? 18 : 13; }
     for (int a=0;a<16;++a) for (int b=0;b<16;++b) for (int x=0;x<3;++x) dense.insert(key(a,b,{x,0,0}));
-    const auto b_ranks=check(aux2,ao2,dense,4,192,0,true);
+    const auto b_ranks=check(aux2,ao2,dense,4,192,0,1);
     std::vector<int> per(8,0);
     for (const auto& [b,rs]:b_ranks) ++per[std::size_t(*rs.begin()*2+(b<8 ? 0 : 1))];
     for (int n:per) if (n!=2) bad=1;
@@ -782,12 +988,54 @@ void check_owners(int rank) {
     std::set<Key> thin;
     for (int a=0;a<16;++a) { aux3[a]=600; ao3[a]=13; width3[a]=a%4 ? 390 : 13; }
     for (int a=0;a<16;++a) for (int b=0;b<16;++b) thin.insert(key(a,b,{0,0,0}));
-    check(aux3,ao3,thin,4,64,std::size_t(64)*600*600*sizeof(double),true,width3);
+    check(aux3,ao3,thin,4,64,std::size_t(64)*600*600*sizeof(double),1,width3);
     // On 8 ranks every rank gets two atoms and some rank two full ones in any
-    // order, so dealing by cost gains nothing: atom order stays, atoms 0 and 8
-    // on rank 0, 4 and 12 on rank 4.
-    const auto thin8=check(aux3,ao3,thin,8,32,std::size_t(32)*600*600*sizeof(double),true,width3,false);
-    for (int b=0;b<16;++b) if (*thin8.at(b).begin()!=b%8) bad=1;
+    // order, 1.31 times the mean cost: the atoms are cut by cost instead.
+    check(aux3,ao3,thin,8,0,0,2,width3,false);
+    // One atom neighbours all 64, the others 16 (uneven neighbours, review of
+    // #23): atom order puts it and 7 others on rank 0, 1.31 times the mean
+    // cost, and dealing every output round-robin would hold every C on every
+    // rank. Cut by cost, it spans at most three ranks, the others two, and a
+    // rank holds at most a fifth of all C.
+    Basis aux4,ao4,width4;
+    std::set<Key> uneven;
+    for (int a=0;a<64;++a) { aux4[a]=8; ao4[a]=2; width4[a]=a ? 32 : 128; }
+    for (int a=0;a<64;++a) for (int b=0;b<64;++b) for (int x=0;x<2;++x) uneven.insert(key(a,b,{x,0,0}));
+    const auto uneven8=check(aux4,ao4,uneven,8,0,0,3,width4,false);
+    {
+        std::vector<double> held(8,0);
+        double all=0;
+        for (const auto& [b,rs]:uneven8) {
+            const double c=double(aux4.at(b)*ao4.at(b)*width4.at(b));
+            all+=c;
+            for (int r:rs) held[std::size_t(r)]+=c;
+            if (b && rs.size()>2) bad=1;
+        }
+        if (5*(*std::max_element(held.begin(),held.end()))>all) bad=1;
+    }
+    // A plan within 1.25 times the mean but over the device output cap (review
+    // of #23): 2 ranks, right atom 0 with 48 left atoms, 1 with 80 and 2 with 32
+    // at four translations. Without a cap atom order gives 256 and 384 blocks
+    // (1.2 times the mean); with the 1024 MiB cap the cut gives 320 each.
+    Basis aux5,ao5;
+    std::set<Key> capped;
+    for (int a=0;a<80;++a) {
+        aux5[a]=600; ao5[a]=13;
+        for (int x=0;x<4;++x) {
+            if (a<48) capped.insert(key(a,0,{x,0,0}));
+            capped.insert(key(a,1,{x,0,0}));
+            if (a<32) capped.insert(key(a,2,{x,0,0}));
+        }
+    }
+    const auto uncapped=check(aux5,ao5,capped,2,0,0,2);
+    if (uncapped.at(0)!=std::set<int>{0} || uncapped.at(1)!=std::set<int>{1}) bad=1;
+    check(aux5,ao5,capped,2,320,0,2,{},true,1024.0*1024*1024);
+    // Unequal blocks at the default GPU cap. Atom order gives 960 MiB per
+    // rank. The cost-based plan would put 1120 MiB on a single rank.
+    const Basis mixed_aux{{0,5120},{1,5120},{2,5120},{3,5120},{4,12288},{5,12288},{6,16384},{7,8192}};
+    const Basis mixed_ao{{0,128},{1,128},{2,128},{3,128},{4,256},{5,256},{6,160},{7,160}};
+    const std::set<Key> mixed{key(4,0,{}),key(5,2,{}),key(6,1,{}),key(7,3,{})};
+    check(mixed_aux,mixed_ao,mixed,2,2,960*1024*1024,1,{},false,1024.0*1024*1024);
     if (!rank) std::cout<<"Translation owners bad="<<bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,2);
 }
@@ -861,6 +1109,10 @@ int main(int argc,char** argv) {
             verify_sparse_owners<double>(rank,ranks,gpu,hub);
             verify_sparse_owners<std::complex<double>>(rank,ranks,gpu,hub);
         }
+        verify_uneven_c<double>(rank,ranks,gpu);
+        verify_uneven_c<std::complex<double>>(rank,ranks,gpu);
+        verify_device_cap(rank,gpu,false);
+        verify_device_cap(rank,gpu,true);
     }
     // Host X in rounds of a few panels, and closures that gather the right
     // layout of C from its left layout, on the shared, atom-pair and local-y routes.

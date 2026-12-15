@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <string_view>
 #include <type_traits>
 
@@ -257,17 +258,44 @@ public:
                 std::map<int,double> width;
                 for (const auto& [a,ckeys]:c_by_atom)
                     for (const auto& ck:ckeys) width[a]+=double(ao_.at(ck[1]));
-                // A direct term needs G_AB(R). A crossed term needs a C_AI G_IB path.
-                std::set<Key> outputs;
-                for (const auto* gs:{&pos_store.owner,&neg_store.owner}) {
+                // The outputs that get a term, as chi_close and the device
+                // closures add them, with X of one sign and G of the other:
+                // crossed, X_A,B(R) Y_B,A(-R)^T, where Y_B,A(-R) needs some
+                // C_B,I(T) with G_A,I(T+R); direct, G_A,B(R) with X_A,J(R+T')
+                // of some neighbour C_B,J(T') of B. Every output then holds
+                // useful work, so the owners balance what the ranks return and
+                // the device arena holds no empty block.
+                const std::array<const Directory*,2> signs{&pos_store.owner,&neg_store.owner};
+                // X_A,K(T+V) = C_A,I(T) G_I,K(V) of each sign.
+                std::array<std::set<Key>,2> x_keys;
+                for (int s:{0,1}) {
                     std::map<int,std::vector<Key>> from;
-                    for (const auto& [g,owner]:*gs) {
-                        if (c_by_atom.count(g[0]) && c_by_atom.count(g[1])) outputs.insert(g);
-                        if (c_by_atom.count(g[1])) from[g[0]].push_back(g);
+                    for (const auto& [g,owner]:*signs[s]) from[g[0]].push_back(g);
+                    for (const auto& [a,ckeys]:c_by_atom)
+                        for (const auto& ck:ckeys)
+                            if (const auto it=from.find(ck[1]); it!=from.end())
+                                for (const auto& g:it->second)
+                                    x_keys[s].insert(key(a,g[1],displacement(cell(ck),cell(g),{},period_)));
+                }
+                std::set<Key> outputs;
+                for (int s:{0,1}) {
+                    const auto& xs=x_keys[s];
+                    const auto& gs=*signs[1-s];
+                    for (const auto& k:xs) {
+                        const auto c=c_by_atom.find(k[1]);
+                        if (c!=c_by_atom.end() && std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
+                                return gs.count(key(k[0],ck[1],displacement(cell(ck),cell(k),{},period_)))>0;
+                            }))
+                            outputs.insert(k);
                     }
-                    for (const auto& [a,ckeys]:c_by_atom) for (const auto& ck:ckeys)
-                        for (const auto& g:from[ck[1]])
-                            outputs.insert(key(a,g[1],displacement(cell(ck),cell(g),{},period_)));
+                    for (const auto& [k,owner]:gs) {
+                        const auto c=c_by_atom.find(k[1]);
+                        if (c!=c_by_atom.end() && c_by_atom.count(k[0]) && !outputs.count(k) &&
+                            std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
+                                return xs.count(key(k[0],ck[1],displacement(cell(k),cell(ck),{},period_)))>0;
+                            }))
+                            outputs.insert(k);
+                    }
                 }
                 std::map<Key,int> owners;
                 // Only the contracted block of each mirror pair gets an owner.
@@ -281,7 +309,13 @@ public:
                         // Direct: u·W_B·q·(p+v) over the neighbours of B. Crossed: u·v·p·q.
                         return u*q*(width.at(k[1])*(p+v)+v*p);
                     };
-                    owners=translation_owners(outputs,ranks_,aux_,ao_,cost,bytes);
+                    // The packed C of a right atom, and the device output arena of a rank.
+                    auto held=[&](int b) {
+                        return double(sizeof(T))*double(aux_.at(b))*double(ao_.at(b))*width.at(b);
+                    };
+                    const double cap=blas_->uses_gpu() ? double(device_out_words_)*double(sizeof(T)) :
+                                                         std::numeric_limits<double>::infinity();
+                    owners=translation_owners(outputs,ranks_,aux_,ao_,cost,bytes,held,cap);
                 } else {
                     owners=place_3d(outputs,ranks_,bytes);
                 }

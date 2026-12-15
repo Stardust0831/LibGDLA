@@ -378,9 +378,14 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         }
     };
 
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    const bool ccl=ddla::ddlaGetCommunication(queue_)==ddla::DdlaCommunication::CCL;
+#else
+    constexpr bool ccl=false;
+#endif
     auto exchange_batch=[&](const XBatch& batch) {
 #if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
-        if (ddla::ddlaGetCommunication(queue_)==ddla::DdlaCommunication::CCL) {
+        if (ccl) {
             // Each producer already owns a contiguous segment with agreed offsets.
             for (int producer=0; producer<ranks; ++producer) {
                 const int offset=batch.offsets[producer];
@@ -585,6 +590,11 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                 {
                     ChiTimer timer(ChiPhase::XExchange);
                     exchange_batch(batch);
+                    // NCCL and RCCL broadcasts complete later on the queue. Only
+                    // the memory report waits for them here, so the exchange is
+                    // not charged to the closures; a failure there is agreed on
+                    // like one in the closures.
+                    if (ccl && ChiMemoryLedger::instance().recording()) exchange.run([&] { sync(); });
                 }
                 exchange.run([&] { close_batch(batch); });
             }

@@ -27,7 +27,8 @@ tiles of both signed G fields. These subsets can overlap across ranks.
 With the translation grid, short atom pairs go whole to the rank of their
 right atom, and with shared X a rank holds the C of only some atoms. See
 [the README](../README.md#periodic-polarizability) for the owners, the
-balance fallback and when the C cache drops atoms.
+cuts used when they are unbalanced or exceed the device output budget, and
+when the C cache drops atoms.
 
 The layouts below change how ranks form the intermediate products X and Y.
 A CPU rank holds one round of X at a time. With shared X, each rank computes
@@ -83,14 +84,16 @@ every rank. Every rank uses the smallest value set on any rank.
 |---|---|---|
 | `LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB` | 1024 | Caps one CPU round of X. A translation larger than a round is split between its tiles, one partner atom at a time, so every round still feeds every output. Only a single X tile larger than the budget makes a round exceed it. Smaller rounds lower peak memory and add exchanges. |
 | `LIBGDLA_PERIODIC_CHI0_DEVICE_X_MIB` | 2048 | Caps the GPU arena of X and Y. Each X batch leaves room for Y: one atom pair's with translation-grid and local-y, the rank's whole Y with atom-pair. |
-| `LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB` | 1024 | Holds the outputs a rank owns on the device, including planned outputs that get no term. If they do not fit, `cal_chi0s` throws on every rank and keeps the previous χ₀. The MgO 32- and 64-atom cells on four DCUs needed 2048 and 4096 MiB. |
+| `LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB` | 1024 | Holds the outputs a rank owns on the device. Only outputs that get a term are planned, and the translation-grid planner prefers owners that fit. If no candidate fits, `cal_chi0s` throws on every rank and keeps the previous χ₀. The MgO 32- and 64-atom cells on four DCUs needed 2048 and 4096 MiB. |
 | `LIBGDLA_PERIODIC_CHI0_C=left` | unset | Keeps one packed C layout on a CPU rank and gathers right-hand windows per neighbour. Saves one copy of C; MgO k888 took 2.6% longer. |
 
 To see where memory goes, set `LIBGDLA_CHI0_MEMORY` on every rank before
 `set_parallel`; `set_parallel` throws if only some ranks set it. Each call
 then prints on standard error the peak bytes of each internal buffer class
 over the ranks, stage times, and the timeline of the rank with the largest
-host peak. The ledger counts the solver's own buffers during the call, not
+host peak. With NCCL or RCCL the report waits for each X exchange, so its
+time is charged to the exchange. Normal runs skip this extra synchronization. The
+ledger counts the solver's own buffers during the call, not
 process RSS or all device memory, and leaves out the stored inputs and the
 previous result. Use the node monitor or `/proc` for RSS. The report adds collective calls, so
 leave it unset for timing runs.
