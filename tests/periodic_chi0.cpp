@@ -1,6 +1,7 @@
 #include <gdla/contractions/periodic_chi0.hpp>
 #include <gdla/gdla_config.h>
 #include <RI/physics/RPA.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -149,6 +150,41 @@ int ledger_bad(const Input<T>& chi0s,bool gpu,bool mirror) {
     return bad;
 }
 
+// Sums the blocks of every rank and compares them with ref, which only rank 0
+// holds. A block on two ranks, a reference block on none or a wrong shape sets
+// bad. Returns the largest absolute error on rank 0.
+template<class T>
+double reference_error(int rank,Cell period,const Input<T>& chi0s,const Input<T>& ref,int& bad) {
+    double error=0;
+    for (auto [a,p] : aux) for (auto [b,q] : aux)
+        for (int x=-period[0]/2;x<(period[0]+1)/2;++x)
+            for (int y=-period[1]/2;y<(period[1]+1)/2;++y) {
+                auto k=std::make_pair(b,Cell{x,y,0});
+                int present=chi0s.count(a) && chi0s.at(a).count(k);
+                std::vector<T> value(p*q);
+                if (present) {
+                    const auto& t=chi0s.at(a).at(k);
+                    if (t.shape.size()!=2 || t.shape[0]!=p || t.shape[1]!=q) bad=1;
+                    else std::copy_n(t.ptr(),p*q,value.data());
+                }
+                MPI_Allreduce(MPI_IN_PLACE,&present,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+                MPI_Allreduce(MPI_IN_PLACE,value.data(),int(p*q),periodic_detail::datatype<T>(),MPI_SUM,MPI_COMM_WORLD);
+                if (present>1) bad=1;
+                if (!rank) {
+                    const auto row=ref.find(a);
+                    const RI::Tensor<T>* expect=nullptr;
+                    if (row!=ref.end() && row->second.count(k)) expect=&row->second.at(k);
+                    if (expect && expect->norm(2)>1e-12 && present!=1) bad=1;
+                    for (size_t i=0;i<p*q;++i) {
+                        double d=std::abs(value[i]-(expect ? expect->ptr()[i] : T(0)));
+                        if (!std::isfinite(d)) bad=1;
+                        error=std::max(error,d);
+                    }
+                }
+            }
+    return error;
+}
+
 // shared: 1 requires the X exchange on every rank, 0 forbids it, -1 accepts either.
 template<class T>
 void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symmetry,int shared=-1) {
@@ -193,32 +229,8 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
         original.cal_chi0s();
         ref=std::move(original.chi0s);
     }
-    double error=0;
     int bad=0;
-    for (auto [a,p] : aux) for (auto [b,q] : aux)
-        for (int x=-period[0]/2;x<(period[0]+1)/2;++x)
-            for (int y=-period[1]/2;y<(period[1]+1)/2;++y) {
-                auto k=std::make_pair(b,Cell{x,y,0});
-                int present=solver.chi0s.count(a) && solver.chi0s.at(a).count(k);
-                std::vector<T> value(p*q);
-                if (present) {
-                    const auto& t=solver.chi0s.at(a).at(k);
-                    if (t.shape.size()!=2 || t.shape[0]!=p || t.shape[1]!=q) bad=1;
-                    else std::copy_n(t.ptr(),p*q,value.data());
-                }
-                MPI_Allreduce(MPI_IN_PLACE,&present,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
-                MPI_Allreduce(MPI_IN_PLACE,value.data(),int(p*q),periodic_detail::datatype<T>(),MPI_SUM,MPI_COMM_WORLD);
-                if (present>1) bad=1;
-                if (!rank) {
-                    auto it=ref[a].find(k);
-                    if (it!=ref[a].end() && it->second.norm(2)>1e-12 && present!=1) bad=1;
-                    for (size_t i=0;i<p*q;++i) {
-                        double d=std::abs(value[i]-(it==ref[a].end() ? T(0) : it->second.ptr()[i]));
-                        if (!std::isfinite(d)) bad=1;
-                        error=std::max(error,d);
-                    }
-                }
-            }
+    double error=reference_error<T>(rank,period,solver.chi0s,ref,bad);
 
     // Check the route that actually ran. Every fixture has mirror pairs.
     const auto route=solver.last_dispatch();
@@ -407,6 +419,101 @@ void verify_held_c(int rank,int ranks,bool gpu) {
     if (!rank) std::cout<<"Held C ranks="<<ranks<<" scalar_bytes="<<sizeof(T)<<" c_left_bytes max="<<held
                         <<" all="<<full<<" gpu_batched="<<batched<<" reuse_bad="<<reuse_bad<<" bad="<<bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
+// Sparse support (review of #23). G couples only the atoms 0, N, 2N and 3N
+// of one species (N ranks), or every atom to atom 0 only (hub); C has uneven
+// neighbours. The right atoms of the outputs are then four atoms, which species
+// dealing over every atom with C gave all to rank 0, or one atom, whose
+// outputs must be dealt round-robin. Every rank must own at most 1.25 times
+// its share of the output blocks and bytes and match LibRI; on the GPU also of
+// the device output arena, and the outputs must fit a device budget of the
+// largest arena, which is below all outputs on one rank.
+template<class T>
+void verify_sparse_owners(int rank,int ranks,bool gpu,bool hub) {
+    const Basis ao0=ao,aux0=aux;
+    const auto positions0=positions;
+    ao.clear(); aux.clear(); positions.clear();
+    const int atoms=4*ranks;
+    for (int a=0;a<atoms;++a) {
+        ao[a]=2;
+        aux[a]=2;
+        positions[a]={double(a)/atoms,.25*(a%4),.5*(a%2)};
+    }
+    const Cell period{2,1,1};
+    // Each G tile on one rank, or all of them for the reference.
+    auto sparse_g=[&](int f,bool all) {
+        Input<T> g;
+        int id=0;
+        for (auto [a,p]:ao) for (auto [b,q]:ao) for (int x=0;x<period[0];++x,++id) {
+            if (hub ? b!=0 : (a%ranks || b%ranks)) continue;
+            if (!all && id%ranks!=rank) continue;
+            RI::Tensor<T> t({p,q});
+            for (std::size_t i=0;i<t.shape.get_shape_all();++i) t.ptr()[i]=T(double((id*5+i*3+f)%11+1)/17);
+            g[a][{b,Cell{x,0,0}}]=std::move(t);
+        }
+        return g;
+    };
+    auto run=[&](PeriodicPolarizability<T>& s) {
+        configure(s,gpu,Layout::automatic,Symmetry::off);
+        s.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        s.set_Cs(fixture<T>(0,rank,ranks,period,true),.15,"c");
+        s.set_Gs_pos(sparse_g(1,false),.15,"w");
+        s.set_Gs_neg(sparse_g(2,false),.15,"g");
+        s.cal_chi0s({"c","w","g"});
+    };
+    Input<T> ref;
+    if (!rank) {
+        RI::RPA<int,int,3,T> original;
+        original.set_parallel(MPI_COMM_SELF,positions,lattice,period);
+        original.set_symmetry(false,{});
+        original.set_Cs(fixture<T>(0,0,1,period,false),.15);
+        original.set_Gs_pos(sparse_g(1,true),.15);
+        original.set_Gs_neg(sparse_g(2,true),.15);
+        original.cal_chi0s();
+        ref=std::move(original.chi0s);
+    }
+    int bad=0;
+    PeriodicPolarizability<T> solver(ao,aux);
+    run(solver);
+    double error=reference_error<T>(rank,period,solver.chi0s,ref,bad);
+    // Blocks and bytes: this rank's, the largest and the sum over ranks.
+    long long most[2]={0,0};
+    for (const auto& [a,row]:solver.chi0s) {
+        most[0]+=(long long)row.size();
+        most[1]+=(long long)periodic_detail::tile_bytes(row);
+    }
+    long long all[2]={most[0],most[1]};
+    MPI_Allreduce(MPI_IN_PLACE,most,2,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,all,2,MPI_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+    for (int i:{0,1})
+        if (all[i]==0 || 4*most[i]*ranks>5*all[i]) bad=1;
+#if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
+    if (gpu) {
+        // The device arena holds every planned output, also those that get no
+        // term. Take the largest arena of the first run plus one word for rounding.
+        const long long arena=periodic_detail::ChiMemoryLedger::instance().peak(periodic_detail::ChiBuffer::DeviceOut);
+        long long budget=arena,arenas=arena;
+        MPI_Allreduce(MPI_IN_PLACE,&budget,1,MPI_LONG_LONG,MPI_MAX,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,&arenas,1,MPI_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+        if (4*budget*ranks>5*arenas) bad=1;
+        budget+=(long long)sizeof(T);
+        char value[64];
+        std::snprintf(value,sizeof value,"%.17g",double(budget)/(1024.0*1024.0));
+        setenv("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB",value,1);
+        PeriodicPolarizability<T> capped(ao,aux);
+        run(capped);
+        unsetenv("LIBGDLA_PERIODIC_CHI0_DEVICE_OUT_MIB");
+        error=std::max(error,reference_error<T>(rank,period,capped.chi0s,ref,bad));
+        if (budget>=arenas) bad=1;
+    }
+#endif
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    ao=ao0; aux=aux0; positions=positions0;
+    if (!rank) std::cout<<"Sparse owners "<<(hub ? "hub" : "stride")<<" ranks="<<ranks<<" scalar_bytes="<<sizeof(T)
+                        <<" blocks max="<<most[0]<<" all="<<all[0]<<" bytes max="<<most[1]<<" all="<<all[1]
+                        <<" max_abs="<<error<<" bad="<<bad<<std::endl;
+    if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }
 
 // chi_x_panels cuts X into rounds of at most the budget and splits a
@@ -612,6 +719,79 @@ void rejects_complex_c(int rank,int ranks,bool gpu) {
     if (!caught || !retried) MPI_Abort(MPI_COMM_WORLD,3);
 }
 }
+// translation_owners on the planner counterexample of the review of #23:
+// 128 atoms of one species with 600 ABFs, 8 ranks, outputs only between the
+// atoms 0, 8, ..., 120 at two translations. Each rank gets 64 blocks (175.78
+// MiB in FP64) and each right atom stays on one rank; species dealing over
+// every atom gave all 512 to rank 0. With atom 0 the only right atom the plan
+// falls back to dealing round-robin (32 blocks each). Two species of 8 atoms
+// on 4 ranks keep each right atom on one rank, 2 atoms of each species per rank.
+// Atoms with fewer neighbours are dealt by cost where that lowers the largest
+// rank's cost (4 ranks), and keep atom order where it would not (8 ranks).
+void check_owners(int rank) {
+    using namespace periodic_detail;
+    int bad=0;
+    // width: the C neighbour width of a right atom (its AO count if absent);
+    // even_work: every rank must then get the same estimated work.
+    auto check=[&](const Basis& aux,const Basis& ao,const std::set<Key>& outputs,int ranks,
+                   std::size_t blocks,std::size_t bytes,bool whole_b,const Basis& width={},bool even_work=true) {
+        auto cost=[&](const Key& k) {
+            const double u=double(aux.at(k[0])),p=double(ao.at(k[0])),v=double(aux.at(k[1])),q=double(ao.at(k[1]));
+            const double w=double(width.count(k[1]) ? width.at(k[1]) : ao.at(k[1]));
+            return u*q*(w*(p+v)+v*p);
+        };
+        auto size=[&](const Key& k){ return sizeof(double)*aux.at(k[0])*aux.at(k[1]); };
+        const auto owners=translation_owners(outputs,ranks,aux,ao,cost,size);
+        std::vector<std::size_t> count(std::size_t(ranks),0),total(std::size_t(ranks),0);
+        std::vector<double> work(std::size_t(ranks),0);
+        std::map<int,std::set<int>> b_ranks;
+        for (const auto& [k,r]:owners) {
+            ++count[std::size_t(r)];
+            total[std::size_t(r)]+=size(k);
+            work[std::size_t(r)]+=cost(k);
+            b_ranks[k[1]].insert(r);
+        }
+        if (owners.size()!=outputs.size()) bad=1;
+        for (int r=0;r<ranks;++r)
+            if (count[std::size_t(r)]!=blocks || (bytes && total[std::size_t(r)]!=bytes)) bad=1;
+        if (whole_b) for (const auto& [b,rs]:b_ranks) if (rs.size()!=1) bad=1;
+        if (!width.empty() && even_work && *std::max_element(work.begin(),work.end())!=*std::min_element(work.begin(),work.end())) bad=1;
+        return b_ranks;
+    };
+    Basis aux,ao;
+    for (int a=0;a<128;++a) { aux[a]=600; ao[a]=13; }
+    std::set<Key> stride,hub;
+    for (int a=0;a<128;++a)
+        for (int x=0;x<2;++x) {
+            hub.insert(key(a,0,{x,0,0}));
+            if (a%8==0) for (int b=0;b<128;b+=8) stride.insert(key(a,b,{x,0,0}));
+        }
+    check(aux,ao,stride,8,64,std::size_t(64)*600*600*sizeof(double),true);
+    check(aux,ao,hub,8,32,std::size_t(32)*600*600*sizeof(double),false);
+    Basis aux2,ao2;
+    std::set<Key> dense;
+    for (int a=0;a<16;++a) { aux2[a]=a<8 ? 97 : 72; ao2[a]=a<8 ? 18 : 13; }
+    for (int a=0;a<16;++a) for (int b=0;b<16;++b) for (int x=0;x<3;++x) dense.insert(key(a,b,{x,0,0}));
+    const auto b_ranks=check(aux2,ao2,dense,4,192,0,true);
+    std::vector<int> per(8,0);
+    for (const auto& [b,rs]:b_ranks) ++per[std::size_t(*rs.begin()*2+(b<8 ? 0 : 1))];
+    for (int n:per) if (n!=2) bad=1;
+    // Every 4th atom keeps only its on-site C (a surface or a vacancy
+    // neighbour). Atom-order round-robin would give all of them to rank 0.
+    Basis aux3,ao3,width3;
+    std::set<Key> thin;
+    for (int a=0;a<16;++a) { aux3[a]=600; ao3[a]=13; width3[a]=a%4 ? 390 : 13; }
+    for (int a=0;a<16;++a) for (int b=0;b<16;++b) thin.insert(key(a,b,{0,0,0}));
+    check(aux3,ao3,thin,4,64,std::size_t(64)*600*600*sizeof(double),true,width3);
+    // On 8 ranks every rank gets two atoms and some rank two full ones in any
+    // order, so dealing by cost gains nothing: atom order stays, atoms 0 and 8
+    // on rank 0, 4 and 12 on rank 4.
+    const auto thin8=check(aux3,ao3,thin,8,32,std::size_t(32)*600*600*sizeof(double),true,width3,false);
+    for (int b=0;b<16;++b) if (*thin8.at(b).begin()!=b%8) bad=1;
+    if (!rank) std::cout<<"Translation owners bad="<<bad<<std::endl;
+    if (bad) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
 int main(int argc,char** argv) {
     MPI_Init(&argc,&argv);
     int rank,ranks;
@@ -661,6 +841,7 @@ int main(int argc,char** argv) {
     rejects(rank,gpu,layout_env);
     rejects_budgets(rank,ranks,gpu);
     check_rounds(rank);
+    check_owners(rank);
     if (!x_transport) rejects_gpu_shared_x(rank);
     // CPU shared X. At 59x2 each atom's X spans two 256-column panels, so up
     // to four ranks each produce a panel; local-y builds only the owned Y.
@@ -676,6 +857,10 @@ int main(int argc,char** argv) {
     if (ranks>1 && x_transport) {
         verify_held_c<double>(rank,ranks,gpu);
         verify_held_c<std::complex<double>>(rank,ranks,gpu);
+        for (const bool hub:{false,true}) {
+            verify_sparse_owners<double>(rank,ranks,gpu,hub);
+            verify_sparse_owners<std::complex<double>>(rank,ranks,gpu,hub);
+        }
     }
     // Host X in rounds of a few panels, and closures that gather the right
     // layout of C from its left layout, on the shared, atom-pair and local-y routes.

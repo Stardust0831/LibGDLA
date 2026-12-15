@@ -943,7 +943,13 @@ int main(int argc, char** argv) {
             // new chi0 from a negated G-, and every rank owns blocks that
             // change. Every rank must throw, keep the previous chi0 and release
             // the per-call buffers, and a later call must publish the new one.
+            // The sweep counts the main thread's allocations. With several
+            // OpenMP threads the closures' scratch grows on whichever thread
+            // takes a block (dynamic schedule), so the count would vary
+            // between calls; one thread makes it exact and sweeps them all.
             const Cell cells{4, 1, 1};
+            const int threads = omp_get_max_threads();
+            omp_set_num_threads(1);
             setenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB", "0.002", 1);
             setenv("LIBGDLA_CHI0_MEMORY", "1", 1);
             const std::array<std::string, 3> names{"", "", ""}, negated_names{"", "", "negated"};
@@ -1011,6 +1017,7 @@ int main(int argc, char** argv) {
             }
             unsetenv("LIBGDLA_CHI0_MEMORY");
             unsetenv("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB");
+            omp_set_num_threads(threads);
         } else {
             // An X arena too small for any panel, set on one rank, becomes every
             // rank's arena in set_parallel, so cal_chi0s fails on every rank,

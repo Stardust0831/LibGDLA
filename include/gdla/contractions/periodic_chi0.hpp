@@ -272,6 +272,7 @@ public:
                 std::map<Key,int> owners;
                 // Only the contracted block of each mirror pair gets an owner.
                 if (route.transpose_symmetry) outputs=mirror_pairs(outputs,mirrors);
+                auto bytes=[&](const Key& k){return sizeof(T)*aux_.at(k[0])*aux_.at(k[1]);};
                 if (translation_grid_) {
                     // Estimated closure cost of an output (A,B,R).
                     auto cost=[&](const Key& k) {
@@ -280,78 +281,9 @@ public:
                         // Direct: u·W_B·q·(p+v) over the neighbours of B. Crossed: u·v·p·q.
                         return u*q*(width.at(k[1])*(p+v)+v*p);
                     };
-                    // The outputs of a left atom A are split over all ranks (the GPU
-                    // closes X batches in lockstep, the CPU closes X rounds of all
-                    // atoms), per atom pair (A,B) in one of three ways:
-                    //  - A pair too costly for one rank whose R outputs still give every
-                    //    rank a long run (dense k) is dealt round-robin: each rank closes
-                    //    1/N of it, whatever the cost model says.
-                    //  - Otherwise the pair goes whole to the rank of its right atom B.
-                    //    Each species (atoms of equal aux and AO sizes) gives every rank
-                    //    the same number of its atoms, round-robin in atom order, so
-                    //    every rank closes the same species mix for every A without a
-                    //    cost model, and needs the right C of atoms/N atoms only.
-                    //  - The atoms left over when a species does not divide by N are
-                    //    cut, per A, into one contiguous range per rank of equal
-                    //    estimated cost, in an order that interleaves the species.
-                    constexpr std::size_t long_run=8;
-                    std::map<int,int> rank_of;
-                    std::map<int,double> place;
-                    {
-                        std::map<std::pair<std::size_t,std::size_t>,std::vector<int>> species;
-                        for (const auto& [a,ckeys]:c_by_atom) species[{aux_.at(a),ao_.at(a)}].push_back(a);
-                        for (const auto& [shape,atoms]:species) {
-                            const std::size_t whole=atoms.size()/std::size_t(ranks_)*std::size_t(ranks_);
-                            for (std::size_t i=0;i<atoms.size();++i) {
-                                if (i<whole) rank_of[atoms[i]]=int(i%std::size_t(ranks_));
-                                place[atoms[i]]=(double(i)+.5)/double(atoms.size());
-                            }
-                        }
-                    }
-                    struct Run { std::set<Key>::const_iterator begin,end; std::size_t n=0; double cost=0; };
-                    std::size_t dealt=0;
-                    for (auto it=outputs.begin();it!=outputs.end();) {
-                        std::vector<Run> runs;
-                        double total=0;
-                        for (const int a=(*it)[0];it!=outputs.end() && (*it)[0]==a;) {
-                            Run run{it,it};
-                            for (;run.end!=outputs.end() && (*run.end)[0]==a && (*run.end)[1]==(*it)[1];++run.end) {
-                                ++run.n;
-                                run.cost+=cost(*run.end);
-                            }
-                            total+=run.cost;
-                            it=run.end;
-                            runs.push_back(run);
-                        }
-                        std::vector<const Run*> cut;
-                        double rest=0;
-                        for (const auto& run:runs) {
-                            const int b=(*run.begin)[1];
-                            if (run.n>=long_run*std::size_t(ranks_) && run.cost>total/double(ranks_)/2) {
-                                for (auto k=run.begin;k!=run.end;++k) owners[*k]=int(dealt++%std::size_t(ranks_));
-                            } else if (rank_of.count(b)) {
-                                for (auto k=run.begin;k!=run.end;++k) owners[*k]=rank_of.at(b);
-                            } else {
-                                cut.push_back(&run);
-                                rest+=run.cost;
-                            }
-                        }
-                        // The runs of one A have distinct right atoms, so the order is
-                        // total; std::sort, unlike stable_sort, allocates nothing.
-                        std::sort(cut.begin(),cut.end(),[&](const Run* x,const Run* y) {
-                            const int bx=(*x->begin)[1],by=(*y->begin)[1];
-                            return std::make_pair(place.at(bx),bx)<std::make_pair(place.at(by),by);
-                        });
-                        double done=0;
-                        for (const Run* run:cut)
-                            for (auto k=run->begin;k!=run->end;++k) {
-                                const double w=cost(*k);
-                                owners[*k]=int(std::min(double(ranks_-1),std::floor(double(ranks_)*(done+w/2)/rest)));
-                                done+=w;
-                            }
-                    }
+                    owners=translation_owners(outputs,ranks_,aux_,ao_,cost,bytes);
                 } else {
-                    owners=place_3d(outputs,ranks_,[&](const Key& k){return sizeof(T)*aux_.at(k[0])*aux_.at(k[1]);});
+                    owners=place_3d(outputs,ranks_,bytes);
                 }
                 for (const auto& [k,owner]:owners) {
                     left_all[owner].insert(k[0]);
