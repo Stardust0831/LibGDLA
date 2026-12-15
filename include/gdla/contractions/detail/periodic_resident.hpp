@@ -199,23 +199,56 @@ public:
 inline Directory close22_layout(const Directory& sigma,const Directory& cs,const Directory& ws,
                                 const Directory& left,const Basis& ao,const Basis& aux,
                                 const Cell& period,int ranks,bool paired) {
-    if (ranks<2 || sigma.size()!=ws.size() || left.size()!=ws.size()) return {};
+    if (ranks<2 || sigma.size()/ranks<16 || sigma.size()>ws.size()) return {};
+    const bool reduced=sigma.size()<ws.size();
+    if (reduced ? !paired : left.size()!=ws.size()) return {};
     auto images=ws.size();
     for (std::size_t d:{ao.size(),ao.size(),std::size_t(period[0]),
                         std::size_t(period[1]),std::size_t(period[2])}) {
         if (!d || images%d) return {};
         images/=d;
     }
-    if (images!=1 || ws.size()/ranks<16) return {};
-    std::map<int,double> width;
+    if (images!=1) return {};
+    // A symmetry sector can omit entire X rows. Count C images as
+    // Close22 tasks only if all neighbours of each retained row exist.
+    if (reduced) {
+        std::map<int,std::size_t> row_tiles;
+        for (const auto& [k,r]:left) ++row_tiles[k[0]];
+        for (const auto& [k,r]:sigma)
+            if (row_tiles[k[0]]!=ws.size()/ao.size()) return {};
+    }
+    std::map<int,double> width,terms;
     std::set<std::pair<int,int>> partners;
     for (const auto& [k,r]:cs) {
         width[k[0]]+=double(ao.at(k[1]));
+        if (reduced) ++terms[k[0]];
         partners.emplace(k[0],k[1]);
     }
     // Each full column already spans the X row. Avoid widening sparse halos.
     if (partners.size()/ao.size()!=ao.size()) return {};
     std::vector<double> before(ranks),after(ranks);
+    auto flops=[&](int a,int b) {
+        // Per C image, the paired order pays for WC once and X WC twice.
+        return paired
+            ? 2.*ao.at(b)*width.at(b)*aux.at(a)*(aux.at(b)+2.*ao.at(a))
+            : 2.*ao.at(a)*width.at(b)*aux.at(b)*(aux.at(a)+ao.at(b));
+    };
+    // Short paired panels pay for dispatch and reduction even on small
+    // atoms. Give each C image one unit, plus its share of the largest
+    // average work per image. Full grids retain their GEMM-only model.
+    double unit=0;
+    if (reduced)
+        for (const auto& [k,r]:sigma)
+            unit=std::max(unit,flops(k[0],k[1])/terms.at(k[1]));
+    auto cost=[&](int a,int b) {
+        return flops(a,b)+(reduced ? unit*terms.at(b) : 0.);
+    };
+    // With irreducible outputs a rank can own unequal fractions of
+    // several rows. Include later rows when selecting the lightest peer.
+    if (reduced) {
+        for (const auto& [k,r]:sigma) before[r]+=cost(k[0],k[1]);
+        after=before;
+    }
     Directory plan;
     for (auto begin=sigma.begin();begin!=sigma.end();) {
         const int a=begin->first[0];
@@ -225,16 +258,14 @@ inline Directory close22_layout(const Directory& sigma,const Directory& cs,const
         std::map<int,int> owner;
         for (;end!=sigma.end() && end->first[0]==a;++end) {
             const int b=end->first[1],r=end->second;
-            // A complete column on one rank already uses all required
-            // translations. A translation-split column need not do so.
-            if (owner.emplace(b,r).first->second!=r) return {};
-            // Per C image, the paired order pays for WC once and X WC twice.
-            const double flops=paired
-                ? 2.*ao.at(b)*width.at(b)*aux.at(a)*(aux.at(b)+2.*ao.at(a))
-                : 2.*ao.at(a)*width.at(b)*aux.at(b)*(aux.at(a)+ao.at(b));
-            work[b]=flops;
-            before[r]+=flops;
-            after[r]+=flops;
+            // Keep the full-grid translation split unchanged. For an
+            // irreducible row only use ranks already computing this row.
+            if (!reduced && owner.emplace(b,r).first->second!=r) return {};
+            work[b]=cost(a,b);
+            if (!reduced) {
+                before[r]+=work[b];
+                after[r]+=work[b];
+            }
             peers.insert(r);
         }
         // Keep a tile where it is unless moving it strictly reduces

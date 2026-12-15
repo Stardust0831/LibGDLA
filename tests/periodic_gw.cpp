@@ -688,6 +688,47 @@ void mesh8(int rank,int ranks,bool gpu) {
                         <<" input_total="<<total<<" input_max_rank="<<hi<<std::endl;
     if (count!=512 || err!=0 || total!=8200 || hi>8+16*((512+ranks-1)/ranks)) MPI_Abort(MPI_COMM_WORLD,3);
 }
+#if DDLA_HAS_GPU
+void reduced_close22_schedule() {
+    using namespace periodic_detail;
+    const Cell period{32,1,1};
+    const periodic_detail::Basis sizes{{0,2},{1,2}};
+    Directory w,x,c,sector;
+    for (int a:{0,1}) for (int b:{0,1}) {
+        c[key(a,b,{})]=0;
+        for (int i=-16;i<16;++i) {
+            const auto k=key(a,b,{i,0,0});
+            w[k]=0;
+            if (a==0) {
+                x[k]=0;
+                if (i<8) sector[k]=i<4 ? 0 : 1;
+            }
+        }
+    }
+    auto check=[&](const periodic_detail::Basis& ao,int expected) {
+        const auto plan=close22_layout(sector,c,w,x,ao,sizes,period,2,true);
+        int count[2]{};
+        for (const auto& [k,r]:plan) {
+            if (!sector.count(k) || r<0 || r>1) throw std::runtime_error("Invalid Close22 route");
+            ++count[r];
+        }
+        if (count[0]!=expected || count[1]!=48-expected)
+            throw std::runtime_error("Unbalanced reduced Close22");
+    };
+    check(sizes,24);
+    if (!close22_layout(sector,c,w,x,sizes,sizes,period,2,false).empty())
+        throw std::runtime_error("Unpaired reduced grid should retain its owners");
+    // Same total GEMM work, but twice as many small tiles on rank 1.
+    sector.clear();
+    for (const auto& [k,r]:x)
+        if (k[1] || k[2]<0) sector[k]=k[1];
+    check({{0,4},{1,2}},21);
+    x.erase(x.begin());
+    if (!close22_layout(sector,c,w,x,sizes,sizes,period,2,true).empty())
+        throw std::runtime_error("Close22 moved a tile on an incomplete X row");
+}
+#endif
+
 // Reflection exchanges the two cells r and -r and flips the odd AO.
 // An on-site diagonal C gives sigma(r) = 4 W(r) G(r) for all four attachments.
 void gw_stars(int rank,int ranks,bool gpu) {
@@ -859,6 +900,9 @@ int main(int argc,char** argv) {
             MPI_Finalize();
             return 0;
         }
+#if DDLA_HAS_GPU
+        reduced_close22_schedule();
+#endif
         check_screening_order(rank,ranks);
         if (!rank) { even_split(); interleave_order(); close22_schedule(); receive_pool(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";

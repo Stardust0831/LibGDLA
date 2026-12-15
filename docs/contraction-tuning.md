@@ -431,11 +431,16 @@ in each bounded panel. The two tall buffers use at most 64 MiB each.
 Sparse G and smaller panels keep the term-by-term schedule. The packed
 products change the order of floating-point additions.
 
-With CCL, complete atom-pair coverage and unsplit translation columns,
-Close22 estimates the cost of each output tile. A rank can move excess
-tiles to another rank with the same X row. This requires at least 16 outputs
-per rank on average and a predicted reduction of more than 5% in the maximum
-GEMM work. The paired estimate assumes WC reuse for every term.
+With CCL, complete W and complete C atom-pair coverage, Close22 estimates
+the cost of each output tile. A full output grid keeps the unsplit-column
+requirement. For a reduced sector only the paired path can move
+tiles. Each retained X row must span all neighbour atoms and translations.
+The planner includes all retained rows in each rank's load. To account for
+short panels it adds the C image count to GEMM work normalized by the
+largest average FLOPs per image among the retained tiles. A tile can move
+only between ranks already using the same row. This requires at least 16
+outputs per rank on average and a predicted reduction of more than 5% in
+the maximum load. The paired estimate assumes WC reuse for every term.
 The solver rebuilds the plan when switching between single and paired calls.
 Other stages and the public output distribution keep their original owners.
 
