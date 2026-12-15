@@ -656,7 +656,8 @@ public:
     }
     // Collective. A failure on any rank throws on every rank and drops the
     // cached plan and inputs, so the next call rebuilds them consistently.
-    std::unique_ptr<Arena> run(const Inputs& inputs,Verdict& verdict,Arena* partner=nullptr) {
+    std::unique_ptr<Arena> run(const Inputs& inputs,Verdict& verdict,
+                               const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr) {
         try {
             for (auto s:{Coeff,Screened,Green}) load_halo(s,*inputs[s],verdict);
             ddla::vector<T> scratch(engine_.queue());
@@ -702,7 +703,8 @@ public:
                     };
 #if GDLA_HAS_CHI0_KERNELS
                     if (packed_cg<T>(engine_.queue(),s,owners_[Coeff],owners_[Green],
-                                                 output.blocks,ao_,aux_,period_,limit_,input,target))
+                                                 output.blocks,output.values.data(),ao_,aux_,period_,limit_,input,target,
+                                                 stars,restored))
                         return;
 #endif
                     const auto index=static_cast<std::size_t>(s);

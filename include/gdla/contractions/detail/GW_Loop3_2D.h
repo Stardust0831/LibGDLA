@@ -143,6 +143,11 @@ public:
     bool uses_atom_pairs() const { return bool(periodic_) || GW_AtomPair::uses_atom_pairs(); }
     bool uses_dense_blocks() const { return bool(layout_); }
 
+    void set_x_stars(PeriodicGW<double>::XStars stars) {
+        if (!periodic_) throw std::logic_error("GW X stars require the periodic layout");
+        periodic_->set_x_stars(std::move(stars));
+    }
+    std::size_t restored_x_blocks() const { return periodic_ ? periodic_->restored_x_blocks() : 0; }
     static constexpr bool supports_output_sectors=PeriodicGW<double>::supports_output_sectors;
     void set_symmetry(bool active, const periodic_detail::OutputSectors::Map& sectors) {
         if (periodic_) return periodic_->set_symmetry(active, sectors);

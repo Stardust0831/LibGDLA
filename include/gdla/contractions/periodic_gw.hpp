@@ -16,6 +16,7 @@ public:
     using Position = std::array<double, 3>;
     using Native = periodic_detail::Native<T>;
     static constexpr bool supports_output_sectors = true;
+    using XStars = periodic_detail::ChiXStars;
     Native Sigmas;
 
     // The panel limit counts terms per rank and batch on CPU and GPU.
@@ -72,11 +73,22 @@ public:
 
     void set_symmetry(bool active, const periodic_detail::OutputSectors::Map& sectors) {
         engine_.sectors_.set(engine_.comm_handle(), engine_.period_, ao_, active, sectors);
+        engine_.gw_stars_ = {};
 #if DDLA_HAS_GPU
         engine_.clear_gpu_plan();
         if (engine_.compact_gw_) engine_.compact_gw_->invalidate_plan();
 #endif
     }
+
+    // Collective. Supply the same (auxiliary, partner, local) axes as chi0.
+    // Both signed Green functions and C must respect the supplied rotations.
+    void set_x_stars(XStars stars) {
+        static_assert(std::is_same_v<T,double>, "GW X rotations require real double");
+        if (!engine_.sectors_.active()) throw std::logic_error("Enable GW sectors before X stars");
+        stars.validate(engine_.comm_handle(),engine_.period_,ao_,aux_);
+        engine_.gw_stars_ = std::move(stars);
+    }
+    std::size_t restored_x_blocks() const { return engine_.restored_x_; }
 
     void set_Cs(const Native& v, double t, const std::string& s = "") { engine_.set_AB(v, t, s); }
     void set_Ws(const Native& v, double t, const std::string& s = "") { engine_.set_tensor(Link::a0b0, v, t, s); }

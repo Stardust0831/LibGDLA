@@ -1,6 +1,6 @@
 // Panel products for periodic C*G on the resident GPU path.
 #pragma once
-#include "periodic_chi_copy.hpp"
+#include "periodic_gw_stars.hpp"
 #include "periodic_gpu.hpp"
 #include <climits>
 
@@ -11,8 +11,9 @@ namespace gdla::contractions::periodic_detail {
 // contributed. This avoids a full-size partial product for every (C,G) pair.
 template<class T,class Blocks,class Input,class Output>
 bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory& gs,
-               const Blocks& blocks,const Basis& ao,const Basis& aux,Cell period,
-               std::size_t limit,Input input,Output output) {
+               const Blocks& blocks,T* base,const Basis& ao,const Basis& aux,Cell period,
+               std::size_t limit,Input input,Output output,
+               const ChiXStars& stars,std::size_t& restored) {
     if (stage!=Stage::LeftCG && stage!=Stage::RightCG) return false;
     if (blocks.empty()) return true;
     if (limit<256 || blocks.size()<16) return false;
@@ -53,12 +54,31 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
         copy_chi_tiles(ddla::ddlaGetStream(queue),device.data(),copies.size(),
                        std::max(rows,max_ao)*max_ao,sizeof(T));
     };
-    for (auto first=blocks.begin();first!=blocks.end();) {
-        const int i=first->first[0],j=first->first[1];
+    // Only omit a tile whose representative is resident in this slice.
+    // A direct tile is never itself an image. Keep the original owners
+    // and restore before any of the existing halo exchanges.
+    std::vector<Key> direct;
+    std::vector<ChiXJob> rotations;
+    direct.reserve(blocks.size());
+    for (const auto& [k,dst]:blocks) {
+        if constexpr (std::is_same_v<T,double>) {
+            if (const auto* source=stars.source(k)) {
+                const auto src=blocks.find(*source);
+                if (src!=blocks.end() && src->second.offset<=std::size_t(INT_MAX-src->second.size)
+                                      && dst.offset<=std::size_t(INT_MAX-dst.size)) {
+                    rotations.push_back(gw_x_job(stars,k,src->second.offset,dst.offset));
+                    continue;
+                }
+            }
+        }
+        direct.push_back(k);
+    }
+    for (auto first=direct.begin();first!=direct.end();) {
+        const int i=(*first)[0],j=(*first)[1];
         const int m=int(aux.at(i)*ao.at(i)),nj=int(ao.at(j));
         auto last=first;
         int n=0;
-        while (last!=blocks.end() && last->first[0]==i && last->first[1]==j &&
+        while (last!=direct.end() && (*last)[0]==i && (*last)[1]==j &&
                n<int(batch)*nj) {
             ++last; n+=nj;
         }
@@ -77,7 +97,7 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
                 pack(input(C,ck).ptr,a.data()+row,m,nl,nl,k);
                 int col=0;
                 for (auto out=first;out!=last;++out,col+=nj) {
-                    const auto r=cell(out->first);
+                    const auto r=cell(*out);
                     const auto g=right ? key(j,l,displacement(cell(ck),{},r,period))
                                        : key(l,j,displacement(r,{},cell(ck),period));
                     pack(input(G,g).ptr,b.data()+row*n+col,nl,nj,right?nl:nj,n,right);
@@ -94,10 +114,25 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
         copies.clear();
         int col=0;
         for (auto out=first;out!=last;++out,col+=nj)
-            pack(x.data()+col,output(out->first).ptr,m,nj,n,nj);
+            pack(x.data()+col,output(*out).ptr,m,nj,n,nj);
         launch();
         gpu::sync(queue);
         first=last;
+    }
+    if constexpr (std::is_same_v<T,double>) {
+        if (!rotations.empty()) {
+            ddla::vector<ChiXJob> jobs(queue);
+            ddla::vector<ChiXRow> sr(queue);
+            ddla::vector<ChiXEntry> se(queue);
+            jobs.resize(rotations.size()); sr.resize(stars.rows().size()); se.resize(stars.entries().size());
+            gpu::upload(jobs.size(),rotations.data(),jobs.data(),queue);
+            gpu::upload(sr.size(),stars.rows().data(),sr.data(),queue);
+            gpu::upload(se.size(),stars.entries().data(),se.data(),queue);
+            restore_chi_x(ddla::ddlaGetStream(queue),base,
+                          jobs.data(),jobs.size(),sr.data(),se.data());
+            gpu::sync(queue);
+            restored+=rotations.size();
+        }
     }
     return true;
 }

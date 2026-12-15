@@ -171,6 +171,20 @@ Use `GW::use_atom_pairs(ao, aux)` for real multi-cell GW. The Γ dense-block
 layout rejects a non-unit period. Use `PeriodicGW<T>` directly for complex
 FP64, explicit panel sizes or device output.
 
+For real periodic GW with active crystal sectors, call
+`set_x_stars(std::move(stars))` after `set_symmetry(true, sectors)` on every
+rank. `PeriodicGW<double>::XStars` uses [the χ₀ axis convention](#crystal-stars-for-x)
+for both C-G half-products. The GW solver handles the internal permutation
+of the AO axes. Supply only operations respected by C and **both** signed G
+fields after screening. Resetting symmetry or parallelism clears the plan.
+
+The CPU path restores an image when its representative has the same owner.
+The compact GPU path additionally requires a packed C-G panel and a
+representative in the same resident slice. All other products use the
+direct contraction. `restored_x_blocks()` counts the local reconstructions
+of the last contraction, including repeated builds of the same intermediate
+and both signs of a paired call.
+
 - **CPU** starts at 32 terms per rank per panel. A panel with fewer output
   blocks than OpenMP threads runs the outer loop serially and can rely on
   threaded BLAS. If many panels have too few blocks, try a larger third

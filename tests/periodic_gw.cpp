@@ -688,6 +688,64 @@ void mesh8(int rank,int ranks,bool gpu) {
                         <<" input_total="<<total<<" input_max_rank="<<hi<<std::endl;
     if (count!=512 || err!=0 || total!=8200 || hi>8+16*((512+ranks-1)/ranks)) MPI_Abort(MPI_COMM_WORLD,3);
 }
+// Reflection exchanges the two cells r and -r and flips the odd AO.
+// An on-site diagonal C gives sigma(r) = 4 W(r) G(r) for all four attachments.
+void gw_stars(int rank,int ranks,bool gpu) {
+    constexpr int n=64;
+    PeriodicGW<> gw({{0,2}},{{0,1}},256);
+    gw.use_gpu(gpu);
+    gw.set_parallel(MPI_COMM_WORLD,{{0,{0,0,0}}},lattice,{n,1,1});
+    Native c,w,g,minus;
+    if (!rank) {
+        RI::Tensor<double> t({1,2,2});
+        t.ptr()[0]=t.ptr()[3]=1;
+        t.ptr()[1]=t.ptr()[2]=0;
+        c[0][{0,{0,0,0}}]=t;
+    }
+    PeriodicGW<>::XStars stars;
+    const int aux=stars.add_axis(1,[](int,int){return 1.;});
+    const int ao=stars.add_axis(2,[](int i,int j){return i!=j ? 0. : (i ? -1. : 1.);});
+    periodic_detail::OutputSectors::Map all;
+    auto value=[](int r,int i) { return i==0 ? 1. : i==3 ? 2. : r==-n/2 ? 0. : (i==1 ? r : -r); };
+    for (int r=-n/2;r<n/2;++r) {
+        all[{0,0}].insert({r,0,0});
+        if (r>0) stars.add_image({0,0,r,0,0},{0,0,-r,0,0},aux,ao,ao);
+        if ((r+n/2)%ranks!=rank) continue;
+        RI::Tensor<double> a({1,1}),b({2,2}),d({2,2});
+        a.ptr()[0]=1;
+        for (int i=0;i<4;++i) {
+            b.ptr()[i]=value(r,i);
+            d.ptr()[i]=-2*b.ptr()[i];
+        }
+        w[0][{0,{r,0,0}}]=a; g[0][{0,{r,0,0}}]=b; minus[0][{0,{r,0,0}}]=d;
+    }
+    gw.set_Cs(c,0); gw.set_Ws(w,0); gw.set_Gs(g,0); gw.set_Gs(minus,0,"minus");
+    gw.set_symmetry(true,all);
+    gw.set_x_stars(std::move(stars));
+    auto check=[&](const Native& out,double scale) {
+        int count=0;
+        for (const auto& [a,row]:out) for (const auto& [br,t]:row) {
+            ++count;
+            for (int i=0;i<4;++i)
+                if (t.ptr()[i]!=scale*value(br.second[0],i)) MPI_Abort(MPI_COMM_WORLD,7);
+        }
+        MPI_Allreduce(MPI_IN_PLACE,&count,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+        if (count!=n) MPI_Abort(MPI_COMM_WORLD,7);
+    };
+    gw.cal_Sigmas();
+    check(gw.Sigmas,4);
+    if (ranks==1 && (!gpu || gw.uses_compact_gpu()) && !gw.restored_x_blocks())
+        MPI_Abort(MPI_COMM_WORLD,7);
+    std::array<Native,2> pair;
+    if (gw.try_cal_Sigmas_pair("","",{"","minus"},pair)) {
+        check(pair[0],4); check(pair[1],-8);
+    }
+    gw.set_symmetry(false,{});
+    gw.cal_Sigmas();
+    check(gw.Sigmas,4);
+    if (gw.restored_x_blocks()) MPI_Abort(MPI_COMM_WORLD,7);
+}
+
 // Each stage has 257^2 terms on one rank, just over the topology cache limit.
 void streaming_panel(int rank,int ranks) {
     constexpr int cells=257;
@@ -761,6 +819,7 @@ int main(int argc,char** argv) {
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
         verify<double>(rank,ranks,{1,1,1},gpu,7,{-1,-1},true);
         verify<std::complex<double>>(rank,ranks,{1,1,1},gpu,7,{-1,-1},true);
+        gw_stars(rank,ranks,gpu);
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
         if (!gpu) {
             verify<double>(rank,ranks,{2,1,1},gpu); verify<std::complex<double>>(rank,ranks,{2,1,1},gpu);

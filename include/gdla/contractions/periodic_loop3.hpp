@@ -2,6 +2,7 @@
 // contractions across CPU and device-resident GPU (RCCL/NCCL/DDLA).
 #pragma once
 #include "detail/periodic_loop3_core.hpp"
+#include "detail/periodic_gw_stars.hpp"
 #include <ddla/ddla_config.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -228,6 +229,8 @@ private:
         ranks_ = ranks;
         period_ = period;
         sectors_ = {};
+        gw_stars_ = {};
+        restored_x_ = 0;
         panel_terms_ = panel_terms;
         last_out_row_ = nullptr;
         last_out_col_ = nullptr;
@@ -666,6 +669,7 @@ private:
         // Local failures are agreed before every exchange and before return.
         Verdict verdict(comm_->value);
 
+        restored_x_ = 0;
         // Collective agreement on labels and fac_add.
         int nlabels = int(nlabels_sz), root_nlabels = nlabels;
         MPI_Bcast(&root_nlabels, 1, MPI_INT, 0, comm_->value);
@@ -812,7 +816,8 @@ private:
         auto run_compact = [&] {
             device_result_.clear();
             auto other = compact_gw_->run({gw.a->device.get(), gw.w->device.get(), gw.g->device.get()},
-                                          verdict, partner ? partner->device.get() : nullptr);
+                                          verdict, gw_stars_, restored_x_,
+                                          partner ? partner->device.get() : nullptr);
             auto first = compact_gw_->take_result();
             if (download) {
                 Native result;
@@ -1210,7 +1215,7 @@ private:
                      const OutShape& out_shape,
                      double fac_add, bool accumulate_into_result,
                      Native* out_host, periodic_detail::Verdict& verdict,
-                     const Input* partner, Native* other_out) const {
+                     const Input* partner, Native* other_out) {
         using namespace periodic_detail;
         const Directory empty;
 
@@ -1338,9 +1343,12 @@ private:
             if (id < 0 || interm_stores[id]) return;
             auto& spec = interms[id];
             std::unique_ptr<Store> st;
+            Directory images;
             verdict.run([&] {
                 st = std::make_unique<Store>();
                 st->owner = std::move(spec.dir);
+                if (spec.stage == Stage::LeftCG || spec.stage == Stage::RightCG)
+                    images = split_gw_images(gw_stars_, st->owner);
             });
             verdict.agree();
             if (!st->owner.empty()) {
@@ -1378,6 +1386,18 @@ private:
                         visit_loop3(Stage::Pair11, spec.c_in->store.owner, empty, spec.m_in->store.owner,
                                     spec.g_in->store.owner, empty, empty, period_, emit);
                     });
+                }
+            }
+            if constexpr (std::is_same_v<T, double>) {
+                if (!images.empty()) {
+                    verdict.run([&] {
+                        const auto before = st->local.size();
+                        restore_gw_images(gw_stars_, images, rank_, st->local);
+                        if (partner) restore_gw_images(gw_stars_, images, rank_, other_interms[id]);
+                        restored_x_ += (st->local.size() - before) * (partner ? 2 : 1);
+                        st->owner.merge(images);
+                    });
+                    verdict.agree();
                 }
             }
             interm_stores[id] = std::move(st);
@@ -2105,6 +2125,8 @@ private:
     bool gpu_requested_ = false, default_panel_ = false;
     Cell period_{};
     periodic_detail::OutputSectors sectors_;
+    periodic_detail::ChiXStars gw_stars_;
+    std::size_t restored_x_ = 0;
     int rank_ = 0, ranks_ = 0;
     std::uint64_t next_input_id_ = 0;
     const Basis* last_out_row_ = nullptr;
