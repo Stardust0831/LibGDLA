@@ -502,6 +502,11 @@ and owners. The paired path shares two products.
   then holds one transposed W tile across its GEMM batches. WC storage is
   bounded by the panel limit, 128 terms and 192 MiB, with room for at
   least one indivisible tile. The two signs have separate partial sums.
+  Up to eight panels share a stream. Each panel has its own pinned
+  arguments for the WC product, both contractions and the final reduction.
+  Stream order protects the shared transpose tile and matrix buffers.
+  The host waits before growing a buffer, reusing an argument list or
+  leaving the slice, including a slice with only transposes.
 * Large Close22 terms can nearly cancel Close21. At C upload, ranks
   exchange one maximum absolute entry per screened C block. For each
   central atom, blocks exceeding 16 times the upper median of these

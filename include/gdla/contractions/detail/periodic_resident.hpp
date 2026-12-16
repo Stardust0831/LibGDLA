@@ -40,8 +40,8 @@ class PeriodicDevice {
     // The matrices stay on a single ordered stream. Only the pinned
     // argument lists need distinct storage until their uploads complete.
     struct PairArgs {
-        BatchGemm<T> cw,apply;
-        explicit PairArgs(gpu::Queue q):cw(q),apply(q) {}
+        BatchGemm<T> cw,apply,reduce;
+        explicit PairArgs(gpu::Queue q):cw(q),apply(q),reduce(q) {}
     };
     std::array<std::optional<PairArgs>,8> pair_args_;
     std::size_t pending_pairs_=0;
@@ -64,17 +64,16 @@ public:
         tmp_.reset();
         partials_.reset();
     }
-    void finish_pairs() {
-        if (!pending_pairs_) return;
+    void finish_pairs(bool force=false) {
+        if (!pending_pairs_ && !force) return;
         GWInterval timer{profile.products};
         gpu::sync(queue_);
         pending_pairs_=0;
     }
     void drain_pairs() noexcept {
-        if (pending_pairs_) {
-            ddla::ddlaSynchronize(queue_);
-            pending_pairs_=0;
-        }
+        // A W transpose or ones upload can precede the first GEMM.
+        ddla::ddlaSynchronize(queue_);
+        pending_pairs_=0;
     }
     // For fixed W every distinct C image maps to a distinct H output.
     // This lets the second product accumulate directly, without partial H.
@@ -132,29 +131,35 @@ public:
         const auto j=input(panel.front())[0].shape[2];
         const auto width=count({s,j,u}),elements=count(plus.shape);
         const auto nt=n*width,np=2*n*elements;
+        // A later panel may overwrite workspace in stream order. Reallocation
+        // and reuse of pinned upload buffers require a completed queue.
+        if (pending_pairs_==pair_args_.size() || nt>tmp_.capacity() ||
+            np>partials_.capacity() || n>ones_.size()) finish_pairs();
+        auto& slot=pair_args_[pending_pairs_];
+        if (!slot) slot.emplace(queue_);
         if (nt>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
         if (np>partials_.capacity() && partials_.capacity()) partials_.reset();
         tmp_.resize(nt);
         partials_.resize(np);
         ensure_ones(n);
-        first_.prepare(n,true);
-        second_.prepare(2*n,false,true);
-        reduce_.prepare(2);
+        slot->cw.prepare(n,true);
+        slot->apply.prepare(2*n,false,true);
+        slot->reduce.prepare(2);
         for (std::size_t i=0;i<n;++i) {
             const auto [x,y,c]=input(panel[i]);
             auto* wc=tmp_.data()+i*width;
             // [s*j,u] = C[v,s*j]^T W[u,v]^T, then X[p,j*u] WC[s,j*u]^T.
-            first_.add(s*j,u,v,c.ptr,w.ptr,wc);
-            second_.add(p,s,j*u,x.ptr,wc,partials_.data()+i*elements);
-            second_.add(p,s,j*u,y.ptr,wc,partials_.data()+(n+i)*elements);
+            slot->cw.add(s*j,u,v,c.ptr,w.ptr,wc);
+            slot->apply.add(p,s,j*u,x.ptr,wc,partials_.data()+i*elements);
+            slot->apply.add(p,s,j*u,y.ptr,wc,partials_.data()+(n+i)*elements);
         }
-        reduce_.add(1,elements,int(n),ones_.data(),partials_.data(),plus.ptr);
-        reduce_.add(1,elements,int(n),ones_.data(),partials_.data()+n*elements,minus.ptr);
+        slot->reduce.add(1,elements,int(n),ones_.data(),partials_.data(),plus.ptr);
+        slot->reduce.add(1,elements,int(n),ones_.data(),partials_.data()+n*elements,minus.ptr);
         GWInterval timer{profile.products};
-        first_.launch();
-        second_.launch();
-        reduce_.launch(T(1));
-        gpu::sync(queue_);
+        ++pending_pairs_;
+        slot->cw.launch();
+        slot->apply.launch();
+        slot->reduce.launch(T(1));
     }
 
     template<class Input,class Output>
@@ -782,7 +787,8 @@ private:
             if (panel.size()==capacity) flush();
         });
         flush();
-        gpu::sync(engine_.queue());
+        // A slice with no WC panels may still have queued X transposes.
+        engine_.finish_pairs(true);
         engine_.release_work();
     }
 public:
@@ -1161,8 +1167,13 @@ public:
                     verdict.run([&] {
                         GWInterval stage_timer{profile().stages[static_cast<std::size_t>(Stage::Close22)]};
                         GWInterval local{profile().local_work};
-                        shared_close22(inputs,slice,*x,*xh,*intermediate,*halo,*other_sigma,
-                                       remote.get(),other_remote.get(),scratch);
+                        try {
+                            shared_close22(inputs,slice,*x,*xh,*intermediate,*halo,*other_sigma,
+                                           remote.get(),other_remote.get(),scratch);
+                        } catch (...) {
+                            engine_.drain_pairs();
+                            throw;
+                        }
                         intermediate.reset();
                         halo.reset();
                     });

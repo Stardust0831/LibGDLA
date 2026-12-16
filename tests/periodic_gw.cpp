@@ -1019,6 +1019,8 @@ int main(int argc,char** argv) {
             // Cross the eight-slot queue boundary and drain a short final
             // group, then replay with the signs reversed and compare both.
             verify<double>(rank,ranks,{3,3,1},gpu,2,{-1,-1},true,{{3,2},{8,2}});
+            // Exercise slot reuse and a short final panel with complex data.
+            verify<std::complex<double>>(rank,ranks,{3,3,1},gpu,3,{-1,-1},true,{{3,2},{8,2}});
             verify<double>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);
             verify<std::complex<double>>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);
         }
