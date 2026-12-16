@@ -37,6 +37,15 @@ class PeriodicDevice {
     BatchGemm<T> first_,second_,reduce_;
     PinnedHostBuffer<T> units_;
 
+    // The matrices stay on a single ordered stream. Only the pinned
+    // argument lists need distinct storage until their uploads complete.
+    struct PairArgs {
+        BatchGemm<T> cw,apply;
+        explicit PairArgs(gpu::Queue q):cw(q),apply(q) {}
+    };
+    std::array<std::optional<PairArgs>,8> pair_args_;
+    std::size_t pending_pairs_=0;
+
     void ensure_ones(std::size_t n) {
         if (ones_.size()>=n) return;
         units_.assign(n,T(1));
@@ -55,6 +64,18 @@ public:
         tmp_.reset();
         partials_.reset();
     }
+    void finish_pairs() {
+        if (!pending_pairs_) return;
+        GWInterval timer{profile.products};
+        gpu::sync(queue_);
+        pending_pairs_=0;
+    }
+    void drain_pairs() noexcept {
+        if (pending_pairs_) {
+            ddla::ddlaSynchronize(queue_);
+            pending_pairs_=0;
+        }
+    }
     // For fixed W every distinct C image maps to a distinct H output.
     // This lets the second product accumulate directly, without partial H.
     template<class Input,class Output,class Partner>
@@ -69,25 +90,35 @@ public:
             const auto& dims=view(C,t.input[0]).shape;
             words+=dims[1]*dims[2]*v;
         }
+        // Both GEMMs of a panel precede the next scratch write. Fence
+        // before growing scratch or reusing any asynchronous upload.
+        if (pending_pairs_==pair_args_.size() || words>tmp_.capacity()) finish_pairs();
         if (words>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
         tmp_.resize(words);
-        first_.prepare(panel.size(),true);
-        second_.prepare((other_g ? 2 : 1)*panel.size(),true);
+        auto& slot=pair_args_[pending_pairs_];
+        if (other_g && !slot) slot.emplace(queue_);
+        auto& cw=other_g ? slot->cw : first_;
+        auto& apply=other_g ? slot->apply : second_;
+        cw.prepare(panel.size(),true);
+        apply.prepare((other_g ? 2 : 1)*panel.size(),true);
         auto g=view(G,w);
         auto* tmp=tmp_.data();
         for (const auto& t:panel) {
             const auto a=view(C,t.input[0]);
             const auto p=a.shape[1],j=a.shape[2];
-            first_.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
-            second_.add(j*v,g.shape[1],p,tmp,g.ptr,output(t.out).ptr);
+            cw.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
+            apply.add(j*v,g.shape[1],p,tmp,g.ptr,output(t.out).ptr);
             // Both signs consume the same C^T W before the scratch is reused.
-            if (other_g) second_.add(j*v,g.shape[1],p,tmp,other_g,other_h(t.out).ptr);
+            if (other_g) apply.add(j*v,g.shape[1],p,tmp,other_g,other_h(t.out).ptr);
             tmp+=p*j*v;
         }
         GWInterval timer{profile.products};
-        first_.launch();
-        second_.launch(T(1));
-        gpu::sync(queue_);
+        // Count the slot before launching so an exception after the
+        // first upload also drains the queue before the arenas unwind.
+        if (other_g) ++pending_pairs_;
+        cw.launch();
+        apply.launch(T(1));
+        if (!other_g) gpu::sync(queue_);
     }
 
     // W has logical shape [u,v] and transposed storage. X has been transposed
@@ -974,8 +1005,14 @@ public:
                             panel.push_back(t);
                             if (panel.size()==capacity) flush_pair();
                         };
-                        local_terms(s,slice,append);
-                        flush_pair();
+                        try {
+                            local_terms(s,slice,append);
+                            flush_pair();
+                            engine_.finish_pairs();
+                        } catch (...) {
+                            engine_.drain_pairs();
+                            throw;
+                        }
                         return;
                     }
                     std::map<Key,std::vector<const Term*>> groups;

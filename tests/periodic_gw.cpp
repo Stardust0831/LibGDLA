@@ -951,6 +951,10 @@ int main(int argc,char** argv) {
             // Different atoms with equal AO widths can share a fixed-W
             // Pair11 panel, even when their auxiliary bases differ.
             verify<double>(rank,ranks,{3,2,1},gpu,7,{-1,-1},true,{{3,2},{8,2}});
+            // On one rank each fixed W sees 18 C images in nine panels.
+            // Cross the eight-slot queue boundary and drain a short final
+            // group, then replay with the signs reversed and compare both.
+            verify<double>(rank,ranks,{3,3,1},gpu,2,{-1,-1},true,{{3,2},{8,2}});
             verify<double>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);
             verify<std::complex<double>>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);
         }

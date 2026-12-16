@@ -470,7 +470,10 @@ and owners. The paired path shares two products.
   tiles. Neighbouring output atoms with equal AO widths can therefore
   share a uniform batch with direct updates at beta = 1. The solver
   keeps both local H arrays during Pair11 and exchanges one H at a time
-  for Close11.
+  for Close11. Up to eight paired panels can be queued on one stream.
+  Each has its own pinned GEMM argument lists. The stream orders access
+  to one shared matrix scratch buffer. The solver waits before reusing
+  the lists, growing the buffer or leaving Pair11.
 
 For large intermediates, paired compact GW first cuts the global key list
 into slices. For each slice it counts owned tiles and distinct receive
@@ -494,3 +497,12 @@ the separate calls in that case, as in the example above.
 
 Measure both signs together and compare stage intervals on the same rank.
 Waiting for another rank can appear in the next stage's exchange.
+
+For multi-node jobs, check where the ranks exchanging the largest tiles
+run. With Open MPI and four devices per node, compare
+`--map-by ppr:4:node --rank-by slot` (consecutive ranks on each node)
+with `--map-by ppr:4:node --rank-by node` (interleaved ranks). Keep the
+same physical cores per local rank and use one device per local rank.
+Consecutive placement helps when nearby ranks exchange most of the data.
+Verify the actual host and PCI device for each rank and time the full
+call before choosing a placement for another mesh.
