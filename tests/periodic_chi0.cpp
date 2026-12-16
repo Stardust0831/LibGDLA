@@ -246,6 +246,18 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
                   route.translation_grid!=expect_grid || shared_min!=shared_max ||
                   (shared>=0 && shared_min!=shared);
 
+    const auto path=solver.chi0_dispatch();
+    const std::string_view transport(path.transport);
+    if (gpu && route.shared_x) {
+        if (std::string_view(path.layout)!="shared-x" ||
+            (transport!="ccl" && transport!="gpu-aware-mpi")) route_bad=1;
+    } else {
+        const char* expected=expect_grid ? "translation-grid" :
+                             layout==Layout::local_y ? "local-y" : "atom-pair";
+        if (std::string_view(path.layout)!=expected ||
+            transport!=(ranks>1 ? "host-mpi" : "none")) route_bad=1;
+    }
+
     // Select a single orientation before the transpose/Hermitian reduction.
     // No mirror outside the requested set may be returned.
     if (period[0]>1 && period[1]>1) {
@@ -268,7 +280,8 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
             if (!(std::abs(values[i]-ref.at(3).at({8,image}).ptr()[i])<=1e-10)) bad=1;
         solver.set_symmetry(true,{});
         solver.cal_chi0s({"c","w","g"});
-        if (!solver.chi0s.empty()) bad=1;
+        if (!solver.chi0s.empty() || std::string_view(solver.chi0_dispatch().layout)!="none" ||
+            std::string_view(solver.chi0_dispatch().transport)!="none") bad=1;
         solver.set_symmetry(false,{});
         solver.cal_chi0s({"c","w","g"});
     }
@@ -288,7 +301,8 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     }
     solver.set_Gs_neg({},0,"g");
     solver.cal_chi0s({"c","w","g"});
-    if (!solver.chi0s.empty()) bad=1;
+    if (!solver.chi0s.empty() || std::string_view(solver.chi0_dispatch().layout)!="none" ||
+            std::string_view(solver.chi0_dispatch().transport)!="none") bad=1;
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&route_bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&ledger,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
@@ -297,7 +311,8 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
                         <<" symmetry="<<name(symmetry)<<" route_grid="<<route.translation_grid
                         <<" route_shared_x="<<shared_min<<" route_transpose="<<route.transpose_symmetry
                         <<" route_conjugate="<<route.conjugate<<" mirrored="<<mirrored<<" max_abs="<<error<<" bad="<<bad
-                        <<" route_bad="<<route_bad<<" ledger_bad="<<ledger<<std::endl;
+                        <<" route_bad="<<route_bad<<" ledger_bad="<<ledger
+                        <<" actual_layout="<<path.layout<<" transport="<<path.transport<<std::endl;
     if (bad || route_bad || ledger || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }
 
@@ -759,7 +774,9 @@ void verify_device_cap(int rank,bool gpu,bool unequal) {
                 if (blocks.empty()) bad=1;
                 const auto& d=solver.last_dispatch();
                 return std::make_tuple(std::move(blocks),d.translation_grid,d.shared_x,
-                                       d.transpose_symmetry,d.conjugate,d.restored_x,d.mirrored);
+                                       d.transpose_symmetry,d.conjugate,d.restored_x,d.mirrored,
+                                       std::string_view(solver.chi0_dispatch().layout),
+                                       std::string_view(solver.chi0_dispatch().transport));
             };
             const auto previous=snapshot();
             set_g(true);

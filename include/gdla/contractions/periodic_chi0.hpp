@@ -1,6 +1,7 @@
 // Image-resolved independent-particle response for periodic unit cells.
 #pragma once
 #include "periodic_gw.hpp"
+#include "detail/chi0_dispatch.hpp"
 #include "detail/periodic_chi_resident.hpp"
 #include "detail/periodic_chi_memory.hpp"
 #include <gdla/gdla_config.h>
@@ -137,6 +138,7 @@ public:
         if (comm_) throw std::logic_error("Select periodic chi0 Hermitian symmetry before set_parallel");
         symmetry_=enabled ? Mirror::hermitian : Mirror::off;
     }
+    Chi0Dispatch chi0_dispatch() const noexcept { return path_; }
     const Dispatch& last_dispatch() const { return dispatch_; }
     void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>&,Cell period) {
         using namespace periodic_detail;
@@ -233,7 +235,7 @@ public:
         verdict.agree();
         blas_=std::move(blas); comm_=std::move(next); period_=period;
         translation_grid_=translation_grid; shared_x_=shared_x; local_y_=local_y;
-        mirror_=mirror; dispatch_={};
+        mirror_=mirror; dispatch_={}; path_={};
         x_round_words_=x_round_words; device_x_words_=device_x_words; device_out_words_=device_out_words;
         memory_report_=memory_report;
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
@@ -298,12 +300,14 @@ public:
             throw std::invalid_argument("Periodic chi0 Hermitian symmetry requires real C");
         Native result;
         Dispatch route;
+        Chi0Dispatch path;
         route.translation_grid=translation_grid_;
         route.transpose_symmetry=mirror_!=Mirror::off;
         route.conjugate=mirror_==Mirror::hermitian;
         if (pos_store.owner.empty() || neg_store.owner.empty() || cs_store.owner.empty()) {
             chi0s.swap(result);
             dispatch_=route;
+            path_=path;
             return;
         }
         // The ledger allocates nothing, so it cannot fail on one rank here.
@@ -332,6 +336,10 @@ public:
                 for (const auto& [a,ckeys]:c_by_atom)
                     for (const auto& ck:ckeys) width[a]+=double(ao_.at(ck[1]));
                 auto outputs=chi_output_keys(c_by_atom,pos_store.owner,neg_store.owner,period_,sectors_);
+                // All ranks see the same support, even ranks without a local block.
+                if (!outputs.empty())
+                    path={translation_grid_ ? "translation-grid" : local_y_ ? "local-y" : "atom-pair",
+                          ranks_>1 ? "host-mpi" : "none"};
                 std::map<Key,int> owners;
                 // Only the contracted block of each mirror pair gets an owner.
                 if (route.transpose_symmetry) outputs=mirror_pairs(outputs,mirrors);
@@ -679,7 +687,11 @@ public:
             }
             verdict.run([&] {
 #if DDLA_HAS_GPU
-                if (device_closures) device_closures->finish(result);
+                if (device_closures) {
+                    device_closures->finish(result);
+                    if (const char* transport=device_closures->shared_x_transport())
+                        path={"shared-x",transport};
+                }
 #endif
                 for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
                 route.mirrored=add_mirrors(local,mirrors,route.conjugate,result);
@@ -697,6 +709,7 @@ public:
         }
         chi0s.swap(result);
         dispatch_=route;
+        path_=path;
     }
 private:
     // Keep one block of each (A,B,R), (B,A,-R) pair and map it to the block
@@ -894,6 +907,7 @@ private:
     std::size_t x_round_words_=0,device_x_words_=0,device_out_words_=0;
     bool memory_report_=false;
     Dispatch dispatch_;
+    Chi0Dispatch path_;
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;
     std::unique_ptr<periodic_detail::ChiProducts<T>> blas_;

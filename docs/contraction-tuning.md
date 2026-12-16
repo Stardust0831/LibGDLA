@@ -105,6 +105,16 @@ can coexist with `shared_x == false`. Exchange requires multiple ranks,
 identical left-atom sets and, on GPU, device output buffers on every rank.
 Otherwise each rank computes its own X.
 
+For logging from LibRPA, both Gamma and periodic solvers expose
+`chi0_dispatch()` after `cal_chi0s()`. Its `layout` and `transport` fields
+are string literals. Gamma GPU reports `dense-half-products` or
+`atom-pair-tiled` after choosing a feasible plan. Periodic shared X on
+the GPU reports `shared-x` with `ccl` or `gpu-aware-mpi` when the device
+exchange runs. On the CPU, use `last_dispatch().shared_x` to distinguish
+X sharing within the `translation-grid` layout. A successful periodic
+call with no output support resets both strings to `none`. A failed call
+retains the last completed result and its dispatch.
+
 On the resident GPU path, the direct closure caches the closing site's
 coefficients in (partner AO, AO, auxiliary) order. Each reduction slice
 then reads a contiguous matrix across all active outputs. The two products
