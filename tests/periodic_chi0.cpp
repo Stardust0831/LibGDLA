@@ -937,6 +937,20 @@ void check_producers() {
         throw std::runtime_error("Periodic X producer communication growth");
     if (!chi_producers(panels,0,2,4,0).empty())
         throw std::runtime_error("Unexpected reassignment of short X batch");
+#if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
+    // Nonadjacent producers and two atoms. The larger atom fits exactly.
+    const std::map<int,std::vector<int>> owners{{3,{0,2}},{8,{1,3}}};
+    std::vector<ChiHalfPanel<double>> dense;
+    for (int atom:{3,8}) for (int i=0;i<4;++i)
+        dense.push_back({&heavy,atom==3 ? 2 : 1,{{key(atom,0,{i,0,0}),0,1}}});
+    if (!chi_whole_atom_batches(dense,owners,4,8) ||
+        chi_whole_atom_batches(dense,owners,4,7) ||
+        chi_whole_atom_batches(dense,{{3,{0}},{8,{1,3}}},4,8))
+        throw std::runtime_error("Invalid whole-atom X selection");
+    dense.pop_back();
+    if (chi_whole_atom_batches(dense,owners,4,8))
+        throw std::runtime_error("Short X producer group");
+#endif
 }
 
 // chi_x_panels cuts X into rounds of at most the budget and splits a

@@ -10,6 +10,32 @@
 
 namespace gdla::contractions::periodic_detail {
 
+// With few atoms and many translations, splitting the same partner
+// across producer batches repeats closure work. Keep one complete atom
+// per exchange if each has enough panels and more than one eligible rank.
+// Panel keys, C owners and the arena budget are identical on all peers.
+template<class T>
+bool chi_whole_atom_batches(const std::vector<ChiHalfPanel<T>>& panels,
+                            const std::map<int,std::vector<int>>& producers,
+                            std::size_t ranks,std::size_t budget) {
+    if (producers.empty() || producers.size()>=ranks) return false;
+    std::size_t groups=0;
+    for (std::size_t first=0;first<panels.size();) {
+        const int atom=panels[first].columns.front().key[0];
+        if (producers.at(atom).size()<2) return false;
+        std::size_t end=first,words=0;
+        while (end<panels.size() && panels[end].columns.front().key[0]==atom) {
+            const auto n=chi_panel_words(panels[end++]);
+            if (!fits_words(budget,words,n)) return false;
+            words+=n;
+        }
+        if (end-first<ranks) return false;
+        ++groups;
+        first=end;
+    }
+    return groups==producers.size();
+}
+
 class ChiCopyBatch {
     gpu::Queue queue_;
     std::vector<ChiCopy> host_;
@@ -301,8 +327,10 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         auto panel_words=[&](std::size_t i) {
             return chi_panel_words(panels[i]);
         };
-        if (producers && !plan_held(panels,panel_words,x_budget)) return false;
-        if (!producers) for (int atom:left) {
+        if (producers && (stars || required_x ||
+            !chi_whole_atom_batches(panels,*producers,ranks,x_budget))) {
+            if (!plan_held(panels,panel_words,x_budget)) return false;
+        } else for (int atom:left) {
             const std::size_t first=output;
             while (output<outputs_.size() && (*outputs_[output].key)[0]==atom) ++output;
             const std::size_t begin=panel;
@@ -319,9 +347,13 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                 std::vector<Panels> owned(ranks);
                 std::vector<Key> images;
                 auto assign=[&](Panels& src,std::size_t begin,std::size_t end) {
-                    const auto owners=chi_producers(src,begin,end,ranks,lo);
+                    // Only ranks with this atom's packed C can produce X.
+                    const auto* eligible=producers ? &producers->at(atom) : nullptr;
+                    const int n=eligible ? int(eligible->size()) : ranks;
+                    const auto owners=chi_producers(src,begin,end,n,lo);
                     for (auto i=begin;i<end;++i) {
-                        const int r=owners.empty()?int((lo+i-begin)%ranks):owners[i-begin];
+                        const int slot=owners.empty()?int((lo+i-begin)%n):owners[i-begin];
+                        const int r=eligible ? (*eligible)[slot] : slot;
                         owned[r].push_back(std::move(src[i]));
                     }
                 };

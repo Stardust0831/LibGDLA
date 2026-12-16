@@ -62,6 +62,14 @@ right atom, and with shared X a rank holds the C of only some atoms. See
 cuts used when they are unbalanced or exceed the device output budget, and
 when the C cache drops atoms.
 
+For shared X on a GPU with distributed C, a long translation grid can
+supply many panels for each of a few atoms. A complete atom then uses one
+exchange when it fits the X arena, has at least as many panels as ranks,
+and has at least two C owners. The solver assigns its panels only to those
+owners. This avoids revisiting the same partner in several mixed batches.
+All atoms must pass these checks and there must be fewer atoms than ranks.
+Sector restrictions, star restoration and shorter rows keep the mixed plan.
+
 The layouts below change how ranks form the intermediate products X and Y.
 A CPU rank holds one round of X at a time. With shared X, each rank computes
 part of every round and the ranks gather it. A GPU rank produces X in
