@@ -22,6 +22,7 @@ struct ResidentGWProfile {
     std::array<double,7> stages{};
     std::size_t cached=0,streamed=0,slices=0,green=0;
     bool reused=false,padded=false,row_policy=false;
+    bool reused_w=false,reused_x=false,reversed_close12=false;
 };
 
 struct GWInterval {
@@ -346,6 +347,32 @@ inline Directory close22_layout(const Directory& sigma,const Directory& cs,const
     return plan;
 }
 
+// Require full, identically placed rows. One right row per rank
+// must replace more than one row on at least one peer. A sparse C
+// directory or a sector can invalidate that dense footprint estimate.
+inline bool gw_reverse_rows(const Directory& sigma,const Directory& right,
+                            const Directory& cs,const Directory& ws,
+                            std::size_t atoms,Cell period,int ranks) {
+    if (atoms<2 || atoms>std::size_t(ranks) || sigma!=right ||
+        sigma.size()!=ws.size() || sigma.size()/ranks<16) return false;
+    auto n=sigma.size();
+    for (auto dim:{atoms,atoms,std::size_t(period[0]),std::size_t(period[1]),std::size_t(period[2])}) {
+        if (!dim || n%dim) return false;
+        n/=dim;
+    }
+    if (n!=1) return false;
+    std::set<std::pair<int,int>> partners;
+    for (const auto& [k,r]:cs) partners.emplace(k[0],k[1]);
+    if (partners.size()/atoms!=atoms) return false;
+    std::map<int,int> rows;
+    std::set<std::pair<int,int>> columns;
+    for (const auto& [k,r]:sigma) {
+        if (rows.emplace(r,k[0]).first->second!=k[0]) return false;
+        columns.emplace(r,k[1]);
+    }
+    return columns.size()>rows.size();
+}
+
 // Each peak is the largest owner-plus-halo footprint on any rank.
 // Summing the peaks is conservative even when different ranks attain them.
 // Only merge keys before building the task indices and peer routes.
@@ -424,8 +451,11 @@ private:
     std::shared_ptr<const Directory> output_owners_;
     std::array<Directory,7> owners_;
     std::array<Route,7> routes_;
+    Route right_return_;
+    Directory right_output_;
     Directory close22_;
     const Directory& destination(Stage s) const {
+        if (s==Stage::Close12 && !right_output_.empty()) return right_output_;
         return s==Stage::Close22 && !close22_.empty() ? close22_ : owners_[output_slot(s)];
     }
     std::array<std::vector<Term>,7> work_;
@@ -716,9 +746,9 @@ private:
             for (auto i:slice->tasks[index]) emit(work_[index][i]);
         } else for (const auto& t:work_[index]) emit(t);
     }
-    std::unique_ptr<Arena> remote_output() {
+    std::unique_ptr<Arena> remote_output(const Route* route=nullptr) {
         auto remote=arena();
-        for (const auto& [peer,keys]:routes_[Sigma].send)
+        for (const auto& [peer,keys]:(route ? *route : routes_[Sigma]).send)
             for (const auto& k:keys) remote->add(k,shape(G,k,ao_,aux_));
         remote->values.resize(remote->length);
         if (remote->length)
@@ -726,8 +756,9 @@ private:
                                               0,gpu::bytes<T>(remote->length)));
         return remote;
     }
-    void return_close22(Arena& remote,Arena& result,Verdict& verdict,bool add=false) {
-        auto returned=exchange(Sigma,remote,verdict);
+    void return_closure(Arena& remote,Arena& result,Verdict& verdict,
+                        bool add=false,const Route* route=nullptr) {
+        auto returned=exchange(Sigma,remote,verdict,route);
         verdict.run([&] {
             for (const auto& [k,b]:returned->blocks) {
                 auto src=returned->values.data()+b.offset,dst=result.view(k).ptr;
@@ -737,6 +768,18 @@ private:
             gpu::sync(engine_.queue());
         });
         verdict.agree();
+    }
+    // X is [u,p,j] for the direct closures and [p,j,u] for the shared
+    // product. Both permutations use the same one-tile scratch buffer.
+    void transpose_x(Arena& x,Arena& xh,Arena& y,Arena& yh,
+                     ddla::vector<T>& scratch,bool restore) {
+#if GDLA_HAS_CHI0_KERNELS
+        for (auto* a:{&x,&xh,&y,&yh})
+            for (const auto& [k,b]:a->blocks)
+                permute_gw_coeff(ddla::ddlaGetStream(engine_.queue()),scratch.data(),
+                    a->values.data()+b.offset,sizeof(T),b.dims[0],1,b.size/b.dims[0],
+                    restore ? 1 : 0,restore ? 0 : 1);
+#endif
     }
     void shared_close22(const Inputs& inputs,const Slice& slice,Arena& x,Arena& xh,
                         Arena& y,Arena& yh,Arena& other_sigma,Arena* remote,Arena* other_remote,
@@ -754,10 +797,7 @@ private:
             gpu::sync(engine_.queue());
             scratch.resize(mx);
         }
-        for (auto* a:{&x,&xh,&y,&yh})
-            for (const auto& [k,b]:a->blocks)
-                permute_gw_coeff(ddla::ddlaGetStream(engine_.queue()),scratch.data(),
-                    a->values.data()+b.offset,sizeof(T),b.dims[0],1,b.size/b.dims[0],0,1);
+        transpose_x(x,xh,y,yh,scratch,false);
 #endif
         auto source=[&](Slot s,const Key& k) {
             return (owners_[s].at(k)==rank_ ? inputs[s] : halos_[s].get())->view(k);
@@ -882,6 +922,20 @@ public:
                      std::move(right),std::move(h),std::move(sigma)};
             routes_={}; work_={}; streaming_.fill(false);
             close22_.clear();
+            right_return_={};
+            right_output_.clear();
+            // Close12 for (A,B,R) reads the right X row of B. Compute
+            // it beside that row and return the small AO result. Keep
+            // Sigma ownership unchanged, including for the other stages.
+            if (paired && row_layout && transport_.ccl() &&
+                gw_reverse_rows(owners_[Sigma],owners_[Right],owners_[Coeff],
+                                owners_[Screened],ao_.size(),period_,ranks_)) {
+                for (const auto& [k,r]:owners_[Sigma]) {
+                    const auto dst=owners_[Right].at(reversed_key(k,period_));
+                    right_output_.emplace_hint(right_output_.end(),k,dst);
+                    right_return_.add(k,dst,r,rank_);
+                }
+            }
             output_owners_=std::make_shared<Directory>(owners_[Sigma]);
             if (transport_.ccl()) {
                 close22_=close22_layout(owners_[Sigma],owners_[Coeff],owners_[Screened],
@@ -987,7 +1041,21 @@ public:
             profile().streamed=std::count(streaming_.begin(),streaming_.end(),true);
             profile().green=owners_[Green].size();
             profile().row_policy=row_policy_;
+            profile().reversed_close12=!right_output_.empty();
             profile().slices=left_.size()+right_.size()+pairs_.size()+shared_.size();
+            // A second spin channel may use the same W. Retain at most
+            // one halo for one extra call, only on unsliced paired rows.
+            // discard() clears the source before free or replacement, even
+            // when a new W has the same support and the plan survives.
+            const bool keep_w=partner && row_policy_ && ranks_>1 &&
+                              pairs_.empty() && shared_.size()==1;
+            int hit=keep_w && sources_[Screened]==inputs[Screened];
+            if (keep_w) MPI_Allreduce(MPI_IN_PLACE,&hit,1,MPI_INT,MPI_MIN,comm_);
+            if (!hit) {
+                halos_[Screened].reset();
+                sources_[Screened]=nullptr;
+            }
+            profile().reused_w=hit;
             for (auto s:{Coeff,Screened,Green}) load_halo(s,*inputs[s],verdict);
             ddla::vector<T> scratch(engine_.queue());
             verdict.run([&]{
@@ -1001,7 +1069,8 @@ public:
             std::unique_ptr<Arena> intermediate,halo,other_sigma,other_h,other_g_halo;
             auto stage=[&](Stage s,bool second=false,const Slice* slice=nullptr,bool last=true) {
                 auto dest=output_slot(s);
-                const bool moved=s==Stage::Close22 && !close22_.empty();
+                const bool reverse=s==Stage::Close12 && !right_output_.empty();
+                const bool moved=reverse || (s==Stage::Close22 && !close22_.empty());
                 std::unique_ptr<Arena> remote;
                 verdict.run([&] {
                     GWInterval stage_timer{profile().stages[static_cast<std::size_t>(s)]};
@@ -1015,7 +1084,7 @@ public:
                         if (partner && s==Stage::Pair11) other_h=zero_output(Pair,slice ? &slice->keys : nullptr);
                     }
                     Arena& output=dest==Sigma ? *sigma_ : *intermediate;
-                    if (moved) remote=remote_output();
+                    if (moved) remote=remote_output(reverse ? &right_return_ : nullptr);
                     auto target=[&](const Key& k) {
                         return moved && owners_[Sigma].at(k)!=rank_ ? remote->view(k) : output.view(k);
                     };
@@ -1152,14 +1221,15 @@ public:
                 if (moved) {
                     agree();
                     // A moved tile may already contain contributions from earlier slices.
-                    return_close22(*remote,*sigma_,verdict,partner!=nullptr || slice!=nullptr);
+                    return_closure(*remote,*sigma_,verdict,partner!=nullptr || slice!=nullptr,
+                                   reverse ? &right_return_ : nullptr);
                 }
                 if (dest!=Sigma) {
                     verdict.run([&] {
                         // The reduction panel is dead before the next halo is allocated.
                         engine_.release_work();
-                        if (s==Stage::Pair11 && last) {
-                            // Close11 uses H and C only. All ranks reload W on the next sign.
+                        if (s==Stage::Pair11 && last && (!keep_w || hit)) {
+                            // Close11 uses only H and C.
                             halos_[Screened].reset();
                             sources_[Screened]=nullptr;
                         }
@@ -1183,11 +1253,18 @@ public:
                     agree();
                 }
             };
+            // Only reuse a complete X. A partial slice cannot feed a
+            // different set of cuts or change the direct reduction order.
+            const bool reuse_x=partner && row_policy_ && left_.empty() && shared_.size()==1;
+            profile().reused_x=reuse_x;
+            auto close_left=[&](bool second,const Slice* slice) {
+                if (!partner || !inputs[Coeff]->direct.empty()) stage(Stage::Close22,second,slice);
+                stage(Stage::Close21,second,slice);
+            };
             auto single_sign=[&](bool second) {
-                slices(left_,[&](const Slice* slice,bool) {
+                if (!reuse_x) slices(left_,[&](const Slice* slice,bool) {
                     stage(Stage::LeftCG,second,slice);
-                    if (!partner || !inputs[Coeff]->direct.empty()) stage(Stage::Close22,second,slice);
-                    stage(Stage::Close21,second,slice);
+                    close_left(second,slice);
                 });
                 slices(right_,[&](const Slice* slice,bool) {
                     stage(Stage::RightCG,second,slice);
@@ -1207,6 +1284,7 @@ public:
                 });
                 agree();
                 other_g_halo=exchange(Green,*partner,verdict);
+                std::unique_ptr<Arena> second_x,second_halo;
                 auto shared_slice=[&](const Slice& slice) {
                     // Keep only matching slices of X and their halos live.
                     stage(Stage::LeftCG,false,&slice);
@@ -1218,23 +1296,43 @@ public:
                         try {
                             shared_close22(inputs,slice,*x,*xh,*intermediate,*halo,*other_sigma,
                                            remote.get(),other_remote.get(),scratch);
+                            if (reuse_x) {
+                                transpose_x(*x,*xh,*intermediate,*halo,scratch,true);
+                                gpu::sync(engine_.queue());
+                                second_x=std::move(intermediate);
+                                second_halo=std::move(halo);
+                                intermediate=std::move(x);
+                                halo=std::move(xh);
+                            }
                         } catch (...) {
                             engine_.drain_pairs();
                             throw;
                         }
-                        intermediate.reset();
-                        halo.reset();
+                        if (!reuse_x) {
+                            intermediate.reset();
+                            halo.reset();
+                        }
                     });
                     agree();
                 };
                 for (const auto& slice:shared_) shared_slice(slice);
                 if (!close22_.empty()) {
-                    return_close22(*remote,*sigma_,verdict);
-                    return_close22(*other_remote,*other_sigma,verdict);
+                    return_closure(*remote,*sigma_,verdict);
+                    return_closure(*other_remote,*other_sigma,verdict);
                 }
-                // Retain the original accumulation order for the closures.
-                // Large Close21 terms can nearly cancel Close22. Rebuilding
-                // X costs less memory than retaining both unsliced fields.
+                // Large Close21 and Close22 terms can nearly cancel. Close
+                // both signs in their original per-output order, releasing
+                // both X fields before allocating any right-hand products.
+                if (reuse_x) {
+                    close_left(false,nullptr);
+                    intermediate=std::move(second_x);
+                    halo=std::move(second_halo);
+                    sigma_.swap(other_sigma);
+                    close_left(true,nullptr);
+                    sigma_.swap(other_sigma);
+                    intermediate.reset();
+                    halo.reset();
+                }
                 for (bool second:{false,true}) {
                     if (second) sigma_.swap(other_sigma);
                     single_sign(second);

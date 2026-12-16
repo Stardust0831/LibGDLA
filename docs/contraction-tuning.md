@@ -484,10 +484,13 @@ process. An explicit environment value of 0 or 1 takes precedence. Check
 Compact execution stores one coefficient layout and reorders it on the DDLA
 stream using one block of scratch. CCL sends rotate over peers so the outgoing
 buffer fits the largest noncontiguous message. Temporary product panels are released before
-intermediate exchanges. The screened interaction halo is released after
-Pair11 and reacquired on the next calculation. These choices trade extra
-copies, synchronization and halo traffic for lower peak device memory.
-Compare both modes on the target system when memory permits.
+intermediate exchanges. Pair11 normally releases the screened interaction
+halo. On multiple ranks with paired row placement, unsliced H and one
+shared X slice, the solver can keep it for one additional call. Every
+rank must still hold the same W input it used previously. Replacing or
+freeing W invalidates the halo even if the new keys match. A new plan,
+a failed contraction or completion of the reuse also drops it. Check
+`compact_profile().reused_w` and measure device peaks across both calls.
 
 Compact periodic GPU GW selects a layout when it builds a plan. Set
 `LIBGDLA_PERIODIC_GW_LAYOUT` consistently on all ranks before `set_parallel`.
@@ -552,7 +555,7 @@ and owners. The paired path shares two products.
   fixed atom triple, form `Y[s,j,u] = sum_v W[u,v] C[v,s,j]` once. Then
   accumulate `sum_{j,u} X[p,j,u] Y[s,j,u]` for each sign. All transposes
   are ordinary transposes, including for complex input. The two signs use
-  the same two slices of X keys, balanced by bytes on each owner. Each
+  the same slices of X keys, including one complete slice when it fits. Each
   slice is transposed in place with one scratch tile. The same scratch
   then holds one transposed W tile across its GEMM batches. WC storage is
   bounded by the panel limit, 128 terms and 192 MiB, with room for at
@@ -567,9 +570,12 @@ and owners. The paired path shares two products.
   exchange one maximum absolute entry per screened C block. For each
   central atom, blocks exceeding 16 times the upper median of these
   maxima keep the original XW order. This heuristic changes the order
-  of operations only. No terms are discarded. The solver rebuilds X
-  one sign at a time for these terms and Close21, saving storage for
-  a second full X. Both Close22 contributions reach the output owner
+  of operations only. No terms are discarded. When a complete paired
+  X fits in one row slice and the single-sign left plan is unsliced, the
+  solver restores both X layouts in place for these terms and Close21.
+  It releases both before starting RightCG. Other plans rebuild X one
+  sign at a time. Check `compact_profile().reused_x` for this choice.
+  Both Close22 contributions reach the output owner
   before Close21 begins. The XW contribution is added to the WC result.
   With cached terms, the direct XW path groups independent translations
   by output atom pair and contracted atom. Within each output the contracted
@@ -577,6 +583,15 @@ and owners. The paired path shares two products.
   of XW scratch or the existing term limit, whichever is smaller. One
   reduction for a single output can exceed that byte target, subject to the
   term limit. Streamed terms keep the original traversal.
+* **Close12** reads the right X row of B for output (A, B, R). With
+  paired rows and CCL, the owner of (B, A, −R) can compute this term
+  and send back only the AO contribution. This requires matching right
+  and output placements on full grids, all C atom pairs, at least 16
+  outputs per rank on average, and one first atom per active rank. At
+  least one rank must otherwise need multiple right rows. The original
+  output owner adds each contribution to its previous sum. The new
+  grouping can change roundoff. Check `compact_profile().reversed_close12`
+  and compare complex outputs by global key.
 * **Pair11** forms each panel of CᵀW once and contracts it with both G
   fields. At fixed W, distinct canonical C images map to disjoint H
   tiles. Neighbouring output atoms with equal AO widths can therefore

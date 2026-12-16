@@ -316,6 +316,37 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
             check(result[1],gw.Sigmas);
             check(reversed[1],previous);
             check(reversed[0],gw.Sigmas);
+#if DDLA_HAS_GPU
+            if (gpu && forced_layout && std::string_view(layout)=="row" && extra_direct && ranks>1) {
+                // The preceding single-sign call rebuilt the plan. Replacing W
+                // must refresh its halo even with identical screened keys.
+                std::array<Input<T>,2> changed;
+                if (!gw.try_cal_Sigmas_pair("c","w",{"g","other"},changed) ||
+                    gw.compact_profile().reused_w || !gw.compact_profile().reused_x) bad=1;
+                check(changed[0],result[0]);
+                check(changed[1],result[1]);
+                auto opposite=field(1);
+                for (auto& [a,row]:opposite)
+                    for (auto& [br,t]:row) for (auto& x:*t.data) x=-x;
+                gw.set_Ws(opposite,.15,"w");
+                for (int pass=0;pass<2;++pass) {
+                    if (!gw.try_cal_Sigmas_pair("c","w",{"g","other"},changed) ||
+                        gw.compact_profile().reused_w!=(pass==1)) bad=1;
+                    for (int i=0;i<2;++i) {
+                        for (auto& [a,row]:changed[i])
+                            for (auto& [br,t]:row) for (auto& x:*t.data) x=-x;
+                        check(changed[i],result[i]);
+                    }
+                }
+                gw.free_Ws("w");
+                gw.set_Ws(field(1),.15,"w");
+                if (!gw.try_cal_Sigmas_pair("c","w",{"g","other"},changed) ||
+                    gw.compact_profile().reused_w) bad=1;
+                check(changed[0],result[0]);
+                check(changed[1],result[1]);
+                if (!rank) std::cout<<"Paired X reuse and W replacement checked, ranks="<<ranks<<std::endl;
+            }
+#endif
             // A valid empty contraction clears both paired outputs only.
             gw.set_Ws({},0,"empty");
             if (!gw.try_cal_Sigmas_pair("c","empty",{"g","other"},reversed) ||
@@ -809,6 +840,17 @@ void reduced_close22_schedule() {
             }
         }
     }
+    Directory rows;
+    for (const auto& [k,r]:w) rows.emplace(k,k[0]);
+    if (!gw_reverse_rows(rows,rows,c,w,2,period,2) ||
+        gw_reverse_rows(sector,sector,c,w,2,period,2) ||
+        gw_reverse_rows(rows,rows,Directory{},w,2,period,2))
+        throw std::runtime_error("Incorrect reversed Close12 selection");
+    auto mixed=rows;
+    mixed.begin()->second=1;
+    if (gw_reverse_rows(rows,mixed,c,w,2,period,2) ||
+        gw_reverse_rows(mixed,mixed,c,w,2,period,2))
+        throw std::runtime_error("Reversed Close12 needs matching disjoint rows");
     auto check=[&](const periodic_detail::Basis& ao,int expected) {
         const auto plan=close22_layout(sector,c,w,x,ao,sizes,period,2,true);
         int count[2]{};
