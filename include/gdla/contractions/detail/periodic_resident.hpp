@@ -295,6 +295,25 @@ inline Directory close22_layout(const Directory& sigma,const Directory& cs,const
     return plan;
 }
 
+// Each peak is the largest owner-plus-halo footprint on any rank.
+// Summing the peaks is conservative even when different ranks attain them.
+// Only merge keys before building the task indices and peer routes.
+template<class Slice>
+void merge_gw_slices(std::vector<Slice>& parts,std::size_t budget,const unsigned long long* peaks) {
+    std::size_t used=0,held=0;
+    for (std::size_t i=0;i<parts.size();++i) {
+        if (!used || !fits_words(budget,held,peaks[i])) {
+            if (used!=i) parts[used]=std::move(parts[i]);
+            ++used;
+            held=0;
+        } else {
+            parts[used-1].keys.merge(parts[i].keys);
+        }
+        held+=peaks[i];
+    }
+    parts.resize(used);
+}
+
 template<class T>
 class ResidentGW {
     using Engine=PeriodicDevice<T>;
@@ -536,9 +555,12 @@ private:
     // their combined size per sign using the globally ordered directory,
     // so every rank enters the same exchanges (including empty local slices).
     // Keep a single oversized tile indivisible.
-    std::vector<Slice> split_large(Slot slot,bool two_signs) const {
+    static constexpr std::size_t slice_words(bool two_signs) {
         constexpr std::size_t budget=std::size_t(2)<<30;
-        const auto words=budget/sizeof(T)/(two_signs ? 2 : 1);
+        return budget/sizeof(T)/(two_signs ? 2 : 1);
+    }
+    std::vector<Slice> split_large(Slot slot,bool two_signs) const {
+        const auto words=slice_words(two_signs);
         const auto& keys=owners_[slot];
         auto size=[&](const Key& k) { return std::size_t(count(shape(field(slot),k,ao_,aux_))); };
         std::size_t held=0;
@@ -571,6 +593,23 @@ private:
             held+=n;
         }
         return slices;
+    }
+    // The global cuts include tiles a rank neither owns nor receives.
+    // Count only resident intermediates, once per key even with many consumers.
+    void slice_sizes(Slot slot,const std::vector<Slice>& parts,
+                     std::vector<unsigned long long>& sizes) const {
+        const auto& recv=routes_[slot].recv;
+        for (const auto& part:parts) {
+            std::size_t words=0;
+            for (const auto& [k,r]:part.keys) {
+                if (r!=rank_) {
+                    const auto peer=recv.find(r);
+                    if (peer==recv.end() || !peer->second.count(k)) continue;
+                }
+                words+=count(shape(field(slot),k,ao_,aux_));
+            }
+            sizes.push_back(words);
+        }
     }
     void split_left(std::vector<Slice>& slices) const {
         std::vector<std::array<std::size_t,2>> load(ranks_);
@@ -748,6 +787,7 @@ public:
               bool paired,Verdict& verdict) {
         planned_=false;
         paired_plan_=paired;
+        std::vector<unsigned long long> peaks;
         verdict.run([&] {
             for (auto& input:halos_) input.reset();
             sources_.fill(nullptr);
@@ -786,11 +826,39 @@ public:
             left_=split_large(Left,false);
             right_=split_large(Right,false);
             pairs_=split_large(Pair,paired);
+            if (paired) shared_=split_large(Left,true);
+            if (paired && ranks_>1) {
+                slice_sizes(Left,left_,peaks);
+                slice_sizes(Right,right_,peaks);
+                slice_sizes(Pair,pairs_,peaks);
+                slice_sizes(Left,shared_,peaks);
+            }
+        });
+        verdict.agree();
+        // All ranks have the same global cuts. Agree on the bounds once
+        // per plan, including ranks with no local producer or consumer.
+        for (std::size_t i=0;i<peaks.size();) {
+            const int n=int(std::min<std::size_t>(INT_MAX,peaks.size()-i));
+            MPI_Allreduce(MPI_IN_PLACE,peaks.data()+i,n,MPI_UNSIGNED_LONG_LONG,MPI_MAX,comm_);
+            i+=n;
+        }
+        verdict.run([&] {
+            if (!peaks.empty()) {
+                auto* next=peaks.data();
+                auto merge=[&](std::vector<Slice>& parts,bool two_signs) {
+                    auto* first=next;
+                    next+=parts.size();
+                    merge_gw_slices(parts,slice_words(two_signs),first);
+                };
+                merge(left_,false);
+                merge(right_,false);
+                merge(pairs_,true);
+                merge(shared_,true);
+            }
             index_slices(Left,left_,{Stage::LeftCG,Stage::Close22,Stage::Close21});
             index_slices(Right,right_,{Stage::RightCG,Stage::Close12});
             index_slices(Pair,pairs_,{Stage::Pair11,Stage::Close11});
             if (paired) {
-                shared_=split_large(Left,true);
                 if (shared_.empty()) {
                     shared_.resize(2);
                     split_left(shared_);
@@ -889,8 +957,10 @@ public:
                             panel.clear();
                         };
                         auto append=[&](const Term& t) {
+                            // At fixed W, different output atoms are disjoint.
+                            // Equal AO widths give identical GEMM shapes.
                             if (!panel.empty() && (panel.front().input[1]!=t.input[1] ||
-                                panel.front().out[0]!=t.out[0])) flush_pair();
+                                ao_.at(panel.front().out[0])!=ao_.at(t.out[0]))) flush_pair();
                             panel.push_back(t);
                             if (panel.size()==capacity) flush_pair();
                         };

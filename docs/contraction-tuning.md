@@ -466,10 +466,20 @@ and owners. The paired path shares two products.
   a second full X. Both Close22 contributions reach the output owner
   before Close21 begins. The XW contribution is added to the WC result.
 * **Pair11** forms each panel of CᵀW once and contracts it with both G
-  fields. Fixing the W key and output atom guarantees disjoint H tiles
-  within a batch, allowing a direct update with beta = 1. The solver
+  fields. At fixed W, distinct canonical C images map to disjoint H
+  tiles. Neighbouring output atoms with equal AO widths can therefore
+  share a uniform batch with direct updates at beta = 1. The solver
   keeps both local H arrays during Pair11 and exchanges one H at a time
   for Close11.
+
+For large intermediates, paired compact GW first cuts the global key list
+into slices. For each slice it counts owned tiles and distinct receive
+tiles on each rank, then takes the maximum across ranks. Adjacent slices
+share a round if the sum of these maxima fits 2 GiB per rank across all
+live signs of that field. A single oversized tile stays on its own.
+This budget excludes inputs, send buffers and GEMM scratch. All ranks
+use the same cuts, including ranks with no work in a particular slice.
+The compact plan caches these cuts along with the task and route indices.
 
 In compact mode, contiguous peer messages use the original device arena
 until the CCL transfer finishes. Only disjoint peer blocks need a separate

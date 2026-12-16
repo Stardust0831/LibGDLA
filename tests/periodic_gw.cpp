@@ -97,8 +97,9 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=fals
 
 template<class T>
 void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
-            std::array<int,2> expected={-1,-1},bool dense=false) {
-    const Basis sizes=dense ? Basis{{3,5},{8,4}} : ao;
+            std::array<int,2> expected={-1,-1},bool dense=false,
+            const Basis& dense_sizes={{3,5},{8,4}}) {
+    const Basis& sizes=dense ? dense_sizes : ao;
     auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true,dense,sizes); };
     PeriodicGW<T> gw(sizes,aux,panel);
     gw.use_gpu(gpu);
@@ -689,6 +690,30 @@ void mesh8(int rank,int ranks,bool gpu) {
     if (count!=512 || err!=0 || total!=8200 || hi>8+16*((512+ranks-1)/ranks)) MPI_Abort(MPI_COMM_WORLD,3);
 }
 #if DDLA_HAS_GPU
+void resident_slice_budget() {
+    using namespace periodic_detail;
+    struct Part { Directory keys; };
+    std::vector<Part> parts;
+    merge_gw_slices(parts,10,nullptr);
+    // Exact fit, an oversized tile, two smaller runs and a partial tail.
+    const unsigned long long peak[]{6,4,11,2,3,6,3,2};
+    const int expected[]{0,0,1,2,2,3,3,4};
+    for (int i=0;i<8;++i) {
+        parts.emplace_back();
+        parts.back().keys.emplace(key(3,8,{i,0,0}),i%2);
+    }
+    merge_gw_slices(parts,10,peak);
+    if (parts.size()!=5) throw std::runtime_error("Incorrect resident slice count");
+    int count=0;
+    for (int i=0;i<5;++i)
+        for (const auto& [k,r]:parts[i].keys) {
+            if (expected[k[2]]!=i || r!=k[2]%2)
+                throw std::runtime_error("Incorrect resident slice or owner");
+            ++count;
+        }
+    if (count!=8) throw std::runtime_error("Lost resident slice key");
+}
+
 void reduced_close22_schedule() {
     using namespace periodic_detail;
     const Cell period{32,1,1};
@@ -901,6 +926,7 @@ int main(int argc,char** argv) {
             return 0;
         }
 #if DDLA_HAS_GPU
+        resident_slice_budget();
         reduced_close22_schedule();
 #endif
         check_screening_order(rank,ranks);
@@ -922,6 +948,9 @@ int main(int argc,char** argv) {
         // Unequal AO/aux dimensions and 21 translations exercise both panel
         // tails, transposed complex G and the four-rank Close22 return route.
         if (gpu && std::getenv("LIBGDLA_PERIODIC_GW_COMPACT")) {
+            // Different atoms with equal AO widths can share a fixed-W
+            // Pair11 panel, even when their auxiliary bases differ.
+            verify<double>(rank,ranks,{3,2,1},gpu,7,{-1,-1},true,{{3,2},{8,2}});
             verify<double>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);
             verify<std::complex<double>>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);
         }
