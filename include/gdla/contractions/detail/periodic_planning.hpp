@@ -4,6 +4,22 @@
 
 namespace gdla::contractions::periodic_detail {
 
+// One plan per solver. The setup fixes the bases, period and communicator.
+// Exact ownership equality also detects screening and redistribution.
+struct PeriodicPlanKey {
+    Directory c, first, second;
+    bool matches(const Directory& cs,const Directory& a,const Directory& b) const {
+        return c==cs && first==a && second==b;
+    }
+};
+
+// Rank-local, without an extra synchronization or numerical work.
+struct PeriodicPlanStats {
+    bool reused=false;
+    std::size_t outputs=0; // global, before mirror reconstruction
+    double seconds=0;      // ownership and dependency planning, including lookup
+};
+
 inline Key reversed_key(const Key& k,Cell period) {
     return key(k[1],k[0],displacement({},{},cell(k),period));
 }

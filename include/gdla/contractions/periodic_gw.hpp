@@ -2,6 +2,7 @@
 // Unified on top of the 5-topology PeriodicLoop3 engine.
 #pragma once
 #include "periodic_loop3.hpp"
+#include "detail/periodic_calibration.hpp"
 
 namespace gdla::contractions {
 
@@ -95,6 +96,20 @@ public:
         engine_.gw_weights_ = weights;
         invalidate_plan();
     }
+    // Collective. One probe per explicit request, outside the contraction.
+    // The resulting weights persist across time points until setup changes.
+    CostWeights calibrate_cost_model() {
+        const auto comm=engine_.comm_handle();
+        if (comm==MPI_COMM_NULL) throw std::logic_error("Set up periodic parallelism before calibration");
+        const auto weights=periodic_detail::calibrate_gw<T>(comm
+#if DDLA_HAS_GPU
+            ,engine_.device_.get(),engine_.transport_.get()
+#endif
+        );
+        set_cost_model(weights);
+        return weights;
+    }
+    const periodic_detail::PeriodicPlanStats& last_plan() const { return engine_.plan_stats_; }
     const std::optional<PlacementCost>& placement_cost() const { return engine_.gw_cost_; }
 
     void set_symmetry(bool active, const periodic_detail::OutputSectors::Map& sectors) {
@@ -231,6 +246,7 @@ public:
 
 private:
     void invalidate_plan() {
+        engine_.plan_stats_ = {};
         engine_.gw_cost_.reset();
         engine_.gw_host_plan_.reset();
 #if DDLA_HAS_GPU

@@ -240,6 +240,7 @@ private:
         period_ = period;
         sectors_ = {};
         gw_stars_ = {};
+        plan_stats_ = {};
         cache_gw_host_ = false;
         gw_model_pair_ = paired;
         gw_host_plan_.reset();
@@ -886,6 +887,7 @@ private:
                     "Existing periodic Loop3 accumulation result must have a single owner per block");
         }
 
+        plan_stats_ = {};
         if (patterns.empty()) {
             gw_host_plan_.reset();
             gw_cost_.reset();
@@ -906,15 +908,21 @@ private:
         }
 
         const OutShape out_shape{out_row, out_col};
+        const double plan_start = MPI_Wtime();
+        auto planned = [&](std::size_t size) {
+            plan_stats_.outputs = size;
+            plan_stats_.seconds = MPI_Wtime() - plan_start;
+        };
 
 #if DDLA_HAS_GPU
         // Compact GW keeps one C layout and streams X. Both signs reuse
         // the same Loop3 directories and the same GPU input allocations.
         const auto& gw = patterns.front();
         const std::array<const Store*, 5> stores{&gw.a->store, &gw.w->store, &gw.g->store};
-        const double plan_start = compact_gw_ ? MPI_Wtime() : 0.;
         auto run_compact = [&] {
-            compact_gw_->profile().plan = MPI_Wtime() - plan_start;
+            planned(compact_gw_->output_owners()->size());
+            plan_stats_.reused = compact_gw_->profile().reused;
+            compact_gw_->profile().plan = plan_stats_.seconds;
             device_result_.clear();
             // A numerically screened zero may break covariance of one
             // star. Contract its blocks directly even on a now full grid.
@@ -962,6 +970,8 @@ private:
                     gpu_plan_.requested_roles[i].last_id = req_ids[i];
                 for (std::size_t s = 0; s < gpu_plan_.slots.size(); ++s)
                     gpu_plan_.slots[s].last_id = current_inputs[s]->id;
+                plan_stats_.reused = true;
+                planned(gpu_plan_.out_owner->size());
                 run_gpu_plan(current_inputs, out_row, out_col, fac_add, accumulate_into_result, download, out_host, verdict);
                 last_out_row_ = out_row;
                 last_out_col_ = out_col;
@@ -978,7 +988,7 @@ private:
         verdict.run([&] {
             const auto& first = patterns.front();
             const bool reuse = gw_host_plan_ &&
-                gw_host_plan_->matches(first.a->store.owner, first.w->store.owner, first.g->store.owner);
+                gw_host_plan_->inputs.matches(first.a->store.owner, first.w->store.owner, first.g->store.owner);
             if (!reuse) {
                 gw_cost_.reset();
                 gw_host_plan_.reset();
@@ -1136,6 +1146,7 @@ private:
                 }
             }
             if (reuse) {
+                plan_stats_.reused = true;
                 out_owner = gw_host_plan_->out;
                 for (std::size_t i = 0; i < interms.size(); ++i)
                     interms[i].dir = gw_host_plan_->intermediates.at(i);
@@ -1209,9 +1220,7 @@ private:
             }
             if (cache_gw_host_ && !sectors_.active() && !accumulate_into_result) {
                 auto plan = std::make_unique<GwHostPlan>();
-                plan->c = first.a->store.owner;
-                plan->w = first.w->store.owner;
-                plan->g = first.g->store.owner;
+                plan->inputs = {first.a->store.owner, first.w->store.owner, first.g->store.owner};
                 plan->out = out_owner;
                 for (const auto& spec : interms) plan->intermediates.push_back(spec.dir);
                 gw_host_plan_ = std::move(plan);
@@ -1254,12 +1263,14 @@ private:
         if (device_) {
             std::vector<const Input*> current_inputs;
             build_gpu_plan(labels, nlabels_sz, names, patterns, interms, out_owner, out_shape, current_inputs, verdict);
+            planned(gpu_plan_.out_owner->size());
             run_gpu_plan(current_inputs, out_row, out_col, fac_add, accumulate_into_result, download, out_host, verdict);
             last_out_row_ = out_row;
             last_out_col_ = out_col;
             return;
         }
 #endif
+        planned(out_owner.size());
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
                     out_host, verdict, partner, other_out);
         last_out_row_ = out_row;
@@ -1637,14 +1648,16 @@ private:
         std::array<std::map<Ref, Tile>, 2> received;
         std::vector<MPI_Request> requests;
 
-        // Every rank traverses identical refs and destinations. Tiles move from
-        // the owner's tile straight into the receiver's tile, with no staging copy.
+        // As in chi0, keep only transfers involving this rank. The ordered
+        // refs preserve the same message sequence on both ends of each link.
         verdict.run([&] {
             for (const Term& t : batch) {
                 const int target = result.owner.at(t.out);
                 for (int i = 0; i < nop; ++i) {
                     Ref ref{i, t.input[i]};
-                    if (ops[i]->owner.at(ref.second) != target) targets[ref].insert(target);
+                    const int source = ops[i]->owner.at(ref.second);
+                    if (source != target && (source == rank_ || target == rank_))
+                        targets[ref].insert(target);
                 }
             }
             std::size_t messages = 0;
@@ -2279,12 +2292,11 @@ private:
     // Save ownership, never tensor addresses or data. Rebind the current
     // inputs and shape functions on each use. Devices cache their own plan.
     struct GwHostPlan {
-        Directory c, w, g, out;
+        periodic_detail::PeriodicPlanKey inputs;
+        Directory out;
         std::vector<Directory> intermediates;
-        bool matches(const Directory& cs, const Directory& ws, const Directory& gs) const {
-            return c == cs && w == ws && g == gs;
-        }
     };
+    periodic_detail::PeriodicPlanStats plan_stats_;
     std::unique_ptr<GwHostPlan> gw_host_plan_;
     bool cache_gw_host_ = false, gw_model_pair_ = false;
     std::optional<periodic_detail::GwCostWeights> gw_weights_;

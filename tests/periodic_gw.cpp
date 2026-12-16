@@ -110,7 +110,10 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
         try { gw.set_cost_model({rank ? 2. : (ranks>1 ? 1. : -1.),1.,1.,1.}); }
         catch (const std::invalid_argument&) { rejected=true; }
         if (!rejected) throw std::runtime_error("Bad GW weights accepted");
-        gw.set_cost_model({1.e-12,1.e-10,1.e-11,2.e-11});
+        const auto weights=gw.calibrate_cost_model();
+        if (!(weights.flop>0 && weights.local_byte>0 && weights.remote_byte>0) ||
+            (ranks>1)!=(weights.transfer_byte>0))
+            throw std::runtime_error("Invalid GW calibration");
     }
     gw.set_Cs(field(0),.15,"c"); gw.set_Ws(field(1),.15,"w"); gw.set_Gs(field(2),.15,"g");
     const bool check_choices=expected[0]>=0;
@@ -963,10 +966,13 @@ void gw_stars(int rank,int ranks,bool gpu) {
         const double full=gw.placement_cost().value().critical_seconds;
         gw.cal_Sigmas({"","","minus"});
         check(gw.Sigmas,-8);
+        if (!gw.last_plan().reused || gw.last_plan().outputs!=n || gw.last_plan().seconds<0)
+            MPI_Abort(MPI_COMM_WORLD,7);
         if (w.count(0)) w.at(0).erase({0,{0,0,0}});
         gw.set_Ws(w,0,"short");
         gw.cal_Sigmas({"","short",""});
         check(gw.Sigmas,4,n-1);
+        if (gw.last_plan().reused || gw.last_plan().outputs!=n-1) MPI_Abort(MPI_COMM_WORLD,7);
         if (ranks==1 && !(gw.placement_cost().value().critical_seconds<full))
             MPI_Abort(MPI_COMM_WORLD,7);
         gw.set_cost_model({1.,0.,0.,0.});

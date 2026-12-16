@@ -293,6 +293,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     solver.set_Cs(changed,.30,"c");
     auto first=std::move(solver.chi0s);
     solver.cal_chi0s({"c","w","g"});
+    if (!solver.last_plan().reused || !solver.last_plan().outputs || solver.last_plan().seconds<0) bad=1;
     ledger=ledger || ledger_bad<T>(solver.chi0s,gpu,expect_mirror);
     for (const auto& [a,row]:first) for (const auto& [br,t]:row) {
         const auto& again=solver.chi0s.at(a).at(br);
@@ -301,6 +302,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     }
     solver.set_Gs_neg({},0,"g");
     solver.cal_chi0s({"c","w","g"});
+    if (solver.last_plan().reused || solver.last_plan().outputs) bad=1;
     if (!solver.chi0s.empty() || std::string_view(solver.chi0_dispatch().layout)!="none" ||
             std::string_view(solver.chi0_dispatch().transport)!="none") bad=1;
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
@@ -444,6 +446,7 @@ void verify_held_c(int rank,int ranks,bool gpu) {
         for (const int skip:{0,1,-1}) {
             set_g(reused,skip);
             reused.cal_chi0s({"c","w","g"});
+            if (reused.last_plan().reused) reuse_bad=1;
             const long long mine=ledger.current(ChiBuffer::CLeft);
             PeriodicPolarizability<T> fresh(ao,aux);
             start(fresh);

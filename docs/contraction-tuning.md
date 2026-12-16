@@ -145,6 +145,23 @@ process RSS or all device memory, and leaves out the stored inputs and the
 previous result. Use the node monitor or `/proc` for RSS. The report adds collective calls, so
 leave it unset for timing runs.
 
+### Reusing periodic plans across time points
+
+Both `PeriodicPolarizability` and `PeriodicGW` expose `last_plan()` after
+a successful contraction. It reports `reused`, the global number of
+planned output blocks (`outputs`, before χ₀ mirrors), and rank-local
+`seconds` for the dependency and ownership plan, including cache lookup.
+The times include any existing agreements in that phase. They exclude
+numerical contraction, input setters and explicit calibration.
+
+χ₀ retains one plan across calls on either backend. Exact C and signed G
+directories, including MPI owners, must match. It retains output ownership,
+mirror pairs, producers and the requests this rank sends or receives.
+Numerical blocks, packed coefficients and device addresses are separate.
+Changing sector selection or parallel setup drops the plan. Empty input
+and failed planning also clear it. GPU memory budgets, local half panels
+and per-sign buffers are still checked or built at execution time.
+
 ### Paired time signs
 
 CPU and device planners share X column generation, panel sizes and
@@ -250,6 +267,19 @@ of the last contraction, including repeated builds of the same intermediate
 and both signs of a paired call.
 
 #### Calibrated GW placement
+
+For automatic calibration call `auto weights = gw.calibrate_cost_model();`
+collectively once after `set_parallel` and before the first solve. The
+returned weights are already installed. A 256-square GEMM, one matrix
+copy and a simultaneous send/receive with ring neighbors run on the
+selected backend (BLAS and MPI or device GEMM, device copy and CCL).
+Each probe discards a warmup and takes the median of three maximum-rank
+times. The transfer weight is zero on one rank. Owned and imported data
+each use one measured local copy cost, with traffic charged separately.
+These are machine-specific estimates. Tile shapes, cache residency and
+network topology can vary from the probe. Calibration and full graph
+scoring have a startup cost, so they are opt-in. Save the weights for
+other compatible solvers to avoid repeating the probes.
 
 Call `gw.set_cost_model({flop, transfer_byte, local_byte, remote_byte})`
 collectively after `set_parallel` to compare byte-balanced, atom-grid
