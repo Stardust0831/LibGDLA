@@ -90,7 +90,7 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
 // Each contribution t at (a,b,r) adds t/2 there and t^T/2 (or t^H/2) at
 // (b,a,-r), so the summed G obeys G_ab(R) = G_ba(-R)^T (or ^H).
 template<class T>
-Input<T> symmetric(const Input<T>& input,bool hermitian=false) {
+Input<T> symmetric(const Input<T>& input,bool hermitian=false,bool skew=false) {
     Input<T> result;
     auto add=[&](int a,int b,Cell r,const RI::Tensor<T>& t,bool transpose) {
         const auto m=t.shape[0],n=t.shape[1];
@@ -98,6 +98,7 @@ Input<T> symmetric(const Input<T>& input,bool hermitian=false) {
         for (size_t i=0;i<m;++i) for (size_t j=0;j<n;++j) {
             T v=T(.5)*t.ptr()[i*n+j];
             if constexpr (!std::is_floating_point_v<T>) if (transpose && hermitian) v=std::conj(v);
+            if (transpose && skew) v=-v;
             it->second.ptr()[transpose ? j*m+i : i*n+j]+=v;
         }
     };
@@ -185,6 +186,59 @@ double reference_error(int rank,Cell period,const Input<T>& chi0s,const Input<T>
                 }
             }
     return error;
+}
+
+// Exercise a change of relation on the same solver. Compare every output
+// by global key because a mirrored result can live on a different rank.
+void checked_spinor(int rank,int ranks,bool gpu) {
+    using Z=std::complex<double>;
+    const Cell period{3,2,1};
+    PeriodicPolarizability<Z> solver(ao,aux);
+    configure(solver,gpu,Layout::automatic,Symmetry::off);
+    solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+    enum Case { Adjoint, Skew, Mixed, Broken, ComplexC, Missing };
+    for (Case test:{Adjoint,Skew,Mixed,Broken,ComplexC,Missing,Skew}) {
+        auto field=[&](int f,int r,int n) {
+            auto g=fixture<Z>(f,r,n,period,false);
+            if (f==0) return test==ComplexC ? g : real_part<Z>(std::move(g));
+            if (test==Missing && f==1) return g;
+            const bool skew=test==Skew || (test==Mixed && f==2);
+            auto a=symmetric<Z>(g,!skew,skew);
+            if (test==Broken && f==2 && r==0)
+                a.at(3).at({3,Cell{0,0,0}}).ptr()[0]+=Z(0,.25);
+            return a;
+        };
+        solver.set_Cs(field(0,rank,ranks),0);
+        solver.set_Gs_pos(field(1,rank,ranks),0);
+        solver.set_Gs_neg(field(2,rank,ranks),0);
+        solver.cal_chi0s_spinor();
+        const auto dispatch=solver.last_dispatch();
+        const bool enabled=test==Adjoint || test==Skew;
+        int bad=dispatch.transpose_symmetry!=enabled || dispatch.conjugate!=(test==Adjoint);
+        long count=long(dispatch.mirrored);
+        MPI_Allreduce(MPI_IN_PLACE,&count,1,MPI_LONG,MPI_SUM,MPI_COMM_WORLD);
+        if ((count>0)!=enabled) bad=1;
+        Input<Z> ref;
+        if (!rank) {
+            RI::RPA<int,int,3,Z> plain;
+            plain.set_parallel(MPI_COMM_SELF,positions,lattice,period);
+            plain.set_symmetry(false,{});
+            plain.set_Cs(field(0,0,1),0);
+            plain.set_Gs_pos(field(1,0,1),0);
+            plain.set_Gs_neg(field(2,0,1),0);
+            plain.cal_chi0s();
+            ref=std::move(plain.chi0s);
+        }
+        const double error=reference_error<Z>(rank,period,solver.chi0s,ref,bad);
+        if (error>1.e-10) bad=1;
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        if (!rank) std::cout<<"Checked spinor case="<<int(test)<<" mirrored="<<count
+                            <<" max_abs="<<error<<" bad="<<bad<<std::endl;
+        if (bad) throw std::runtime_error("Incorrect checked spinor mirror");
+        solver.cal_chi0s();
+        if (solver.last_dispatch().transpose_symmetry)
+            throw std::runtime_error("Checked spinor mirror leaked to ordinary call");
+    }
 }
 
 // shared: 1 requires the X exchange on every rank, 0 forbids it, -1 accepts either.
@@ -1317,6 +1371,7 @@ int main(int argc,char** argv) {
     // A GPU build shares X only with a device transport; without one
     // set_parallel rejects an explicit shared-X request.
     const bool x_transport=!gpu || default_shared_x;
+    checked_spinor(rank,ranks,gpu);
     for (Symmetry symmetry:{Symmetry::off,Symmetry::automatic,Symmetry::transpose}) {
         for (Cell period:{Cell{3,2,1},Cell{1,1,1}}) {
             verify<double>(rank,ranks,period,gpu,Layout::automatic,symmetry);

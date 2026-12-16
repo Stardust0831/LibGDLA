@@ -213,13 +213,24 @@ map to themselves. Sampling a few times cannot establish this for a sweep.
 | `transpose` | `G_IJ(R) = transpose(G_JI(-R))` | `chi.use_transpose_symmetry()` |
 | `hermitian` | `G_IJ(R) = adjoint(G_JI(-R))` and every C is real | `chi.use_hermitian_symmetry()` |
 
-**The solver does not validate the G relations.** A wrong choice can silently
+**Explicit mirror modes assume the stated G relations.** A wrong choice can silently
 change χ₀. Complex G generally distinguishes transpose from conjugate
 transpose. Hermitian mode rejects nonreal C. For real scalars the two modes
 coincide. Mirroring saves work in the final contractions while leaving the
 half-products intact. Inspect `transpose_symmetry`, `conjugate` and the local
 `mirrored` count. The rank computing a mirror pair returns both blocks, so
 compare outputs by global key across ranks.
+
+The collective `cal_chi0s_spinor()` checks the folded and screened G
+fields on every call. It requires real C and matching reversed support
+at each sign. If both fields are Hermitian it returns adjoint mirrors.
+If both are skew-symmetric under transpose and cell reversal, the two
+minus signs cancel in each bubble and it returns transpose mirrors.
+A mixed relation or a failed check keeps both orientations. For each
+sign, the maximum absolute residual must be at most 1e-11 and at most
+1e-8 times its maximum magnitude. Check the dispatch and the numerical
+error after analytic continuation. The ordinary `cal_chi0s()` call
+keeps its own symmetry policy.
 
 ### Crystal output sectors
 

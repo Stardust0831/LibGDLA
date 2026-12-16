@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstdlib>
 #include <limits>
 #include <string_view>
@@ -286,6 +287,68 @@ public:
     void free_Gs_neg(const std::string& name="") { negative_.erase(name); }
 
     void cal_chi0s(const std::array<std::string,3>& names={"","",""}) {
+        calculate(names,false);
+    }
+
+    // Collective. Test both screened spinor fields afresh. The ordinary
+    // cal_chi0s and its explicit mirror policies remain independent.
+    void cal_chi0s_spinor(const std::array<std::string,3>& names={"","",""}) {
+        calculate(names,true);
+    }
+private:
+    // Match each distributed tile to its reversed key without replicating G.
+    // A diagonal spin block may be Hermitian, while a time-reversed
+    // off-diagonal block can be skew-symmetric. The two minus signs in
+    // the bubble cancel only if BOTH Green functions are skew-symmetric.
+    enum class SpinMirror { None, Adjoint, Skew };
+    SpinMirror spin_mirror(const Store& pos,const Store& neg) const {
+        using namespace periodic_detail;
+        Verdict verdict(comm_->value);
+        std::array<double,6> residual{};
+        auto check=[&](const Store& store,double* errors) {
+            // Replicated directories make this branch identical on every rank.
+            for (const auto& [k,r]:store.owner)
+                if (!store.owner.count(reversed_key(k,period_))) return false;
+            std::vector<std::set<Key>> want;
+            verdict.run([&] {
+                want.resize(ranks_);
+                for (const auto& [k,r]:store.owner)
+                    want[r].insert(reversed_key(k,period_));
+            });
+            verdict.agree();
+            const Tiles reverse=fetch_needed(G,store,want,verdict);
+            verdict.run([&] {
+                for (const auto& [k,a]:store.local) {
+                    const auto& b=reverse.at(reversed_key(k,period_));
+                    const auto m=ao_.at(k[0]),n=ao_.at(k[1]);
+                    for (std::size_t i=0;i<m;++i) for (std::size_t j=0;j<n;++j) {
+                        const std::complex<double> x=a.ptr()[i*n+j],y=b.ptr()[j*m+i];
+                        const double scale=std::abs(x);
+                        if (!std::isfinite(scale)) {
+                            errors[0]=errors[1]=std::numeric_limits<double>::infinity();
+                            return;
+                        }
+                        errors[0]=std::max(errors[0],std::abs(x-std::conj(y)));
+                        errors[1]=std::max(errors[1],std::abs(x+y));
+                        errors[2]=std::max(errors[2],scale);
+                    }
+                }
+            });
+            verdict.agree();
+            return true;
+        };
+        if (!check(pos,residual.data()) || !check(neg,residual.data()+3)) return SpinMirror::None;
+        MPI_Allreduce(MPI_IN_PLACE,residual.data(),6,MPI_DOUBLE,MPI_MAX,comm_->value);
+        auto matches=[&](int i) {
+            for (int offset:{0,3})
+                if (residual[offset+i]>std::min(1.e-11,1.e-8*residual[offset+2])) return false;
+            return true;
+        };
+        if (matches(0)) return SpinMirror::Adjoint;
+        if (matches(1)) return SpinMirror::Skew;
+        return SpinMirror::None;
+    }
+    void calculate(const std::array<std::string,3>& names,bool check_spinor) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
         require(comm_->value,cs_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
@@ -295,14 +358,23 @@ public:
         const auto& pos_store=positive_.at(names[1]);
         const auto& neg_store=negative_.at(names[2]);
         // Every rank holds the same reduced flag for C, so all ranks agree here.
-        if (mirror_==Mirror::hermitian && !c_input.real)
+        if (!check_spinor && mirror_==Mirror::hermitian && !c_input.real)
             throw std::invalid_argument("Periodic chi0 Hermitian symmetry requires real C");
         Native result;
         Dispatch route;
         Chi0Dispatch path;
         route.translation_grid=translation_grid_;
-        route.transpose_symmetry=mirror_!=Mirror::off;
-        route.conjugate=mirror_==Mirror::hermitian;
+        if (check_spinor) {
+            if (c_input.real && !pos_store.owner.empty() && !neg_store.owner.empty() &&
+                !cs_store.owner.empty()) {
+                const auto relation=spin_mirror(pos_store,neg_store);
+                route.transpose_symmetry=relation!=SpinMirror::None;
+                route.conjugate=relation==SpinMirror::Adjoint;
+            }
+        } else {
+            route.transpose_symmetry=mirror_!=Mirror::off;
+            route.conjugate=mirror_==Mirror::hermitian;
+        }
         if (pos_store.owner.empty() || neg_store.owner.empty() || cs_store.owner.empty()) {
             chi0s.swap(result);
             dispatch_=route;
@@ -716,7 +788,6 @@ public:
         dispatch_=route;
         path_=path;
     }
-private:
     // Keep one block of each (A,B,R), (B,A,-R) pair and map it to the block
     // returned as its transpose or conjugate transpose. Within each atom pair
     // the kept block alternates, so the atom grid owners of both blocks share
