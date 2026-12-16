@@ -189,7 +189,14 @@ private:
             const auto fitting = (64u << 20) / sizeof(T) / 2 / std::max<std::size_t>(1, max_tile * max_nbr);
             panel_terms = std::clamp<std::size_t>(fitting, limit_, 1024);
         }
-        std::array<int, 5> config{period[0], period[1], period[2], int(panel_terms), int(gpu_requested_)}, root = config;
+        const char* layout = compact ? std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT") : nullptr;
+        const std::string_view mode = layout ? layout : "auto";
+        const auto gw_layout = mode == "row" ? GwLayout::Row :
+                               mode == "3d" ? GwLayout::Grid : GwLayout::Auto;
+        if (compact) require(comm, gw_layout != GwLayout::Auto || mode == "auto",
+                "LIBGDLA_PERIODIC_GW_LAYOUT must be auto, 3d or row");
+        std::array<int, 6> config{period[0], period[1], period[2], int(panel_terms),
+                                  int(gpu_requested_), int(gw_layout)}, root = config;
         MPI_Bcast(root.data(), int(root.size()), MPI_INT, 0, comm);
         require(comm, root == config && reference == spec, "Inconsistent periodic Loop3 setup across ranks");
         auto next = duplicate_comm(comm, verdict);
@@ -221,6 +228,7 @@ private:
         clear_device_cache();
         compact_gw_ = std::move(next_compact);
         classify_gw_c_ = compact && paired;
+        gw_layout_ = gw_layout;
         transport_.reset();
         device_ = std::move(next_device);
         transport_ = std::move(next_transport);
@@ -957,6 +965,7 @@ private:
         Directory out_owner;
         std::set<Key> outputs;
 
+        auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::ByBytes;
         // Plan deduplicated intermediates and reachable outputs.
         verdict.run([&] {
             using LeftKey = std::tuple<const Input*, int, const Input*>;
@@ -1105,15 +1114,25 @@ private:
                 }
             }
             if (outputs.empty()) return;
-            auto place_stage = [&](const auto& keys, auto bytes) {
-                const auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::ByBytes;
-                return place_periodic(keys, ranks_, policy, bytes);
+            auto output_bytes = [&](const Key& k) {
+                return sizeof(T) * std::size_t(count(out_shape(k)));
             };
+#if DDLA_HAS_GPU
+            if (compact_gw_ && !sectors_.active()) {
+                if (gw_layout_ == GwLayout::Row) policy = Placement::GwRows;
+                if (gw_layout_ == GwLayout::Auto && !accumulate_into_result) {
+                    out_owner = place_3d(outputs, ranks_, output_bytes);
+                    if (select_gw_rows<T>(outputs, out_owner, ranks_, period_, left_[1], left_[0],
+                                          stores[G]->owner.size(), stores[W]->owner.size()))
+                        policy = Placement::GwRows;
+                }
+            }
+#endif
             for (auto& spec : interms) {
                 std::vector<Key> needed;
                 for (const auto& [k, used] : spec.dir)
                     if (used == 0) needed.push_back(k);
-                spec.dir = place_stage(needed, [&](const Key& k) {
+                spec.dir = place_periodic(needed, ranks_, policy, [&](const Key& k) {
                     return sizeof(T) * std::size_t(count(spec.shape_fn(k)));
                 });
                 if (spec.stage == Stage::Pair11) {
@@ -1126,11 +1145,10 @@ private:
                                 });
                 }
             }
+            if (!out_owner.empty()) return;
             if (!accumulate_into_result || existing_owner.empty()) {
                 // Place all irreducible keys first so screened spin channels agree on owners.
-                out_owner = place_stage(sectors_.placement_keys(outputs), [&](const Key& k) {
-                    return sizeof(T) * std::size_t(count(out_shape(k)));
-                });
+                out_owner = place_periodic(sectors_.placement_keys(outputs), ranks_, policy, output_bytes);
                 if (out_owner.size() != outputs.size()) {
                     for (auto it = out_owner.begin(); it != out_owner.end();) {
                         if (!outputs.count(it->first)) it = out_owner.erase(it);
@@ -1146,9 +1164,7 @@ private:
                     else new_outputs.push_back(k);
                 }
                 if (!new_outputs.empty()) {
-                    Directory placed = place_stage(new_outputs, [&](const Key& k) {
-                        return sizeof(T) * std::size_t(count(out_shape(k)));
-                    });
+                    Directory placed = place_periodic(new_outputs, ranks_, policy, output_bytes);
                     out_owner.merge(placed);
                 }
             }
@@ -1183,7 +1199,7 @@ private:
                 if (spec.stage == Stage::Pair11) h = std::move(spec.dir);
             }
             compact_gw_->plan(stores, std::move(left), std::move(right), std::move(h),
-                              std::move(out_owner), partner != nullptr, verdict);
+                              std::move(out_owner), partner != nullptr, policy == Placement::GwRows, verdict);
             run_compact();
             return;
         }
@@ -2289,6 +2305,7 @@ private:
     std::unique_ptr<periodic_detail::PeriodicLoop3Transport<T>> transport_;
     std::unique_ptr<periodic_detail::ResidentGW<T>> compact_gw_;
     bool classify_gw_c_ = false;
+    periodic_detail::GwLayout gw_layout_ = periodic_detail::GwLayout::Auto;
     std::map<const periodic_detail::Loop3Arena<T>*, CachedHalo> halo_cache_;
     DeviceResult device_result_;
     GpuPlan gpu_plan_;

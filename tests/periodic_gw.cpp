@@ -527,6 +527,70 @@ void interleave_order() {
     std::cout<<"interleave_outputs cases="<<cases<<" ok"<<std::endl;
 }
 
+void row_placement() {
+    using namespace periodic_detail;
+#if DDLA_HAS_GPU
+    const Key local{3,7,0,0,0}, remote{7,8,0,0,0}, unused{8,3,0,0,0};
+    const Directory fields{{local,0},{remote,1},{unused,1}};
+    const std::map<int,std::set<Key>> recv{{1,{remote}}};
+    auto words=[&](const Key& k) { return k==local ? 5u : 13u; };
+    if (!gw_field_fits(fields,recv,0,18,words) || gw_field_fits(fields,recv,0,17,words)
+        || gw_field_fits(fields,recv,2,12,words))
+        throw std::runtime_error("Incorrect GW owner plus halo slice budget");
+#endif
+    std::set<Key> keys;
+    for (int a : {3, 7, 8, 11, 15})
+        for (int b : {3, 7, 8, 11, 15})
+            for (int t = 0; t < 64; ++t) keys.insert(Key{a,b,t,0,0});
+    const auto uniform = [](const Key&) { return 1u; };
+    const auto owners = place_gw_rows(keys, 16, uniform);
+    std::array<std::set<int>,16> rows;
+    std::array<int,16> loads{};
+    for (const auto& k : keys) {
+        int rank = owners.at(k);
+        rows.at(rank).insert(k[0]);
+        ++loads.at(rank);
+    }
+    for (int r=0; r<16; ++r)
+        if (rows[r].size()!=1 || loads[r]!=(r<4 ? 80 : (r-4)%3==2 ? 106 : 107))
+            throw std::runtime_error("Unexpected GW row ownership or remainder");
+    // Each owner gets consecutive whole blocks, even across a B boundary.
+    if (owners.at({3,3,63,0,0})!=0 || owners.at({3,7,15,0,0})!=0 ||
+        owners.at({3,7,16,0,0})!=1 || owners.at({3,7,63,0,0})!=1)
+        throw std::runtime_error("Unexpected split across partner atoms");
+    Basis orbitals, auxiliary;
+    for (int a : {3, 7, 8, 11, 15}) {
+        orbitals[a]=22;
+        auxiliary[a]=a<8 ? 426 : 421;
+    }
+    auto automatic = [&](int np,Cell period,std::size_t ng,std::size_t nw,bool expect_rows) {
+        auto bytes=[&](const Key& k) { return sizeof(std::complex<double>)*orbitals.at(k[0])*orbitals.at(k[1]); };
+        const auto grid=place_3d(keys,np,bytes);
+        auto selected=grid;
+        const bool row=select_gw_rows<std::complex<double>>(keys,selected,np,period,orbitals,auxiliary,ng,nw);
+        if (row!=expect_rows || selected!=(row ? owners : grid))
+            throw std::runtime_error("Incorrect automatic GW placement");
+    };
+    const auto n=keys.size();
+    automatic(16,{64,1,1},n,n,true);
+    automatic(4,{64,1,1},n,n,false);
+    automatic(16,{64,1,1},n-1,n,false);
+    automatic(16,{64,1,1},n,n-1,false);
+    automatic(16,{65,1,1},n,n,false);
+    automatic(16,{INT_MAX,INT_MAX,INT_MAX},n,n,false);
+    auxiliary.at(3)=512;
+    automatic(16,{64,1,1},n,n,false); // A single row exceeds the paired budget.
+    for (auto& item : auxiliary) item.second=8;
+    automatic(16,{64,1,1},n,n,false); // The full intermediate already fits.
+    const auto skew = [](const Key& k) { return k[0]==15 ? 100u : 1u; };
+    if (place_gw_rows(keys, 16, skew) != place_3d(keys, 16, skew) ||
+        place_gw_rows(keys, 3, uniform) != place_3d(keys, 3, uniform))
+        throw std::runtime_error("Expected GW row fallback");
+    std::set<Key> tiny{*keys.begin()};
+    if (place_gw_rows(tiny, 4, uniform)!=place_3d(tiny, 4, uniform))
+        throw std::runtime_error("Expected fallback for a short row");
+}
+
 void close22_schedule() {
     using namespace periodic_detail;
     Store<double> c,w,x;
@@ -930,7 +994,7 @@ int main(int argc,char** argv) {
         reduced_close22_schedule();
 #endif
         check_screening_order(rank,ranks);
-        if (!rank) { even_split(); interleave_order(); close22_schedule(); receive_pool(); }
+        if (!rank) { row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
         verify<double>(rank,ranks,{1,1,1},gpu,7,{-1,-1},true);
@@ -971,6 +1035,26 @@ int main(int argc,char** argv) {
             catch (const std::invalid_argument&) { env_rejected=true; }
             if (unsetenv(setting)!=0) throw std::runtime_error("Cannot clear residency setting");
             if (!api_rejected || !env_rejected) throw std::runtime_error("Obsolete GPU staging was accepted");
+            if (ranks>1 && std::getenv("LIBGDLA_PERIODIC_GW_COMPACT")
+                && std::string(std::getenv("LIBGDLA_PERIODIC_GW_COMPACT"))=="1") {
+                constexpr const char* var="LIBGDLA_PERIODIC_GW_LAYOUT";
+                const bool had=std::getenv(var)!=nullptr;
+                const std::string previous=had ? std::getenv(var) : "";
+                setenv(var,rank==0 ? "row":"auto",1);
+                bool rejected=false;
+                try { gw.set_parallel(MPI_COMM_WORLD,positions,lattice,{2,3,1}); }
+                catch (const std::invalid_argument&) { rejected=true; }
+                if (had) setenv(var,previous.c_str(),1);
+                else unsetenv(var);
+                if (!rejected) throw std::runtime_error("Inconsistent GW placement was accepted");
+                setenv(var,"invalid",1);
+                rejected=false;
+                try { gw.set_parallel(MPI_COMM_WORLD,positions,lattice,{2,3,1}); }
+                catch (const std::invalid_argument&) { rejected=true; }
+                if (had) setenv(var,previous.c_str(),1);
+                else unsetenv(var);
+                if (!rejected) throw std::runtime_error("Unknown GW placement was accepted");
+            }
             if (!rank) std::cout<<"periodic GPU staging opt-outs rejected"<<std::endl;
         }
     } catch (const std::exception& e) {

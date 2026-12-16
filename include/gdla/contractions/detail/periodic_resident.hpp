@@ -21,7 +21,7 @@ struct ResidentGWProfile {
     double plan=0,exchange=0,agreement=0,products=0,packed_cg=0,local_work=0;
     std::array<double,7> stages{};
     std::size_t cached=0,streamed=0,slices=0,green=0;
-    bool reused=false,padded=false;
+    bool reused=false,padded=false,row_policy=false;
 };
 
 struct GWInterval {
@@ -345,6 +345,23 @@ void merge_gw_slices(std::vector<Slice>& parts,std::size_t budget,const unsigned
     parts.resize(used);
 }
 
+// Local output and its receive halo occupy disjoint storage. Count the
+// unique receive keys in the same order as exchange(), even on idle ranks.
+template<class Receives,class Words>
+bool gw_field_fits(const Directory& owners,const Receives& recv,int rank,
+                   std::size_t remaining,Words words) {
+    auto take=[&](const Key& k) {
+        const auto n=std::size_t(words(k));
+        if (n>remaining) return false;
+        remaining-=n;
+        return true;
+    };
+    for (const auto& [k,r]:owners) if (r==rank && !take(k)) return false;
+    for (const auto& [peer,keys]:recv)
+        for (const auto& k:keys) if (!take(k)) return false;
+    return true;
+}
+
 template<class T>
 class ResidentGW {
     using Engine=PeriodicDevice<T>;
@@ -396,7 +413,7 @@ private:
     std::array<const Arena*,3> sources_{};
     std::array<std::unique_ptr<Arena>,3> halos_;
     std::unique_ptr<Arena> sigma_;
-    bool planned_=false,paired_plan_=false;
+    bool planned_=false,paired_plan_=false,row_policy_=false;
     std::unique_ptr<Arena> arena() { return std::make_unique<Arena>(engine_.queue()); }
 
     template<class Emit> void walk(Stage s,Emit emit) const {
@@ -597,8 +614,11 @@ private:
     // so every rank enters the same exchanges (including empty local slices).
     // Keep a single oversized tile indivisible.
     static constexpr std::size_t slice_words(bool two_signs) {
-        constexpr std::size_t budget=std::size_t(2)<<30;
-        return budget/sizeof(T)/(two_signs ? 2 : 1);
+        return gw_slice_bytes/sizeof(T)/(two_signs ? 2 : 1);
+    }
+    bool fits_locally(Slot slot,bool two_signs) const {
+        return gw_field_fits(owners_[slot],routes_[slot].recv,rank_,slice_words(two_signs),
+            [&](const Key& k) { return count(shape(field(slot),k,ao_,aux_)); });
     }
     std::vector<Slice> split_large(Slot slot,bool two_signs) const {
         const auto words=slice_words(two_signs);
@@ -825,9 +845,11 @@ public:
     std::unique_ptr<Arena> take_result() { return std::move(sigma_); }
     const std::shared_ptr<const Directory>& output_owners() const { return output_owners_; }
     void plan(const Stores& stores,Directory left,Directory right,Directory h,Directory sigma,
-              bool paired,Verdict& verdict) {
+              bool paired,bool row_layout,Verdict& verdict) {
+        std::array<int,4> fits{};
         planned_=false;
         paired_plan_=paired;
+        row_policy_=row_layout;
         std::vector<unsigned long long> peaks;
         verdict.run([&] {
             for (auto& input:halos_) input.reset();
@@ -864,10 +886,22 @@ public:
                     } else work_[index].push_back(t);
                 });
             }
-            left_=split_large(Left,false);
-            right_=split_large(Right,false);
-            pairs_=split_large(Pair,paired);
-            if (paired) shared_=split_large(Left,true);
+            // A row can fit on every device even when the global field
+            // exceeds the slice budget. Never choose a local-only schedule.
+            if (row_layout) {
+                fits={fits_locally(Left,false),fits_locally(Right,false),
+                      fits_locally(Pair,paired),paired && fits_locally(Left,true)};
+            }
+        });
+        if (row_layout) {
+            verdict.agree();
+            MPI_Allreduce(MPI_IN_PLACE,fits.data(),int(fits.size()),MPI_INT,MPI_MIN,comm_);
+        }
+        verdict.run([&] {
+            if (!fits[0]) left_=split_large(Left,false);
+            if (!fits[1]) right_=split_large(Right,false);
+            if (!fits[2]) pairs_=split_large(Pair,paired);
+            if (paired && !fits[3]) shared_=split_large(Left,true);
             if (paired && ranks_>1) {
                 slice_sizes(Left,left_,peaks);
                 slice_sizes(Right,right_,peaks);
@@ -900,6 +934,10 @@ public:
             index_slices(Right,right_,{Stage::RightCG,Stage::Close12});
             index_slices(Pair,pairs_,{Stage::Pair11,Stage::Close11});
             if (paired) {
+                if (fits[3]) {
+                    shared_.resize(1);
+                    shared_.front().keys=owners_[Left];
+                }
                 if (shared_.empty()) {
                     shared_.resize(2);
                     split_left(shared_);
@@ -924,6 +962,7 @@ public:
             for (const auto& work:work_) profile().cached+=work.size();
             profile().streamed=std::count(streaming_.begin(),streaming_.end(),true);
             profile().green=owners_[Green].size();
+            profile().row_policy=row_policy_;
             profile().slices=left_.size()+right_.size()+pairs_.size()+shared_.size();
             for (auto s:{Coeff,Screened,Green}) load_halo(s,*inputs[s],verdict);
             ddla::vector<T> scratch(engine_.queue());

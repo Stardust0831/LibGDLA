@@ -424,6 +424,41 @@ Pair11 and reacquired on the next calculation. These choices trade extra
 copies, synchronization and halo traffic for lower peak device memory.
 Compare both modes on the target system when memory permits.
 
+Compact periodic GPU GW selects a layout when it builds a plan. Set
+`LIBGDLA_PERIODIC_GW_LAYOUT` consistently on all ranks before `set_parallel`.
+The default `auto` considers rows only for complete G, W and output grids
+with at least two atoms and at least one rank per atom. The full two-sign
+X field must exceed 2 GiB while each two-sign X and H row fits. This
+estimate is shared by single and paired calls. For each output owner,
+the planner counts X and H rows for distinct first atoms and X rows for
+distinct second atoms (the reversed Close12). It switches from 3D only
+if both the sum and the maximum of these estimated bytes decrease.
+This model estimates reuse, not elapsed time or exact network traffic.
+
+Use `3d` to retain the original distribution or `row` to request rows
+without the automatic cost test. `compact_profile().row_policy` reports
+the policy used by the current plan, including on cache hits. With rows,
+each first atom gets a disjoint group of ranks. The group splits the sorted
+(partner atom, cell) sequence into consecutive ranges of whole matrix
+blocks. For five atoms and 16 ranks the group sizes are 4, 3, 3, 3 and 3.
+With 64 cells the first group assigns 80 blocks to each rank. Its first
+rank owns all 64 cells for the first partner and 16 for the next partner.
+
+Active symmetry sectors keep the 3D distribution. Each stage also falls
+back to 3D if rows outnumber ranks, a row has fewer keys than its group
+has ranks, or the largest estimated tile storage exceeds 1.25 times the
+mean. This bound covers owned tiles only. Check sampled device peaks,
+including temporary buffers and remote inputs. Changing owners can alter
+roundoff, so compare results by global key across both signs of time.
+Recompile consumers that instantiate the changed headers.
+
+In row mode the compact planner also checks the local footprint of each
+intermediate, including all receive tiles and both signs when live together.
+If every rank fits within the existing 2 GiB intermediate budget, that
+field can run without subdivision. Otherwise all ranks retain the global
+slicing rule for that field. This limit excludes other live fields, send
+buffers, products and library workspaces.
+
 For a complete periodic G, compact LeftCG and RightCG can concatenate
 neighbours along K and output cells along N. This needs a panel limit of
 at least 256 terms, at least 16 local outputs and room for four AO blocks
