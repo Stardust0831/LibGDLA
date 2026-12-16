@@ -468,14 +468,24 @@ private:
         for (int step=1;step<ranks_;++step) {
             const int to=(rank_+step)%ranks_, from=(rank_+ranks_-step)%ranks_;
             verdict.run([&] {
-                if (spans[to]) return;
-                std::size_t off=0;
-                if (sizes[to]) for (const auto& k:route.send.at(to)) {
-                    const auto& blk=local.blocks.at(k);
+                if (spans[to] || !sizes[to]) return;
+                // Even a disjoint peer window can contain long runs of
+                // adjacent images. Keep the receiver's key order and copy
+                // each run once, without adding a second packing buffer.
+                std::size_t off=0,start=0,length=0;
+                auto flush=[&] {
                     ddla::DDLA_CHECK(ddla::ddlaMemcpy(queue,outgoing.data()+off,
-                        local.values.data()+blk.offset,gpu::bytes<T>(blk.size)));
-                    off+=blk.size;
+                        local.values.data()+start,gpu::bytes<T>(length)));
+                    off+=length;
+                    length=0;
+                };
+                for (const auto& k:route.send.at(to)) {
+                    const auto& blk=local.blocks.at(k);
+                    if (length && start+length!=blk.offset) flush();
+                    if (!length) start=blk.offset;
+                    length+=blk.size;
                 }
+                if (length) flush();
                 if (off!=sizes[to]) throw std::logic_error("Inconsistent send window");
                 gpu::sync(queue);
             });

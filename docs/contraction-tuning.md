@@ -483,7 +483,8 @@ The compact plan caches these cuts along with the task and route indices.
 
 In compact mode, contiguous peer messages use the original device arena
 until the CCL transfer finishes. Only disjoint peer blocks need a separate
-packing buffer.
+packing buffer. The packer copies adjacent tiles as one contiguous
+run and preserves the order of keys in each peer message.
 
 These operations can change the order of floating-point additions.
 Set `LIBGDLA_PERIODIC_GW_PAIR=0` on every rank before `set_parallel` to
