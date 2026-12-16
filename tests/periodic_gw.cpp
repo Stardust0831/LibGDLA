@@ -66,7 +66,8 @@ void check_screening_order(int rank, int ranks) {
 }
 
 template<class T>
-Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=false,const Basis& sizes=ao) {
+Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=false,const Basis& sizes=ao,
+                 bool extra_direct=false) {
     Input<T> result;
     int id=0;
     for (auto [a,p] : sizes) for (auto [b,q] : sizes)
@@ -82,7 +83,8 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=fals
                     double re=double((id*3+i+f)%13+1)/19;
                     if (dense) re+=.16; // Keep singleton blocks above the screening threshold.
                     // Exercise mixed Close22 orders on moved and local outputs.
-                    if (dense && f==0 && a==b && !x && !y && i==0) re=16.;
+                    if (dense && f==0 && !y && i==0 &&
+                        ((a==b && !x) || (extra_direct && a!=b && x<2))) re=16.;
                     if ((id+i)%3==0) re=-re;
                     if constexpr (std::is_same_v<T,double>) t.ptr()[i]=fraction*re;
                     else t.ptr()[i]=fraction*T(re,double(int((id+f*2+i)%5)-2)/11);
@@ -98,9 +100,9 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=fals
 template<class T>
 void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
             std::array<int,2> expected={-1,-1},bool dense=false,
-            const Basis& dense_sizes={{3,5},{8,4}}) {
+            const Basis& dense_sizes={{3,5},{8,4}},bool extra_direct=false) {
     const Basis& sizes=dense ? dense_sizes : ao;
-    auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true,dense,sizes); };
+    auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true,dense,sizes,extra_direct); };
     PeriodicGW<T> gw(sizes,aux,panel);
     gw.use_gpu(gpu);
     gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
@@ -134,7 +136,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
         RI::GW<int,int,3,T> original;
         original.set_parallel(MPI_COMM_SELF,positions,lattice,period);
         original.set_symmetry(false,{});
-        original.set_Cs(fixture<T>(0,0,1,period,false,dense,sizes),.15);
+        original.set_Cs(fixture<T>(0,0,1,period,false,dense,sizes,extra_direct),.15);
         original.set_Ws(fixture<T>(1,0,1,period,false,dense,sizes),.15);
         original.set_Gs(fixture<T>(2,0,1,period,false,dense,sizes),.15);
         original.cal_Sigmas();
@@ -1072,6 +1074,9 @@ int main(int argc,char** argv) {
         // Unequal AO/aux dimensions and 21 translations exercise both panel
         // tails, transposed complex G and the four-rank Close22 return route.
         if (gpu && std::getenv("LIBGDLA_PERIODIC_GW_COMPACT")) {
+            // Both contracted atoms have direct terms. Mix one and two C
+            // images per output, unequal AO widths and a short last panel.
+            verify<std::complex<double>>(rank,ranks,{4,2,1},gpu,5,{-1,-1},true,ao,true);
             // Different atoms with equal AO widths can share a fixed-W
             // Pair11 panel, even when their auxiliary bases differ.
             verify<double>(rank,ranks,{3,2,1},gpu,7,{-1,-1},true,{{3,2},{8,2}});

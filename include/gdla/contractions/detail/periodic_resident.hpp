@@ -1100,6 +1100,36 @@ public:
                     auto skip=[&](const Term& t) {
                         return partner && s==Stage::Close22 && !inputs[Coeff]->direct.count(t.input[2]);
                     };
+                    if (partner && s==Stage::Close22 && !streaming_[index]) {
+                        // Large C terms retain the XW-first order. A single output
+                        // can have only a few such images per contracted atom j.
+                        // Batch the same j across translations of (A,B), keeping
+                        // the ordered j reductions and image order of each output.
+                        std::map<int,std::map<Key,std::vector<const Term*>>> by_atom;
+                        int a=-1,b=-1;
+                        auto submit=[&] {
+                            for (auto& [j,outputs]:by_atom) {
+                                const auto words=count({ao_.at(a),ao_.at(j),aux_.at(b)});
+                                const auto cap=std::clamp<std::size_t>((192u<<20)/sizeof(T)/words,1,capacity);
+                                for (const auto& [key,terms]:outputs) {
+                                    if (jobs && jobs+terms.size()>cap) flush();
+                                    for (auto* t:terms) add(*t);
+                                }
+                                flush();
+                            }
+                            by_atom.clear();
+                        };
+                        local_terms(s,slice,[&](const Term& t) {
+                            if (skip(t)) return;
+                            if (a!=t.out[0] || b!=t.out[1]) {
+                                submit();
+                                a=t.out[0]; b=t.out[1];
+                            }
+                            by_atom[t.input[0][1]][t.out].push_back(&t);
+                        });
+                        submit();
+                        return;
+                    }
                     if (streaming_[index]) {
                         std::vector<Term> panel;
                         panel.reserve(capacity);

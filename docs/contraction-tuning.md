@@ -563,6 +563,12 @@ and owners. The paired path shares two products.
   one sign at a time for these terms and Close21, saving storage for
   a second full X. Both Close22 contributions reach the output owner
   before Close21 begins. The XW contribution is added to the WC result.
+  With cached terms, the direct XW path groups independent translations
+  by output atom pair and contracted atom. Within each output the contracted
+  atoms and their images retain the original order. A batch targets 192 MiB
+  of XW scratch or the existing term limit, whichever is smaller. One
+  reduction for a single output can exceed that byte target, subject to the
+  term limit. Streamed terms keep the original traversal.
 * **Pair11** forms each panel of CᵀW once and contracts it with both G
   fields. At fixed W, distinct canonical C images map to disjoint H
   tiles. Neighbouring output atoms with equal AO widths can therefore
