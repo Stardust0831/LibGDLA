@@ -78,6 +78,14 @@ std::vector<double> flatten(const Input& sigma) {
     return out;
 }
 
+std::size_t max_tile_bytes(const Input& m) {
+    std::size_t best = 0;
+    for (const auto& [a, row] : m)
+        for (const auto& [br, tile] : row)
+            best = std::max(best, tile.shape.get_shape_all() * sizeof(double));
+    return best;
+}
+
 Input deep_copy(const Input& src) {
     Input dst;
     for (const auto& [a, row] : src) {
@@ -349,33 +357,23 @@ int main(int argc, char** argv) {
                                            swept, total);
                 }
             } else {
-                // The GPU route clears Sigma before it runs. Target the middle
-                // of the Sigma download allocations so minor host allocation
-                // jitter inside async GPU event/driver runtimes cannot overshoot
-                // the download phase. A failure there on one rank must throw on
-                // every rank and leave every rank without a Sigma, and a later
-                // call must succeed.
-                require_all(!expected.empty(), "Every rank must own Sigma blocks");
+                // Runtime allocations can vary across GPU calls. Arm on the
+                // host download buffer and fail a tile allocation during
+                // assembly, just as in the Loop3 replace test below.
+                const auto sigma_tile_bytes = max_tile_bytes(gw.Sigmas);
+                require_all(!expected.empty() && sigma_tile_bytes, "Every rank must own Sigma blocks");
                 for (int victim = 0; victim < ranks; ++victim) {
-                    gw.cal_Sigmas_device(names);
-                    counted = 0;
-                    counting = rank == victim;
-                    gw.download_Sigmas();
-                    counting = false;
-                    const std::size_t dl_allocs = counted;
-                    require_all(rank != victim || dl_allocs > 0, "Sigma download performed no host allocations");
-                    counted = 0;
-                    counting = rank == victim;
-                    gw.cal_Sigmas(names);
-                    counting = false;
-                    const std::size_t last = counted;
-                    const std::size_t target = last > dl_allocs / 2 ? last - dl_allocs / 2 : last;
                     failed = false;
-                    if (rank == victim) fail_at = target;
+                    if (rank == victim) {
+                        arm_bytes = expected.size() * sizeof(double);
+                        arm_fail_bytes = sigma_tile_bytes;
+                    }
                     bool caught = false;
                     try { gw.cal_Sigmas(names); }
                     catch (const std::exception&) { caught = true; }
-                    fail_at = 0;
+                    arm_bytes = 0;
+                    arm_fail_bytes = 0;
+                    fail_bytes = 0;
                     require_all(caught && failed == (rank == victim) && gw.Sigmas.empty(),
                                 "A Sigma download failure did not reach every rank or left a Sigma");
                     gw.cal_Sigmas(names);
@@ -710,13 +708,6 @@ int main(int argc, char** argv) {
                 // P1-6 & P1-2: GPU accumulating cal_loop3 tail download/commit failure + alias protection.
                 // Trigger arm_bytes on output_arena->download()'s host buffer allocation, then fail
                 // on the largest local tile allocation inside commit_host_output (strictly after GPU sync).
-                auto max_tile_bytes = [](const Input& m) {
-                    std::size_t best = 0;
-                    for (const auto& [a, row] : m)
-                        for (const auto& [br, tile] : row)
-                            best = std::max(best, tile.shape.get_shape_all() * sizeof(double));
-                    return best;
-                };
                 const std::map<Link, std::string> empty_names{};
                 const PeriodicLoop3<double>::RoleNames empty_role_names{};
                 const std::size_t acc_tile_bytes = max_tile_bytes(base);
