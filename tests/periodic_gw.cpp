@@ -104,10 +104,23 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
     PeriodicGW<T> gw(sizes,aux,panel);
     gw.use_gpu(gpu);
     gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+    const bool model=!std::is_same_v<T,double> && period==Cell{2,3,1};
+    if (model) {
+        bool rejected=false;
+        try { gw.set_cost_model({rank ? 2. : (ranks>1 ? 1. : -1.),1.,1.,1.}); }
+        catch (const std::invalid_argument&) { rejected=true; }
+        if (!rejected) throw std::runtime_error("Bad GW weights accepted");
+        gw.set_cost_model({1.e-12,1.e-10,1.e-11,2.e-11});
+    }
     gw.set_Cs(field(0),.15,"c"); gw.set_Ws(field(1),.15,"w"); gw.set_Gs(field(2),.15,"g");
     const bool check_choices=expected[0]>=0;
     if (check_choices) recording.emplace();
     gw.cal_Sigmas({"c","w","g"});
+    const char* layout=std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT");
+    const bool forced_layout=gw.uses_compact_gpu() && layout && std::string_view(layout)!="auto";
+    if (model && !forced_layout && (!gw.placement_cost() || gw.placement_cost()->critical_seconds<=0 ||
+        gw.placement_cost()->ranks.size()!=std::size_t(ranks)))
+        throw std::runtime_error("Missing periodic GW cost");
     if (check_choices) {
         const auto observed=*recording;
         recording.reset();
@@ -818,41 +831,70 @@ void reduced_close22_schedule() {
 }
 #endif
 
+void check_gw_cost() {
+    using namespace periodic_detail;
+    const Basis one{{0,1}};
+    const Directory here{{Key{},0}},there{{Key{},1}};
+    // One scalar per field, all three intermediates on rank 0, inputs
+    // and output on rank 1. Each input crosses only once, despite reuse.
+    for (bool pair:{false,true}) {
+        const auto cost=gw_cost<double>(Placement::ByBytes,2,{1,0,0,0},one,one,{1,1,1},pair,
+                                        there,there,there,here,here,here,there);
+        const int signs=pair ? 2 : 1;
+        const auto& a=cost.ranks[0];
+        const auto& b=cost.ranks[1];
+        if (a.flops!=2*(3*signs+1) || b.flops!=14*signs || cost.critical_seconds!=b.flops ||
+            a.sent!=24*signs || b.sent!=8*(2+signs) || a.received!=b.sent || b.received!=a.sent ||
+            a.local!=a.sent || b.remote!=a.sent || cost.peak_intermediate_bytes!=a.sent)
+            throw std::runtime_error("Incorrect GW graph cost");
+    }
+}
+
 // Reflection exchanges the two cells r and -r and flips the odd AO.
 // An on-site diagonal C gives sigma(r) = 4 W(r) G(r) for all four attachments.
+template<class T>
 void gw_stars(int rank,int ranks,bool gpu) {
+    using Native=typename PeriodicGW<T>::Native;
+    constexpr bool spin=!std::is_same_v<T,double>;
     constexpr int n=64;
-    PeriodicGW<> gw({{0,2}},{{0,1}},256);
+    PeriodicGW<T> gw({{0,2}},{{0,1}},256);
     gw.use_gpu(gpu);
     gw.set_parallel(MPI_COMM_WORLD,{{0,{0,0,0}}},lattice,{n,1,1});
     Native c,w,g,minus;
     if (!rank) {
-        RI::Tensor<double> t({1,2,2});
+        RI::Tensor<T> t({1,2,2});
         t.ptr()[0]=t.ptr()[3]=1;
         t.ptr()[1]=t.ptr()[2]=0;
         c[0][{0,{0,0,0}}]=t;
     }
-    PeriodicGW<>::XStars stars;
-    const int aux=stars.add_axis(1,[](int,int){return 1.;});
+    typename PeriodicGW<T>::XStars stars;
+    const int aux=stars.add_axis(1,[](int,int){if constexpr (spin) return T(0,1); else return 1.;});
     const int ao=stars.add_axis(2,[](int i,int j){return i!=j ? 0. : (i ? -1. : 1.);});
     periodic_detail::OutputSectors::Map all;
-    auto value=[](int r,int i) { return i==0 ? 1. : i==3 ? 2. : r==-n/2 ? 0. : (i==1 ? r : -r); };
+    auto value=[](int r,int i) {
+        T z=i==0 ? 1. : i==3 ? 2. : r==-n/2 ? 0. : (i==1 ? r : -r);
+        if constexpr (spin) {
+            z*=T(1,2);
+            if (r>0) z=T(0,1)*std::conj(z);
+        }
+        return z;
+    };
     for (int r=-n/2;r<n/2;++r) {
         all[{0,0}].insert({r,0,0});
-        if (r>0) stars.add_image({0,0,r,0,0},{0,0,-r,0,0},aux,ao,ao);
+        if (r>0) stars.add_image({0,0,r,0,0},{0,0,-r,0,0},aux,ao,ao,spin);
         if ((r+n/2)%ranks!=rank) continue;
-        RI::Tensor<double> a({1,1}),b({2,2}),d({2,2});
+        RI::Tensor<T> a({1,1}),b({2,2}),d({2,2});
         a.ptr()[0]=1;
         for (int i=0;i<4;++i) {
             b.ptr()[i]=value(r,i);
-            d.ptr()[i]=-2*b.ptr()[i];
+            d.ptr()[i]=-2.*b.ptr()[i];
         }
         w[0][{0,{r,0,0}}]=a; g[0][{0,{r,0,0}}]=b; minus[0][{0,{r,0,0}}]=d;
     }
     gw.set_Cs(c,0); gw.set_Ws(w,0); gw.set_Gs(g,0); gw.set_Gs(minus,0,"minus");
     gw.set_symmetry(true,all);
     gw.set_x_stars(std::move(stars));
-    auto check=[&](const Native& out,double scale) {
+    auto check=[&](const Native& out,double scale,int expected=-1) {
         int count=0;
         for (const auto& [a,row]:out) for (const auto& [br,t]:row) {
             ++count;
@@ -860,7 +902,7 @@ void gw_stars(int rank,int ranks,bool gpu) {
                 if (t.ptr()[i]!=scale*value(br.second[0],i)) MPI_Abort(MPI_COMM_WORLD,7);
         }
         MPI_Allreduce(MPI_IN_PLACE,&count,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
-        if (count!=n) MPI_Abort(MPI_COMM_WORLD,7);
+        if (count!=(expected<0?n:expected)) MPI_Abort(MPI_COMM_WORLD,7);
     };
     gw.cal_Sigmas();
     check(gw.Sigmas,4);
@@ -880,7 +922,7 @@ void gw_stars(int rank,int ranks,bool gpu) {
                 for (auto& [a,row]:field) for (auto& [br,t]:row) {
                     const int r=br.second[0];
                     if (r==(sign ? -3 : 5) || (r>=10 && r<10+common)) {
-                        RI::Tensor<double> tiny({2,2});
+                        RI::Tensor<T> tiny({2,2});
                         tiny.ptr()[0]=0.0125;
                         t=std::move(tiny);
                     }
@@ -903,7 +945,7 @@ void gw_stars(int rank,int ranks,bool gpu) {
             }
         }
         Native little;
-        if (!rank) little[0][{0,{0,0,0}}]=RI::Tensor<double>({2,2});
+        if (!rank) little[0][{0,{0,0,0}}]=RI::Tensor<T>({2,2});
         if (!rank) little.at(0).begin()->second.ptr()[0]=1.;
         gw.set_Gs_pair(g,little,0,{"p","m"});
         if (gw.try_cal_Sigmas_pair("","",{"p","m"},pair)) MPI_Abort(MPI_COMM_WORLD,9);
@@ -913,6 +955,23 @@ void gw_stars(int rank,int ranks,bool gpu) {
     gw.cal_Sigmas();
     check(gw.Sigmas,4);
     if (gw.restored_x_blocks()) MPI_Abort(MPI_COMM_WORLD,7);
+    if (!gpu) {
+        // Same directory, new values. Then drop one W and rebuild the plan.
+        gw.set_cost_model({1.,1.,0.,0.});
+        gw.cal_Sigmas();
+        check(gw.Sigmas,4);
+        const double full=gw.placement_cost().value().critical_seconds;
+        gw.cal_Sigmas({"","","minus"});
+        check(gw.Sigmas,-8);
+        if (w.count(0)) w.at(0).erase({0,{0,0,0}});
+        gw.set_Ws(w,0,"short");
+        gw.cal_Sigmas({"","short",""});
+        check(gw.Sigmas,4,n-1);
+        if (ranks==1 && !(gw.placement_cost().value().critical_seconds<full))
+            MPI_Abort(MPI_COMM_WORLD,7);
+        gw.set_cost_model({1.,0.,0.,0.});
+        if (gw.placement_cost()) MPI_Abort(MPI_COMM_WORLD,7);
+    }
 }
 
 // On one rank, 1025^2 terms exceed the compact planner's 2^20 term cap.
@@ -994,12 +1053,13 @@ int main(int argc,char** argv) {
         reduced_close22_schedule();
 #endif
         check_screening_order(rank,ranks);
-        if (!rank) { row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }
+        if (!rank) { check_gw_cost(); row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
         verify<double>(rank,ranks,{1,1,1},gpu,7,{-1,-1},true);
         verify<std::complex<double>>(rank,ranks,{1,1,1},gpu,7,{-1,-1},true);
-        gw_stars(rank,ranks,gpu);
+        gw_stars<double>(rank,ranks,gpu);
+        gw_stars<std::complex<double>>(rank,ranks,gpu);
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
         if (!gpu) {
             verify<double>(rank,ranks,{2,1,1},gpu); verify<std::complex<double>>(rank,ranks,{2,1,1},gpu);

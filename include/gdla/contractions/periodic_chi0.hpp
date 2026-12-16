@@ -250,9 +250,8 @@ public:
     // Collective. Caller guarantees that screened C and G transform
     // covariantly on the supplied real-space stars, for both signs.
     void set_x_stars(XStars stars) {
-        static_assert(std::is_same_v<T,double>,"X rotations require real double");
         if (!comm_) throw std::logic_error("Set up periodic parallelism before X stars");
-        stars.validate(comm_->value,period_,ao_,aux_);
+        stars.validate(comm_->value,period_,ao_,aux_,std::is_same_v<T,std::complex<double>>);
         stars_=std::move(stars);
     }
     void set_Cs(const Native& input,double threshold,const std::string& name="") {
@@ -591,17 +590,16 @@ public:
             // Allgatherv counts.
             const std::size_t round_words=std::min<std::size_t>(x_round_words_,INT_MAX);
             const auto* stars=stars_.empty()?nullptr:&stars_;
-            for (bool swapped:{false,true}) {
-                const auto& outer=swapped?neg:pos;
-                const auto& inner=swapped?pos:neg;
-                const auto* demand=sectors_.active()?&required_x[swapped && !same_support]:nullptr;
+            for (int group=0;group<(same_support ? 1 : 2);++group) {
+                const ChiSignGroup<T> signs{group ? pos : neg,group ? neg : pos,same_support};
+                const auto* demand=sectors_.active()?&required_x[group]:nullptr;
                 if (gpu) {
                     verdict.run([&] {
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
                         if (!device_closures) return;
                         if (!producers.empty() && !share)
                             throw std::logic_error("Periodic chi0 holds part of C without shared X");
-                        if (!device_closures->add_resident_sign(cs,left,right,ao_,period_,inner,outer,stream_y,x_comm,
+                        if (!device_closures->add_resident_group(cs,left,right,ao_,period_,signs,stream_y,x_comm,
                                                                 device_x_words_,demand,stars,route.restored_x,
                                                                 producers.empty() ? nullptr : &producers))
                             throw std::runtime_error("Periodic chi0 GPU intermediates exceed device budget");
@@ -616,8 +614,7 @@ public:
                 // of a round are split over the ranks and gathered in place; every
                 // output owner then closes the round before the buffer is reused.
                 ChiXRounds<T> rounds;
-                Tiles y;
-                ChiCharge y_charge;
+                ChiHalfY<T> half_y;
                 std::vector<RI::Tensor<T>*> outs;
                 std::vector<const T*> direct_g,crossed_y;
                 std::vector<char> have;
@@ -627,7 +624,7 @@ public:
                     crossed_y.assign(keys.size(),nullptr);
                     have.assign(keys.size(),0);
                     std::vector<std::size_t> ends;
-                    auto panels=chi_x_panels(cs,inner,left,ao_,period_,round_words,ends,demand);
+                    auto panels=chi_x_panels(cs,signs.first_inner,left,ao_,period_,round_words,ends,demand);
                     // Restricted producers presume shared X; the planning above ensures it.
                     if (!producers.empty() && !share)
                         throw std::logic_error("Periodic chi0 holds part of C without shared X");
@@ -635,55 +632,63 @@ public:
                                 producers.empty() ? nullptr : &producers);
                     {
                         ChiTimer timer(ChiPhase::YBuild);
-                        y=chi_half_y(chi_half_panels(cs,outer,right,ao_,period_,true,stream_y?&crossed:nullptr),
-                                     outer,period_,y_charge);
-                    }
-                    ledger.mark("y_built");
-                    out_charge.set(ChiBuffer::Output,output_bytes(local));
-                    for (std::size_t i=0;i<keys.size();++i) {
-                        const auto& k=keys[i];
-                        auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
-                        outs[i]=&it->second;
-                        have[i]=fresh?0:1;
-                        const auto g=outer.find(k);
-                        direct_g[i]=g==outer.end()?nullptr:g->second.ptr();
-                        const auto m=y.find(reversed_key(k,period_));
-                        crossed_y[i]=m==y.end()?nullptr:m->second.ptr();
+                        half_y.plan(chi_half_panels(cs,signs.first_outer,right,ao_,period_,true,
+                                                    stream_y?&crossed:nullptr));
                     }
                 });
-                if (share) verdict.agree();
-                for (std::size_t r=0;r<rounds.rounds();++r) {
+                for (int sign=0;sign<signs.size();++sign) {
+                    const bool swapped=group || sign;
+                    const auto& outer=signs.outer(sign);
+                    const auto& inner=signs.inner(sign);
                     verdict.run([&] {
-                        ChiTimer timer(ChiPhase::XProduce);
-                        rounds.produce(r,inner,period_,share?rank_:0,share?ranks_:1);
-                    });
-                    if (share) {
-                        verdict.agree();
-                        ChiTimer timer(ChiPhase::XExchange);
-                        require(x_comm,rounds.exchange(x_comm),"Periodic chi0 X exchange failed");
-                    }
-                    if (!r) ledger.mark(swapped ? "x_round0_neg" : "x_round0_pos");
-                    verdict.run([&] {
-                        ChiTimer timer(ChiPhase::Close);
-                        route.restored_x+=rounds.restore();
-                        ChiWorkerErrors errors;
-                        auto find=[&](const Key& k) { return rounds.find(k); };
-                        #pragma omp parallel for schedule(dynamic) if(keys.size()>1)
+                        const auto& y=half_y.compute(outer,period_);
+                        ledger.mark("y_built");
+                        out_charge.set(ChiBuffer::Output,output_bytes(local));
                         for (std::size_t i=0;i<keys.size();++i) {
-                            errors.run([&] {
-                                const auto& k=keys[i];
-                                have[i]=chi_close(k,cs.at(k[0]),cs.at(k[1]),period_,find,direct_g[i],crossed_y[i],
-                                                  outs[i]->ptr(),have[i]!=0,scratch[thread_index()])?1:0;
-                            });
+                            const auto& k=keys[i];
+                            auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
+                            outs[i]=&it->second;
+                            have[i]=fresh?0:1;
+                            const auto g=outer.find(k);
+                            direct_g[i]=g==outer.end()?nullptr:g->second.ptr();
+                            const auto m=y.find(reversed_key(k,period_));
+                            crossed_y[i]=m==y.end()?nullptr:m->second.ptr();
                         }
-                        errors.rethrow();
+                    });
+                    if (share) verdict.agree();
+                    for (std::size_t r=0;r<rounds.rounds();++r) {
+                        verdict.run([&] {
+                            ChiTimer timer(ChiPhase::XProduce);
+                            rounds.produce(r,inner,period_,share?rank_:0,share?ranks_:1);
+                        });
+                        if (share) {
+                            verdict.agree();
+                            ChiTimer timer(ChiPhase::XExchange);
+                            require(x_comm,rounds.exchange(x_comm),"Periodic chi0 X exchange failed");
+                        }
+                        if (!r) ledger.mark(swapped ? "x_round0_neg" : "x_round0_pos");
+                        verdict.run([&] {
+                            ChiTimer timer(ChiPhase::Close);
+                            route.restored_x+=rounds.restore();
+                            ChiWorkerErrors errors;
+                            auto find=[&](const Key& k) { return rounds.find(k); };
+                            #pragma omp parallel for schedule(dynamic) if(keys.size()>1)
+                            for (std::size_t i=0;i<keys.size();++i) {
+                                errors.run([&] {
+                                    const auto& k=keys[i];
+                                    have[i]=chi_close(k,cs.at(k[0]),cs.at(k[1]),period_,find,direct_g[i],crossed_y[i],
+                                                      outs[i]->ptr(),have[i]!=0,scratch[thread_index()])?1:0;
+                                });
+                            }
+                            errors.rethrow();
+                        });
+                    }
+                    verdict.run([&] {
+                        for (std::size_t i=0;i<keys.size();++i)
+                            if (!have[i]) sums.erase(keys[i]);
+                        ledger.mark(swapped ? "closed_neg" : "closed_pos");
                     });
                 }
-                verdict.run([&] {
-                    for (std::size_t i=0;i<keys.size();++i)
-                        if (!have[i]) sums.erase(keys[i]);
-                    ledger.mark(swapped ? "closed_neg" : "closed_pos");
-                });
             }
             verdict.run([&] {
 #if DDLA_HAS_GPU

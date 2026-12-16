@@ -145,16 +145,38 @@ process RSS or all device memory, and leaves out the stored inputs and the
 previous result. Use the node monitor or `/proc` for RSS. The report adds collective calls, so
 leave it unset for timing runs.
 
+### Paired time signs
+
+CPU and device planners share X column generation, panel sizes and
+the window boundary rule. A CPU window groups translations and a
+resident window groups partners within an atom. A group that cannot
+fit by itself is split at task boundaries. The device arena remains a
+hard limit. If both screened G directories agree on keys and owners,
+the two signs reuse the X and Y plans and storage within one call.
+Device closures start with the right C panel retained from the previous
+batch or sign when available. This avoids a transpose without another
+device buffer. Each sign still packs its own G values and overwrites the
+half products.
+Unequal directories use separate plans.
+
 ### Crystal stars for X
 
-After `set_parallel`, the real FP64 periodic solver accepts a collective
+After `set_parallel`, the real or complex FP64 periodic solver accepts a collective
 `set_x_stars(std::move(stars))` call. The default is an empty plan.
-Construct `PeriodicPolarizability<double>::XStars` on every rank. Each
-`add_axis(n, element)` returns an axis ID for a real square matrix with
+Construct `PeriodicPolarizability<T>::XStars` on every rank. Each
+`add_axis(n, element)` returns an axis ID for a square matrix with
 destination rows and source columns. The callable `element(i,j)` supplies
 a matrix entry. Pass these IDs to
 `add_image(target, source, aux_A, ao_K, ao_A)` in the storage order of
 `X(A,K,V)`. Keys are `{A,K,Vx,Vy,Vz}` with centered periodic translations.
+
+With `T = std::complex<double>` the matrices can include complex spinor
+phases. The optional sixth argument of `add_image` defaults to false.
+Set it to true for an antiunitary operation. This conjugates the source
+once before applying the three matrices. Supply the matrices in the
+basis and gauge of the stored X, including any dual representations.
+The library does not derive spin rotations from atomic positions.
+The real solver rejects nonzero imaginary coefficients collectively.
 
 Only map images with the same ordered atom pair. Sources must be direct
 and the same plan must be built on every rank. For each sign the solver
@@ -213,9 +235,9 @@ Use `GW::use_atom_pairs(ao, aux)` for real multi-cell GW. The Γ dense-block
 layout rejects a non-unit period. Use `PeriodicGW<T>` directly for complex
 FP64, explicit panel sizes or device output.
 
-For real periodic GW with active crystal sectors, call
+For real or complex periodic GW with active crystal sectors, call
 `set_x_stars(std::move(stars))` after `set_symmetry(true, sectors)` on every
-rank. `PeriodicGW<double>::XStars` uses [the χ₀ axis convention](#crystal-stars-for-x)
+rank. `PeriodicGW<T>::XStars` uses [the χ₀ axis convention](#crystal-stars-for-x)
 for both C-G half-products. The GW solver handles the internal permutation
 of the AO axes. Supply only operations respected by C and **both** signed G
 fields after screening. Resetting symmetry or parallelism clears the plan.
@@ -226,6 +248,31 @@ representative in the same resident slice. All other products use the
 direct contraction. `restored_x_blocks()` counts the local reconstructions
 of the last contraction, including repeated builds of the same intermediate
 and both signs of a paired call.
+
+#### Calibrated GW placement
+
+Call `gw.set_cost_model({flop, transfer_byte, local_byte, remote_byte})`
+collectively after `set_parallel` to compare byte-balanced, atom-grid
+and row placements. Supply finite nonnegative seconds per unit for the
+current machine, identical on every rank, with at least one positive weight.
+The default skips this additional graph traversal. Explicit compact
+layouts and output sectors retain their ownership. Repeating
+`set_parallel` clears the weights.
+
+`gw.placement_cost()` exposes the selected estimate when available.
+Each rank contributes logical GEMM FLOPs, bytes sent and received once
+per distinct peer and field tile, and the bytes of owned and imported
+X and H. The planner minimizes the largest weighted rank time without
+increasing the largest combined intermediate footprint relative to the
+original placement. Ties keep the first layout. CPU solvers retain the
+last placement (default or calibrated) while the C, W and G directories including
+owners match. Numerical values are read from the current inputs.
+Changing weights, symmetry or parallel setup clears this cache.
+Pair-capable solvers
+model two signs with a shared CᵀW even on single calls so output owners
+remain consistent. A complex multiply-add counts as eight real operations.
+Actual slicing, overlapping transfers, W-X reuse and padding can change
+timings and peak memory. Check unprofiled runs before adopting weights.
 
 - **CPU** starts at 32 terms per rank per panel. A panel with fewer output
   blocks than OpenMP threads runs the outer loop serially and can rely on
@@ -504,9 +551,10 @@ and owners. The paired path shares two products.
   least one indivisible tile. The two signs have separate partial sums.
   Up to eight panels share a stream. Each panel has its own pinned
   arguments for the WC product, both contractions and the final reduction.
-  Stream order protects the shared transpose tile and matrix buffers.
-  The host waits before growing a buffer, reusing an argument list or
-  leaving the slice, including a slice with only transposes.
+  Panels for one W reuse its transposed tile. The host waits before
+  overwriting that tile for a different W, growing a buffer, reusing
+  an argument list or leaving the slice, including a slice with only
+  transposes.
 * Large Close22 terms can nearly cancel Close21. At C upload, ranks
   exchange one maximum absolute entry per screened C block. For each
   central atom, blocks exceeding 16 times the upper median of these

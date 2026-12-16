@@ -27,9 +27,9 @@ inline Directory split_gw_images(const ChiXStars& stars,Directory& direct) {
     return images;
 }
 
-template<class Local>
+template<class T,class Local>
 void restore_gw_images(const ChiXStars& stars,const Directory& images,int rank,Local& local) {
-    struct Task { ChiXJob job; const double* src; double* dst; };
+    struct Task { ChiXJob job; const T* src; T* dst; };
     std::vector<Task> tasks;
     for (const auto& [k,owner]:images) {
         if (owner!=rank) continue;
@@ -40,11 +40,7 @@ void restore_gw_images(const ChiXStars& stars,const Directory& images,int rank,L
     #pragma omp parallel for schedule(dynamic) if(tasks.size()>1)
     for (std::size_t i=0;i<tasks.size();++i) {
         const auto& [t,src,dst]=tasks[i];
-        for (int u=0;u<t.dim[0];++u)
-            for (int p=0;p<t.dim[1];++p)
-                for (int j=0;j<t.dim[2];++j)
-                    dst[(u*t.dim[1]+p)*t.dim[2]+j]=
-                        chi_x_element(t,stars.rows().data(),stars.entries().data(),src,u,p,j);
+        stars.restore_tile(t,src,dst);
     }
 }
 

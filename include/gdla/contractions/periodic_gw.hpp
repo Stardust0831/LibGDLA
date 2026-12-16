@@ -17,6 +17,8 @@ public:
     using Native = periodic_detail::Native<T>;
     static constexpr bool supports_output_sectors = true;
     using XStars = periodic_detail::ChiXStars;
+    using CostWeights = periodic_detail::GwCostWeights;
+    using PlacementCost = periodic_detail::GwCost;
     Native Sigmas;
 
     // The panel limit counts terms per rank and batch on CPU and GPU.
@@ -70,27 +72,42 @@ public:
         MPI_Bcast(&root, 1, MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic GW setup across ranks");
         engine_.setup(comm, positions, period, compact, paired);
+        engine_.cache_gw_host_ = !engine_.using_gpu();
         compact_ = compact;
         paired_ = paired;
         Sigmas.clear();
         host_sigma_valid_ = false;
     }
 
+    // Collective after set_parallel. Use measured seconds per FLOP and
+    // per transferred, owned and imported byte on the selected backend.
+    void set_cost_model(CostWeights weights) {
+        const auto comm = engine_.comm_handle();
+        if (comm == MPI_COMM_NULL) throw std::logic_error("Set up periodic parallelism before GW costs");
+        const std::array<double,4> spec{weights.flop, weights.transfer_byte,
+                                        weights.local_byte, weights.remote_byte};
+        auto root = spec;
+        MPI_Bcast(root.data(), int(root.size()), MPI_DOUBLE, 0, comm);
+        periodic_detail::require(comm, root == spec &&
+            std::all_of(spec.begin(), spec.end(), [](double v) { return std::isfinite(v) && v >= 0; }) &&
+            std::any_of(spec.begin(), spec.end(), [](double v) { return v > 0; }),
+            "Invalid or inconsistent GW cost weights");
+        engine_.gw_weights_ = weights;
+        invalidate_plan();
+    }
+    const std::optional<PlacementCost>& placement_cost() const { return engine_.gw_cost_; }
+
     void set_symmetry(bool active, const periodic_detail::OutputSectors::Map& sectors) {
         engine_.sectors_.set(engine_.comm_handle(), engine_.period_, ao_, active, sectors);
         engine_.gw_stars_ = {};
-#if DDLA_HAS_GPU
-        engine_.clear_gpu_plan();
-        if (engine_.compact_gw_) engine_.compact_gw_->invalidate_plan();
-#endif
+        invalidate_plan();
     }
 
     // Collective. Supply the same (auxiliary, partner, local) axes as chi0.
     // Both signed Green functions and C must respect the supplied rotations.
     void set_x_stars(XStars stars) {
-        static_assert(std::is_same_v<T,double>, "GW X rotations require real double");
         if (!engine_.sectors_.active()) throw std::logic_error("Enable GW sectors before X stars");
-        stars.validate(engine_.comm_handle(),engine_.period_,ao_,aux_);
+        stars.validate(engine_.comm_handle(),engine_.period_,ao_,aux_,std::is_same_v<T,std::complex<double>>);
         engine_.gw_stars_ = std::move(stars);
     }
     std::size_t restored_x_blocks() const { return engine_.restored_x_; }
@@ -213,6 +230,14 @@ public:
     }
 
 private:
+    void invalidate_plan() {
+        engine_.gw_cost_.reset();
+        engine_.gw_host_plan_.reset();
+#if DDLA_HAS_GPU
+        engine_.clear_gpu_plan();
+        if (engine_.compact_gw_) engine_.compact_gw_->invalidate_plan();
+#endif
+    }
     static constexpr std::array<Pattern, 4> gw_patterns{
         Pattern::a0b0_a2b2,
         Pattern::a0b0_a2b1,

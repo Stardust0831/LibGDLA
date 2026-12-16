@@ -65,9 +65,9 @@ public:
 };
 
 template<class T>
-bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<int>& left,
-        const std::set<int>& right,const Basis& ao,Cell period,const ChiTiles<T>& inner,
-        const ChiTiles<T>& outer,bool stream_y,MPI_Comm shared_x,std::size_t arena_words,
+bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<int>& left,
+        const std::set<int>& right,const Basis& ao,Cell period,const ChiSignGroup<T>& signs,
+        bool stream_y,MPI_Comm shared_x,std::size_t arena_words,
         const std::set<Key>* required_x,const ChiXStars* stars,std::size_t& restored,
         const std::map<int,std::vector<int>>* producers) {
     static_assert(sizeof(T)==4 || sizeof(T)==8 || sizeof(T)==16,"Unsupported chi0 GPU scalar");
@@ -138,7 +138,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
             for (auto& [atom,owned]:by_site) {
                 std::set<Key> required;
                 for (const auto* out:owned) required.insert(crossed_key(*out->key));
-                batch.crossed.push_back({chi_half_panels(sites,outer,{atom},ao,period,true,&required),
+                batch.crossed.push_back({chi_half_panels(sites,signs.first_outer,{atom},ao,period,true,&required),
                                          {},std::move(owned)});
             }
         }
@@ -278,10 +278,10 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         }
     };
     auto plan_half=[&] {
-        auto panels=chi_half_panels(sites,inner,left,ao,period,false,required_x,true);
+        auto panels=chi_half_panels(sites,signs.first_inner,left,ao,period,false,required_x,true);
         // Without streamed Y every X batch leaves room for the whole Y.
         if (!stream_y) {
-            whole_y.panels=chi_half_panels(sites,outer,right,ao,period,true);
+            whole_y.panels=chi_half_panels(sites,signs.first_outer,right,ao,period,true);
             if (!whole_y.layout.append(whole_y.panels,budget)) return false;
             y_peak=whole_y.layout.words;
         }
@@ -299,7 +299,7 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         // some reduction slices partly empty.
         std::size_t panel=0,output=0;
         auto panel_words=[&](std::size_t i) {
-            return std::size_t(panels[i].site->aux)*panels[i].site->ao*panels[i].width;
+            return chi_panel_words(panels[i]);
         };
         if (producers && !plan_held(panels,panel_words,x_budget)) return false;
         if (!producers) for (int atom:left) {
@@ -308,20 +308,8 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
             const std::size_t begin=panel;
             while (panel<panels.size() && panels[panel].columns.front().key[0]==atom) ++panel;
             for (std::size_t lo=begin;lo<panel || lo==begin;) {
-                std::size_t hi=lo,words=0;
-                while (hi<panel) {
-                    const int partner=panels[hi].columns.front().key[1];
-                    std::size_t end=hi,block=0;
-                    while (end<panel && panels[end].columns.front().key[1]==partner) block+=panel_words(end++);
-                    if (fits_words(x_budget,words,block)) {
-                        words+=block;
-                        hi=end;
-                        continue;
-                    }
-                    if (hi>lo) break;
-                    while (hi<end && (hi==lo || fits_words(x_budget,words,panel_words(hi)))) words+=panel_words(hi++);
-                    break;
-                }
+                const auto hi=chi_x_window_end(lo,panel,x_budget,
+                    [&](auto i) { return panels[i].columns.front().key[1]; },panel_words);
                 auto& batch=batches.emplace_back();
                 auto& segment=batch.segments.emplace_back();
                 segment.first=first;
@@ -462,7 +450,9 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
         shared_x_transport_="gpu-aware-mpi";
     };
     const auto missing=std::numeric_limits<std::size_t>::max();
-    auto upload_direct=[&] {
+    auto upload_direct=[&](const ChiTiles<T>& outer) {
+        host_g.clear();
+        g_offsets.clear();
         // G for the direct closures is small and reused by every reduction slice.
         for (const auto& out:outputs_) {
             const auto g=outer.find(*out.key);
@@ -481,24 +471,22 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
     ddla::vector<ChiXJob> jobs(queue_);
     ddla::vector<ChiXRow> rows(queue_);
     ddla::vector<ChiXEntry> entries(queue_);
-    auto close_batch=[&](const XBatch& batch) {
-        if constexpr (std::is_same_v<T,double>) {
-            if (!batch.rotations.empty()) {
-                auto upload=[&](const auto& host,auto& device) {
-                    device.resize(host.size());
-                    pending_=true;
-                    gpu::upload(host.size(),host.data(),device.data(),queue_);
-                };
-                if (!rows.size()) {
-                    upload(stars->rows(),rows);
-                    upload(stars->entries(),entries);
-                }
-                upload(batch.rotations,jobs);
-                restore_chi_x(ddla::ddlaGetStream(queue_),x.data(),jobs.data(),batch.rotations.size(),
-                              rows.data(),entries.data());
-                sync();
-                restored+=batch.rotations.size();
+    auto close_batch=[&](const XBatch& batch,const ChiTiles<T>& outer) {
+        if (!batch.rotations.empty()) {
+            auto upload=[&](const auto& host,auto& device) {
+                device.resize(host.size());
+                pending_=true;
+                gpu::upload(host.size(),host.data(),device.data(),queue_);
+            };
+            if (!rows.size()) {
+                upload(stars->rows(),rows);
+                upload(stars->entries(),entries);
             }
+            upload(batch.rotations,jobs);
+            restore_chi_x(ddla::ddlaGetStream(queue_),x.data(),jobs.data(),batch.rotations.size(),
+                          rows.data(),entries.data(),!std::is_same_v<T,double>);
+            sync();
+            restored+=batch.rotations.size();
         }
         // One pair has fixed dimensions. Close disjoint R outputs together and
         // process the reduction slices in order so beta=1 updates never race.
@@ -515,9 +503,14 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                 runs.push_back({first,last,&segment});
                 first=last;
             }
-        // std::sort allocates nothing (a failed temporary buffer would not throw).
+        // Start with the right panel left by the previous sign or batch.
+        // Runs write disjoint outputs. Keep every output's slice order.
+        auto order=[&](const PairRun& run) {
+            const auto& out=outputs_[run.first];
+            return std::make_tuple(!blas_.has_right(out.b->left.data()),(*out.key)[1],run.first);
+        };
         std::sort(runs.begin(),runs.end(),[&](const PairRun& x,const PairRun& y) {
-            return std::make_pair((*outputs_[x.first].key)[1],x.first)<std::make_pair((*outputs_[y.first].key)[1],y.first);
+            return order(x)<order(y);
         });
         for (const auto& run:runs) {
             const std::size_t first=run.first,last=run.last;
@@ -644,9 +637,9 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
             close_crossed(whole_y.layout,owned);
         }
     };
-    try {
+    auto execute_sign=[&](const ChiTiles<T>& inner,const ChiTiles<T>& outer) {
         if (share_x) {
-            exchange.run(upload_direct);
+            exchange.run([&] { upload_direct(outer); });
             for (const auto& batch:batches) {
                 if (batch.layout.words==0) continue;
                 // Synchronize producers before MPI reads X. Agree on a failure
@@ -665,11 +658,14 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                     // like one in the closures.
                     if (ccl && ChiMemoryLedger::instance().recording()) exchange.run([&] { sync(); });
                 }
-                exchange.run([&] { close_batch(batch); });
+                exchange.run([&] { close_batch(batch,outer); });
             }
+            // Finish before reusing host staging buffers. Agree on any
+            // asynchronous error before starting the next sign's exchange.
+            exchange.run([&] { if (pending_) sync(); });
             exchange.agree();
         } else {
-            upload_direct();
+            upload_direct(outer);
             if (!stream_y) {
                 ChiTimer timer(ChiPhase::YBuild);
                 build_half(y,whole_y.layout,whole_y.panels,outer,true);
@@ -680,10 +676,13 @@ bool ChiDeviceClosures<T>::add_resident_sign(const Sites& sites,const std::set<i
                     ChiTimer timer(ChiPhase::XProduce);
                     build_half(x,batch.layout,batch.panels,inner,false);
                 }
-                close_batch(batch);
+                close_batch(batch,outer);
             }
+            if (pending_) sync();
         }
-        if (pending_) sync();
+    };
+    try {
+        for (int i=0;i<signs.size();++i) execute_sign(signs.inner(i),signs.outer(i));
     } catch (...) {
         // Both the host inputs and temporary device views are local here.
         if (pending_) (void)ddla::ddlaSynchronize(queue_);

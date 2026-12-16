@@ -3,6 +3,7 @@
 #pragma once
 #include "detail/periodic_loop3_core.hpp"
 #include "detail/periodic_gw_stars.hpp"
+#include "detail/periodic_gw_cost.hpp"
 #include <ddla/ddla_config.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -239,6 +240,11 @@ private:
         period_ = period;
         sectors_ = {};
         gw_stars_ = {};
+        cache_gw_host_ = false;
+        gw_model_pair_ = paired;
+        gw_host_plan_.reset();
+        gw_weights_.reset();
+        gw_cost_.reset();
         restored_x_ = 0;
         panel_terms_ = panel_terms;
         last_out_row_ = nullptr;
@@ -881,6 +887,8 @@ private:
         }
 
         if (patterns.empty()) {
+            gw_host_plan_.reset();
+            gw_cost_.reset();
 #if DDLA_HAS_GPU
             if (device_) {
                 device_result_.clear();
@@ -968,6 +976,13 @@ private:
         auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::ByBytes;
         // Plan deduplicated intermediates and reachable outputs.
         verdict.run([&] {
+            const auto& first = patterns.front();
+            const bool reuse = gw_host_plan_ &&
+                gw_host_plan_->matches(first.a->store.owner, first.w->store.owner, first.g->store.owner);
+            if (!reuse) {
+                gw_cost_.reset();
+                gw_host_plan_.reset();
+            }
             using LeftKey = std::tuple<const Input*, int, const Input*>;
             using RightKey = std::tuple<const Input*, int, const Input*>;
             using PairKey = std::tuple<const Input*, int, const Input*, const Input*, int>;
@@ -992,8 +1007,9 @@ private:
                     spec.shape_fn = [&b0, &b1, &b2](const Key& k) -> RI::Shape_Vector {
                         return {b0.at(k[0]), b1.at(k[0]), b2.at(k[1])};
                     };
-                    visit_cg_support(a->store.owner, g->store.owner, period_, false,
-                                     [&](const Key& k) { spec.dir.try_emplace(k, -1); });
+                    if (!reuse)
+                        visit_cg_support(a->store.owner, g->store.owner, period_, false,
+                                         [&](const Key& k) { spec.dir.try_emplace(k, -1); });
                     interms.push_back(std::move(spec));
                 }
                 return it->second;
@@ -1015,8 +1031,9 @@ private:
                     spec.shape_fn = [&b0, &b1, &b2](const Key& k) -> RI::Shape_Vector {
                         return {b0.at(k[0]), b1.at(k[0]), b2.at(k[1])};
                     };
-                    visit_cg_support(b->store.owner, m->store.owner, period_, true,
-                                     [&](const Key& k) { spec.dir.try_emplace(k, -1); });
+                    if (!reuse)
+                        visit_cg_support(b->store.owner, m->store.owner, period_, true,
+                                         [&](const Key& k) { spec.dir.try_emplace(k, -1); });
                     interms.push_back(std::move(spec));
                 }
                 return it->second;
@@ -1038,8 +1055,9 @@ private:
                     spec.shape_fn = [&b0, &b1, &b2](const Key& k) -> RI::Shape_Vector {
                         return {b0.at(k[0]), b1.at(k[1]), b2.at(k[1])};
                     };
-                    visit_loop3(Stage::Pair11, a->store.owner, empty, w->store.owner, g->store.owner,
-                                empty, empty, period_, [&](const Term& t) { spec.dir.try_emplace(t.out, -1); });
+                    if (!reuse)
+                        visit_loop3(Stage::Pair11, a->store.owner, empty, w->store.owner, g->store.owner,
+                                    empty, empty, period_, [&](const Term& t) { spec.dir.try_emplace(t.out, -1); });
                     interms.push_back(std::move(spec));
                 }
                 return it->second;
@@ -1049,6 +1067,7 @@ private:
                 switch (p.cp.topology) {
                 case Topology::Close22:
                     p.left_id = get_left(p.a, p.cp.axis_a, p.g, 2);
+                    if (reuse) break;
                     visit_loop3(Stage::Close22, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.left_id].dir, empty, period_,
                                 [&](const Term& t) {
@@ -1065,6 +1084,7 @@ private:
                     break;
                 case Topology::Close21:
                     p.left_id = get_left(p.a, p.cp.axis_a, p.g, 1 - p.cp.axis_b);
+                    if (reuse) break;
                     visit_loop3(Stage::Close21, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.left_id].dir, empty, period_,
                                 [&](const Term& t) {
@@ -1078,6 +1098,7 @@ private:
                     break;
                 case Topology::Close12:
                     p.right_id = get_right(p.b, p.cp.axis_b, p.g, 1 - p.cp.axis_a);
+                    if (reuse) break;
                     visit_loop3(Stage::Close12, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.right_id].dir, empty, period_,
                                 [&](const Term& t) {
@@ -1091,6 +1112,7 @@ private:
                     break;
                 case Topology::Pair11:
                     p.pair_id = get_pair(p.a, p.cp.axis_a, p.w, p.g, p.cp.axis_b);
+                    if (reuse) break;
                     visit_loop3(Stage::Close11, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.pair_id].dir, empty, period_,
                                 [&](const Term& t) {
@@ -1112,6 +1134,12 @@ private:
                                 });
                     break;
                 }
+            }
+            if (reuse) {
+                out_owner = gw_host_plan_->out;
+                for (std::size_t i = 0; i < interms.size(); ++i)
+                    interms[i].dir = gw_host_plan_->intermediates.at(i);
+                return;
             }
             if (outputs.empty()) return;
             auto output_bytes = [&](const Key& k) {
@@ -1145,8 +1173,7 @@ private:
                                 });
                 }
             }
-            if (!out_owner.empty()) return;
-            if (!accumulate_into_result || existing_owner.empty()) {
+            if (out_owner.empty() && (!accumulate_into_result || existing_owner.empty())) {
                 // Place all irreducible keys first so screened spin channels agree on owners.
                 out_owner = place_periodic(sectors_.placement_keys(outputs), ranks_, policy, output_bytes);
                 if (out_owner.size() != outputs.size()) {
@@ -1155,7 +1182,7 @@ private:
                         else ++it;
                     }
                 }
-            } else {
+            } else if (out_owner.empty()) {
                 std::vector<Key> new_outputs;
                 new_outputs.reserve(outputs.size());
                 for (const Key& k : outputs) {
@@ -1168,9 +1195,30 @@ private:
                     out_owner.merge(placed);
                 }
             }
+            // Only the GW facade can install weights. Sector ownership
+            // and explicit compact layouts always take precedence.
+            if (gw_weights_ && !sectors_.active() && !accumulate_into_result
+#if DDLA_HAS_GPU
+                && gw_layout_ == GwLayout::Auto
+#endif
+            ) {
+                gw_cost_ = choose_gw_placement<T>(policy, ranks_, *gw_weights_, left_[1], left_[0],
+                    period_, gw_model_pair_, first.a->store.owner, first.w->store.owner,
+                    first.g->store.owner, interms, out_owner);
+                policy = gw_cost_->placement;
+            }
+            if (cache_gw_host_ && !sectors_.active() && !accumulate_into_result) {
+                auto plan = std::make_unique<GwHostPlan>();
+                plan->c = first.a->store.owner;
+                plan->w = first.w->store.owner;
+                plan->g = first.g->store.owner;
+                plan->out = out_owner;
+                for (const auto& spec : interms) plan->intermediates.push_back(spec.dir);
+                gw_host_plan_ = std::move(plan);
+            }
         });
         verdict.agree();
-        if (outputs.empty()) {
+        if (out_owner.empty()) {
 #if DDLA_HAS_GPU
             if (device_) {
                 device_result_.clear();
@@ -1491,17 +1539,15 @@ private:
                     });
                 }
             }
-            if constexpr (std::is_same_v<T, double>) {
-                if (!images.empty()) {
-                    verdict.run([&] {
-                        const auto before = st->local.size();
-                        restore_gw_images(gw_stars_, images, rank_, st->local);
-                        if (partner) restore_gw_images(gw_stars_, images, rank_, other_interms[id]);
-                        restored_x_ += (st->local.size() - before) * (partner ? 2 : 1);
-                        st->owner.merge(images);
-                    });
-                    verdict.agree();
-                }
+            if (!images.empty()) {
+                verdict.run([&] {
+                    const auto before = st->local.size();
+                    restore_gw_images<T>(gw_stars_, images, rank_, st->local);
+                    if (partner) restore_gw_images<T>(gw_stars_, images, rank_, other_interms[id]);
+                    restored_x_ += (st->local.size() - before) * (partner ? 2 : 1);
+                    st->owner.merge(images);
+                });
+                verdict.agree();
             }
             interm_stores[id] = std::move(st);
         };
@@ -2229,6 +2275,20 @@ private:
     Cell period_{};
     periodic_detail::OutputSectors sectors_;
     periodic_detail::ChiXStars gw_stars_;
+    // Only the four-attachment CPU GW facade installs this plan.
+    // Save ownership, never tensor addresses or data. Rebind the current
+    // inputs and shape functions on each use. Devices cache their own plan.
+    struct GwHostPlan {
+        Directory c, w, g, out;
+        std::vector<Directory> intermediates;
+        bool matches(const Directory& cs, const Directory& ws, const Directory& gs) const {
+            return c == cs && w == ws && g == gs;
+        }
+    };
+    std::unique_ptr<GwHostPlan> gw_host_plan_;
+    bool cache_gw_host_ = false, gw_model_pair_ = false;
+    std::optional<periodic_detail::GwCostWeights> gw_weights_;
+    std::optional<periodic_detail::GwCost> gw_cost_;
     std::size_t restored_x_ = 0;
     int rank_ = 0, ranks_ = 0;
     std::uint64_t next_input_id_ = 0;

@@ -104,6 +104,7 @@ public:
         }
         return it->second.data();
     }
+    bool has_right(const T* key) const { return device_->site_right_key==key; }
     // The right layout of one site, keyed by its host left panel. The second
     // member is true when the caller must fill it for another site.
     std::pair<T*,bool> right_slot(const T* key,std::size_t size) {
@@ -205,6 +206,33 @@ template<class T> struct ChiHalfPanel {
     std::vector<ChiNeighbor> columns;
 };
 
+template<class T>
+std::size_t chi_panel_words(const ChiHalfPanel<T>& panel) {
+    return std::size_t(panel.site->aux)*panel.site->ao*panel.width;
+}
+
+// Greedily pack whole groups. When even an empty window cannot hold the
+// first group, split only between its indivisible tasks. The arena or MPI
+// count check still applies to the resulting window.
+template<class Group,class Words>
+std::size_t chi_x_window_end(std::size_t lo,std::size_t last,std::size_t budget,
+                             Group group,Words words) {
+    std::size_t hi=lo,held=0;
+    while (hi<last) {
+        const auto id=group(hi);
+        auto end=hi;
+        std::size_t block=0;
+        do {
+            const auto n=words(end);
+            if (!fits_words(budget-held,block,n)) return hi==lo ? std::max(lo+1,end) : hi;
+            block+=n;
+        } while (++end<last && group(end)==id);
+        held+=block;
+        hi=end;
+    }
+    return hi;
+}
+
 // One agreed X window, before either MPI or device offsets are formed.
 // A panel costs 2*rows*width*K real FLOPs (a common factor for complex),
 // exchanges rows*width words. Keep the initial assignment
@@ -220,7 +248,7 @@ std::vector<int> chi_producers(const std::vector<ChiHalfPanel<T>>& panels,
         double work=0;
         std::size_t words=0;
         void add(const ChiHalfPanel<T>& p) {
-            const auto n=std::size_t(p.site->aux)*p.site->ao*p.width;
+            const auto n=chi_panel_words(p);
             work+=2.*n*p.site->width;
             words+=n;
         }
@@ -489,25 +517,46 @@ void chi_half_compute(const std::vector<ChiHalfPanel<T>>& panels,const std::vect
     errors.rethrow();
 }
 
-// Computes every panel of the crossed half Y into its own (aux, AO, partner AO) tile.
-template<class T>
-ChiTiles<T> chi_half_y(const std::vector<ChiHalfPanel<T>>& panels,const ChiTiles<T>& gs,Cell period,ChiCharge& charge) {
-    ChiTiles<T> result;
-    std::vector<std::vector<T*>> dsts(panels.size());
-    std::vector<std::size_t> tasks(panels.size());
-    for (std::size_t i=0;i<panels.size();++i) {
-        tasks[i]=i;
-        const auto& a=*panels[i].site;
-        for (const auto& col:panels[i].columns) {
-            const RI::Shape_Vector shape{std::size_t(a.aux),std::size_t(a.ao),std::size_t(col.width)};
-            dsts[i].push_back(result.try_emplace(col.key,shape).first->second.ptr());
+// Both signs can share a plan only if their screened directories,
+// including owners, agree. Values are always packed afresh for each sign.
+template<class T> struct ChiSignGroup {
+    const ChiTiles<T>& first_inner;
+    const ChiTiles<T>& first_outer;
+    bool paired;
+    int size() const { return paired ? 2 : 1; }
+    const ChiTiles<T>& inner(int i) const { return i ? first_outer : first_inner; }
+    const ChiTiles<T>& outer(int i) const { return i ? first_inner : first_outer; }
+};
+
+// Crossed Y has one destination per column, overwritten on every sign.
+template<class T> class ChiHalfY {
+    std::vector<ChiHalfPanel<T>> panels_;
+    std::vector<std::vector<T*>> dsts_;
+    std::vector<std::size_t> tasks_;
+    ChiTiles<T> tiles_;
+    ChiCharge charge_;
+public:
+    void plan(std::vector<ChiHalfPanel<T>> panels) {
+        panels_=std::move(panels);
+        dsts_.resize(panels_.size());
+        tasks_.resize(panels_.size());
+        for (std::size_t i=0;i<panels_.size();++i) {
+            tasks_[i]=i;
+            const auto& a=*panels_[i].site;
+            for (const auto& col:panels_[i].columns) {
+                const RI::Shape_Vector shape{std::size_t(a.aux),std::size_t(a.ao),std::size_t(col.width)};
+                dsts_[i].push_back(tiles_.try_emplace(col.key,shape).first->second.ptr());
+            }
         }
+        charge_.set(ChiBuffer::Y,tile_bytes(tiles_));
+        ChiMemoryLedger::instance().mark("y_allocated");
     }
-    charge.set(ChiBuffer::Y,tile_bytes(result));
-    ChiMemoryLedger::instance().mark("y_allocated");
-    chi_half_compute(panels,tasks,gs,period,true,[&](std::size_t i,std::size_t ci) { return dsts[i][ci]; });
-    return result;
-}
+    const ChiTiles<T>& compute(const ChiTiles<T>& gs,Cell period) {
+        ChiTimer timer(ChiPhase::YBuild);
+        chi_half_compute(panels_,tasks_,gs,period,true,[&](std::size_t i,std::size_t ci) { return dsts_[i][ci]; });
+        return tiles_;
+    }
+};
 
 // Words of T in the buffer budget named by the environment variable, given
 // in MiB (fractions allowed), or fallback_mib when it is unset. The whole
@@ -545,54 +594,45 @@ template<class T>
 std::vector<ChiHalfPanel<T>> chi_x_panels(const std::map<int,ChiSite<T>>& sites,const ChiTiles<T>& gs,
         const std::set<int>& active,const Basis& ao,Cell period,std::size_t budget,
         std::vector<std::size_t>& ends,const std::set<Key>* required=nullptr) {
-    // Cells in lexicographic order follow the flat index, because displacement
-    // wraps every coordinate into [-n/2, n-n/2).
-    std::map<Cell,std::map<int,std::vector<Key>>> by_cell;
-    visit_chi_columns(sites,gs,active,period,false,required,[&](int atom,const auto&,const auto& mine) {
-        for (const auto& k:mine) by_cell[cell(k)][atom].push_back(k);
-    });
-    auto tile_words=[&](const Key& k) {
-        const auto& a=sites.at(k[0]);
-        return std::size_t(a.aux)*std::size_t(a.ao)*ao.at(k[1]);
-    };
-    std::vector<ChiHalfPanel<T>> panels;
+    // Use the same ordered task stream as the resident planner. Most
+    // supports fit in one round and need no regrouping by translation.
     ends.clear();
-    std::map<int,std::vector<Key>> round;
+    auto panels=chi_half_panels(sites,gs,active,ao,period,false,required);
     std::size_t held=0;
-    auto fits=[&](std::size_t words) { return fits_words(budget,held,words); };
-    auto close=[&] {
-        for (auto& [atom,in]:round) {
-            std::sort(in.begin(),in.end());
-            append_chi_panels(sites.at(atom),in.begin(),in.end(),ao,panels);
-        }
-        if (ends.empty() ? !panels.empty() : ends.back()<panels.size()) ends.push_back(panels.size());
-        round.clear();
-        held=0;
-    };
-    for (const auto& [v,atoms]:by_cell) {
-        std::size_t words=0;
-        for (const auto& [atom,keys]:atoms) for (const auto& k:keys) words+=tile_words(k);
-        if (held && !fits(words)) close();
-        if (fits(words)) {
-            for (const auto& [atom,keys]:atoms) {
-                auto& in=round[atom];
-                in.insert(in.end(),keys.begin(),keys.end());
+    for (const auto& panel:panels) {
+        const auto n=chi_panel_words(panel);
+        if (!fits_words(budget,held,n)) {
+            std::vector<Key> tasks;
+            for (const auto& p:panels)
+                for (const auto& col:p.columns) tasks.push_back(col.key);
+            panels.clear();
+            // The flat cell index follows canonical lexicographic order.
+            std::sort(tasks.begin(),tasks.end(),[](const Key& x,const Key& y) {
+                if (cell(x)!=cell(y)) return cell(x)<cell(y);
+                return x[1]!=y[1] ? x[1]<y[1] : x[0]<y[0];
+            });
+            for (std::size_t lo=0;lo<tasks.size();) {
+                const auto hi=chi_x_window_end(lo,tasks.size(),budget,
+                    [&](auto i) { return cell(tasks[i]); },[&](auto i) {
+                        const auto& a=sites.at(tasks[i][0]);
+                        return std::size_t(a.aux)*a.ao*ao.at(tasks[i][1]);
+                    });
+                auto it=tasks.begin()+lo,last=tasks.begin()+hi;
+                std::sort(it,last);
+                while (it!=last) {
+                    const auto first=it;
+                    const int atom=(*it)[0];
+                    do { ++it; } while (it!=last && (*it)[0]==atom);
+                    append_chi_panels(sites.at(atom),first,it,ao,panels);
+                }
+                ends.push_back(panels.size());
+                lo=hi;
             }
-            held+=words;
-            continue;
+            return panels;
         }
-        std::vector<Key> cut;
-        for (const auto& [atom,keys]:atoms) cut.insert(cut.end(),keys.begin(),keys.end());
-        // std::sort does not allocate: a failed allocation must throw, not be absorbed.
-        std::sort(cut.begin(),cut.end(),[](const Key& x,const Key& y) { return x[1]!=y[1] ? x[1]<y[1] : x<y; });
-        for (const auto& k:cut) {
-            const auto w=tile_words(k);
-            if (held && !fits(w)) close();
-            round[k[0]].push_back(k);
-            held+=w;
-        }
+        held+=n;
     }
-    close();
+    if (!panels.empty()) ends.push_back(panels.size());
     return panels;
 }
 
@@ -622,8 +662,7 @@ template<class T> class ChiXRounds {
     std::vector<std::pair<Key,std::size_t>> index_;
     ChiCharge charge_;
     std::size_t words(std::size_t i) const {
-        const auto& a=*panels_[i].site;
-        return std::size_t(a.aux)*a.ao*panels_[i].width;
+        return chi_panel_words(panels_[i]);
     }
     std::size_t first(std::size_t r) const { return r ? ends_[r-1] : 0; }
 public:
@@ -672,8 +711,7 @@ public:
         // atoms' panels differ in cost (alternating species would otherwise
         // land on fixed ranks). Every rank computes the same assignment.
         auto cost=[&](std::size_t i) {
-            const auto& a=*panels_[i].site;
-            return std::size_t(a.aux)*a.ao*std::size_t(panels_[i].width)*std::size_t(a.width);
+            return chi_panel_words(panels_[i])*panels_[i].site->width;
         };
         std::vector<std::size_t> order(hi-lo),load(std::size_t(ranks),0);
         std::iota(order.begin(),order.end(),lo);
@@ -727,8 +765,7 @@ public:
         });
     }
     std::size_t restore() {
-        if constexpr (std::is_same_v<T,double>)
-            if (stars_) stars_->restore(buffer_.data(),jobs_);
+        if (stars_) stars_->restore(buffer_.data(),jobs_);
         return jobs_.size();
     }
     // Collective over comm. Returns false when the MPI call failed on this rank.
@@ -859,8 +896,8 @@ public:
         return true;
     }
 #if GDLA_HAS_CHI0_KERNELS
-    bool add_resident_sign(const Sites& sites,const std::set<int>& left,const std::set<int>& right,
-                           const Basis& ao,Cell period,const ChiTiles<T>& inner,const ChiTiles<T>& outer,
+    bool add_resident_group(const Sites& sites,const std::set<int>& left,const std::set<int>& right,
+                           const Basis& ao,Cell period,const ChiSignGroup<T>& signs,
                            bool stream_y,MPI_Comm shared_x,std::size_t arena_words,
                            const std::set<Key>* required_x,const ChiXStars* stars,std::size_t& restored,
                            const std::map<int,std::vector<int>>* producers=nullptr);

@@ -68,14 +68,12 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
     std::vector<ChiXJob> rotations;
     direct.reserve(blocks.size());
     for (const auto& [k,dst]:blocks) {
-        if constexpr (std::is_same_v<T,double>) {
-            if (const auto* source=sparse ? nullptr : stars.source(k)) {
-                const auto src=blocks.find(*source);
-                if (src!=blocks.end() && src->second.offset<=std::size_t(INT_MAX-src->second.size)
-                                      && dst.offset<=std::size_t(INT_MAX-dst.size)) {
-                    rotations.push_back(gw_x_job(stars,k,src->second.offset,dst.offset));
-                    continue;
-                }
+        if (const auto* source=sparse ? nullptr : stars.source(k)) {
+            const auto src=blocks.find(*source);
+            if (src!=blocks.end() && src->second.offset<=std::size_t(INT_MAX-src->second.size)
+                                  && dst.offset<=std::size_t(INT_MAX-dst.size)) {
+                rotations.push_back(gw_x_job(stars,k,src->second.offset,dst.offset));
+                continue;
             }
         }
         direct.push_back(k);
@@ -130,20 +128,18 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
         gpu::sync(queue);
         first=last;
     }
-    if constexpr (std::is_same_v<T,double>) {
-        if (!rotations.empty()) {
-            ddla::vector<ChiXJob> jobs(queue);
-            ddla::vector<ChiXRow> sr(queue);
-            ddla::vector<ChiXEntry> se(queue);
-            jobs.resize(rotations.size()); sr.resize(stars.rows().size()); se.resize(stars.entries().size());
-            gpu::upload(jobs.size(),rotations.data(),jobs.data(),queue);
-            gpu::upload(sr.size(),stars.rows().data(),sr.data(),queue);
-            gpu::upload(se.size(),stars.entries().data(),se.data(),queue);
-            restore_chi_x(ddla::ddlaGetStream(queue),base,
-                          jobs.data(),jobs.size(),sr.data(),se.data());
-            gpu::sync(queue);
-            restored+=rotations.size();
-        }
+    if (!rotations.empty()) {
+        ddla::vector<ChiXJob> jobs(queue);
+        ddla::vector<ChiXRow> sr(queue);
+        ddla::vector<ChiXEntry> se(queue);
+        jobs.resize(rotations.size()); sr.resize(stars.rows().size()); se.resize(stars.entries().size());
+        gpu::upload(jobs.size(),rotations.data(),jobs.data(),queue);
+        gpu::upload(sr.size(),stars.rows().data(),sr.data(),queue);
+        gpu::upload(se.size(),stars.entries().data(),se.data(),queue);
+        restore_chi_x(ddla::ddlaGetStream(queue),base,
+                      jobs.data(),jobs.size(),sr.data(),se.data(),!std::is_same_v<T,double>);
+        gpu::sync(queue);
+        restored+=rotations.size();
     }
     return true;
 }

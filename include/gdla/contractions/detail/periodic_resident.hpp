@@ -171,16 +171,27 @@ public:
         // For these two closures the W key also fixes X. Neighboring C images
         // read the same temporary in the second GEMM of a resident panel.
         const bool share_wx=stage==Stage::Close21 || reverse;
-        std::map<Key,std::size_t> wx_offsets;
+        // Resolve the first GEMM's inputs once when sizing the scratch
+        // panel. Its views live only until this synchronized panel ends.
+        struct Product { View a,b; std::size_t offset; };
+        std::vector<Product> products;
+        std::map<Key,std::size_t> wx_index;
+        std::vector<std::size_t> indices;
+        if (share_wx) indices.reserve(jobs);
+        else if (ops.count==3) products.reserve(jobs);
         std::size_t ntemp=0,npartial=0,longest=0;
         for (const auto& [k,terms]:groups) {
             longest=std::max(longest,terms.size());
             npartial+=terms.size()*count(output(k).shape);
             if (ops.count==3) for (auto t:terms) {
-                if (share_wx && !wx_offsets.try_emplace(t->input[1],ntemp).second) continue;
-                const auto& a=view(ops.field[0],t->input[0]).shape;
-                const auto& b=view(W,t->input[1]).shape;
-                ntemp+=a[1]*a[2]*b[reverse?0:1];
+                if (share_wx) {
+                    const auto [it,fresh]=wx_index.try_emplace(t->input[1],products.size());
+                    indices.push_back(it->second);
+                    if (!fresh) continue;
+                }
+                const auto a=view(ops.field[0],t->input[0]),b=view(W,t->input[1]);
+                products.push_back({a,b,ntemp});
+                ntemp+=a.shape[1]*a.shape[2]*b.shape[reverse?0:1];
             }
         }
         // The previous batch is synchronized and both arrays are scratch.
@@ -189,10 +200,16 @@ public:
         if (npartial>partials_.capacity() && partials_.capacity()) partials_.reset();
         tmp_.resize(ntemp); partials_.resize(npartial);
         ensure_ones(longest);
-        first_.prepare(share_wx?wx_offsets.size():jobs,ops.count==3,reverse || stage==Stage::RightCG);
+        first_.prepare(share_wx?products.size():jobs,ops.count==3,reverse || stage==Stage::RightCG);
         if (ops.count==3) second_.prepare(jobs,pair||reverse,reverse);
         reduce_.prepare(groups.size());
-        std::size_t ti=0,pi=0;
+        for (const auto& product:products) {
+            const auto& a=product.a;
+            const auto& b=product.b;
+            first_.add(a.shape[1]*a.shape[2],b.shape[reverse?0:1],a.shape[0],
+                       a.ptr,b.ptr,tmp_.data()+product.offset);
+        }
+        std::size_t term=0,pi=0;
         for (const auto& [k,terms]:groups) {
             const auto target=output(k);
             const auto& out=target.shape;
@@ -200,21 +217,19 @@ public:
             reduce_.add(1,elements,int(terms.size()),ones_.data(),partials_.data()+pi,
                         target.ptr);
             for (auto t:terms) {
-                auto a=view(ops.field[0],t->input[0]), b=view(ops.field[1],t->input[1]);
                 T* partial=partials_.data()+pi;
-                if (stage==Stage::Close11) {
-                    first_.add(out[0],out[1],a.shape[1]*a.shape[2],a.ptr,b.ptr,partial);
-                } else if (ops.count==2) {
-                    first_.add(a.shape[0]*a.shape[1],out[2],a.shape[2],a.ptr,b.ptr,partial);
+                if (ops.count==2) {
+                    const auto a=view(ops.field[0],t->input[0]),b=view(ops.field[1],t->input[1]);
+                    if (stage==Stage::Close11)
+                        first_.add(out[0],out[1],a.shape[1]*a.shape[2],a.ptr,b.ptr,partial);
+                    else
+                        first_.add(a.shape[0]*a.shape[1],out[2],a.shape[2],a.ptr,b.ptr,partial);
                 } else {
+                    const auto& product=products[share_wx ? indices[term] : term];
+                    ++term;
                     auto c=view(ops.field[2],t->input[2]);
-                    auto p=a.shape[1],j=a.shape[2],v=b.shape[reverse?0:1];
-                    const auto offset=share_wx ? wx_offsets.at(t->input[1]) : ti;
-                    T* tmp=tmp_.data()+offset;
-                    if (offset==ti) { // First use in the same traversal order as allocation above.
-                        first_.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
-                        ti+=p*j*v;
-                    }
+                    auto p=product.a.shape[1],j=product.a.shape[2],v=product.b.shape[reverse?0:1];
+                    T* tmp=tmp_.data()+product.offset;
                     if (pair) second_.add(j*v,c.shape[1],p,tmp,c.ptr,partial);
                     else if (reverse) second_.add(out[0],p,j*v,c.ptr,tmp,partial);
                     else second_.add(p,out[1],j*v,tmp,c.ptr,partial);
@@ -765,6 +780,9 @@ private:
             // scratch for its transpose so the tall GEMM has one transpose.
             const auto b=source(Screened,w);
             if (!previous || *previous!=w) {
+                // Queued Close22 panels still reference this single W
+                // transpose. Finish its readers before overwriting scratch.
+                engine_.finish_pairs();
                 const auto u=b.shape[0],v=b.shape[1];
                 ddla::geam<T>(engine_.queue(),'T','N',u,v,T(1),b.ptr,v,T{},nullptr,1,scratch.data(),u);
                 previous=w;
