@@ -814,20 +814,29 @@ void check_output_keys(int rank) {
 
 // A simultaneous permutation of all three indices leaves C unchanged.
 // G(-R) swaps both AO indices. Compare the two closures to direct X.
-void check_x_stars(int rank,int ranks,bool gpu) {
+void check_x_stars(int rank,int ranks,bool gpu,int atoms) {
     using Solver=PeriodicPolarizability<double>;
-    Solver solver({{0,2}},{{0,2}});
+    // The two translations must share a round for restoration. The split
+    // case is covered separately in check_rounds.
+    EnvValue room("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB","1");
+    Basis basis;
+    std::map<int,Point> sites;
+    for (int a=0;a<atoms;++a) {
+        basis[a]=2;
+        sites[a]={double(a)/atoms,0,0};
+    }
+    Solver solver(basis,basis);
     solver.use_gpu(gpu);
     solver.use_transpose_symmetry(false);
-    solver.set_parallel(MPI_COMM_WORLD,{{0,{0,0,0}}},lattice,{3,1,1});
+    solver.set_parallel(MPI_COMM_WORLD,sites,lattice,{3,1,1});
     Input<double> c,plus,minus;
-    if (!rank) {
-        auto& t=c[0][{0,{0,0,0}}]=RI::Tensor<double>({2,2,2});
+    if (!rank) for (int a=0;a<atoms;++a) {
+        auto& t=c[a][{a,{0,0,0}}]=RI::Tensor<double>({2,2,2});
         std::fill_n(t.ptr(),8,0.);
         t.ptr()[0]=t.ptr()[7]=1;
         for (int r:{-1,1}) {
-            auto& p=plus[0][{0,{r,0,0}}]=RI::Tensor<double>({2,2});
-            auto& m=minus[0][{0,{r,0,0}}]=RI::Tensor<double>({2,2});
+            auto& p=plus[a][{a,{r,0,0}}]=RI::Tensor<double>({2,2});
+            auto& m=minus[a][{a,{r,0,0}}]=RI::Tensor<double>({2,2});
             for (int i=0;i<4;++i) {
                 p.ptr()[i]=1+(r<0?3-i:i);
                 m.ptr()[i]=7-(r<0?3-i:i);
@@ -841,7 +850,8 @@ void check_x_stars(int rank,int ranks,bool gpu) {
     auto ref=std::move(solver.chi0s);
     Solver::XStars stars;
     int swap=stars.add_axis(2,[](int i,int j){ return double(i!=j); });
-    stars.add_image({0,0,-1,0,0},{0,0,1,0,0},swap,swap,swap);
+    for (int a=0;a<atoms;++a)
+        stars.add_image({a,a,-1,0,0},{a,a,1,0,0},swap,swap,swap);
     if (ranks>1) {
         bool rejected=false;
         try { solver.set_x_stars(rank?Solver::XStars{}:stars); }
@@ -851,8 +861,15 @@ void check_x_stars(int rank,int ranks,bool gpu) {
     solver.set_x_stars(std::move(stars));
     solver.cal_chi0s();
     int restored=int(solver.last_dispatch().restored_x);
-    MPI_Allreduce(MPI_IN_PLACE,&restored,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
-    if (restored!=2 || solver.chi0s.size()!=ref.size()) MPI_Abort(MPI_COMM_WORLD,5);
+    if (atoms>1) {
+        // Each rank holds a strict subset of C, but sees the complete
+        // exchange and must restore every image of both signs.
+        const auto held=periodic_detail::ChiMemoryLedger::instance().peak(periodic_detail::ChiBuffer::CLeft);
+        if (!solver.last_dispatch().shared_x || held<=0 || held>=atoms*8LL*sizeof(double))
+            MPI_Abort(MPI_COMM_WORLD,5);
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&restored,1,MPI_INT,atoms>1?MPI_MIN:MPI_MAX,MPI_COMM_WORLD);
+    if (restored!=2*atoms || solver.chi0s.size()!=ref.size()) MPI_Abort(MPI_COMM_WORLD,5);
     for (const auto& [a,row]:ref) for (const auto& [br,t]:row)
         for (int i=0;i<4;++i)
             if (solver.chi0s.at(a).at(br).ptr()[i]!=t.ptr()[i]) MPI_Abort(MPI_COMM_WORLD,6);
@@ -976,7 +993,7 @@ void check_rounds(int rank) {
         bad=1;
     } catch (const std::invalid_argument&) {}
     const auto streamed=chi_x_panels(sites,gs,active,basis,period,24,ends,&shared);
-    const auto resident=chi_half_panels(sites,gs,active,basis,period,false,&shared);
+    const auto resident=chi_half_panels(sites,gs,active,basis,period,false,&shared,true);
     for (const auto* panels:{&streamed,&resident}) {
         std::set<Key> produced;
         for (const auto& panel:*panels)
@@ -1281,7 +1298,8 @@ int main(int argc,char** argv) {
     check_producers();
     check_rounds(rank);
     check_owners(rank);
-    check_x_stars(rank,ranks,gpu);
+    check_x_stars(rank,ranks,gpu,1);
+    if (ranks>1 && x_transport) check_x_stars(rank,ranks,gpu,ranks);
     if (!x_transport) rejects_gpu_shared_x(rank);
     // CPU shared X. At 59x2 each atom's X spans two 256-column panels, so up
     // to four ranks each produce a panel; local-y builds only the owned Y.
