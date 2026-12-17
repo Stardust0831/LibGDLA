@@ -607,7 +607,12 @@ private:
         auto shape_fn = [this, role](const Key& k) {
             return loop3_tensor_shape(role, k, left_, right_);
         };
-        auto next_store = distribute_shaped(comm_->value, rank_, ranks_, period_, shape_fn, values, threshold);
+        bool direct_w=false;
+#if DDLA_HAS_GPU
+        direct_w=classify_gw_c_ && role==Link::a0b0;
+#endif
+        auto next_store = distribute_shaped(comm_->value, rank_, ranks_, period_, shape_fn, values,
+                                            threshold, nullptr, direct_w);
         return finish_input(role, std::move(next_store), false);
     }
 

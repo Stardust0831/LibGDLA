@@ -525,6 +525,14 @@ must independently satisfy the adjoint relation. Each sign's maximum
 error must be at most 1e-11 and at most 1e-8 times its largest magnitude.
 The check includes self-reversed blocks. It does not require W to be real.
 
+For native W in compact paired GW, ranks can screen blocks at the source
+and transfer them straight to the final owner. This requires a single
+contributing rank per folded key and at least 64 KiB per block. Local
+periodic aliases are summed before the strict magnitude threshold.
+Multiple contributors or smaller blocks retain packed transfers and
+rank-ordered accumulation. Retained blocks have independent storage and
+undergo the same symmetry checks on either path.
+
 For full paired rows with reversed Close12 and no separate Close22 layout,
 the plan caches a mask for the four closing contractions. Full and reduced
 calls use the same input routes, slices and W halo. Each pair keeps one

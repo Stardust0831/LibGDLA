@@ -43,6 +43,47 @@ const Basis ao{{3,2},{8,1}}, aux{{3,1},{8,2}};
 const std::map<int,Point> positions{{3,{0,0,0}},{8,{.5,.5,.5}}};
 template<class T> using Input=typename PeriodicGW<T>::Native;
 
+// A large single-source W may bypass both packed buffers. Repeated
+// translations still fold first, screening is strict, and the result
+// must own its storage after the caller edits or releases the input.
+void check_w_distribution(int rank,int ranks) {
+    using namespace periodic_detail;
+    using Z=std::complex<double>;
+    for (bool overlap:{false,true}) {
+        Input<Z> input;
+        auto add=[&](int r,Z value) {
+            RI::Tensor<Z> tile({64,64});
+            tile.ptr()[4095]=value;
+            input[3][{8,Cell{r,0,0}}]=std::move(tile);
+        };
+        if (!rank) {
+            add(0,{0.,2.}); add(9,{0.,-1.});  // exactly the threshold
+            add(1,{0.,3.}); add(10,{0.,-1.});
+            add(2,{2.,0.}); add(3,{.75,0.});
+        }
+        if (rank==ranks-1) {
+            add(4,{.8,.8});
+            if (overlap && ranks>1) add(3,{.75,0.});
+        }
+        auto calc=[&](bool direct) {
+            return distribute_shaped(MPI_COMM_WORLD,rank,ranks,{9,1,1},
+                [](const Key&){return RI::Shape_Vector{64,64};},input,1.,nullptr,direct);
+        };
+        auto ref=calc(false),got=calc(true);
+        for (auto& [i,row]:input)
+            for (auto& [j,t]:row) t.ptr()[4095]=Z(-9.,-9.);
+        int bad=got.owner!=ref.owner || got.owner.size()!=std::size_t(3+(overlap && ranks>1)) ||
+                got.local.size()!=ref.local.size();
+        for (const auto& [k,t]:ref.local) {
+            auto it=got.local.find(k);
+            if (it==got.local.end() || !std::equal(t.ptr(),t.ptr()+4096,it->second.ptr())) bad=1;
+        }
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        if (bad) throw std::runtime_error("Direct periodic W changed screening, ownership or storage");
+    }
+    if (!rank) std::cout<<"Checked direct W distribution and fallback"<<std::endl;
+}
+
 // The initial owner of the third equal-weight key is rank 2. Summing
 // its contribution first would round away the one and screen the tile.
 void check_screening_order(int rank, int ranks) {
@@ -1248,6 +1289,7 @@ int main(int argc,char** argv) {
         reduced_close22_schedule();
 #endif
         check_screening_order(rank,ranks);
+        check_w_distribution(rank,ranks);
         if (!rank) { check_gw_cost(); row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);

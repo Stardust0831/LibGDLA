@@ -9,6 +9,7 @@
 #include <complex>
 #include <cstdint>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <queue>
@@ -576,7 +577,7 @@ struct Store {
 template<class T, class ShapeFn>
 Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
                            const ShapeFn& shape_fn,const Native<T>& input,double threshold,
-                           const Directory* destinations=nullptr) {
+                           const Directory* destinations=nullptr,bool direct_w=false) {
     using Tile = RI::Tensor<T>;
     Verdict verdict(comm);
     std::map<Key,std::vector<const Tile*>> aliases;
@@ -610,8 +611,78 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
     visit_keys(comm,rank,ranks,keys,[&](const Key& k,int r){
         verdict.run([&]{ senders[k].push_back(r); });
     });
-    verdict.agree();
     auto weight = [&](const Key& k){return sizeof(T)*std::size_t(count(shape_fn(k)));};
+    // A screened W block with one contributor can go straight to its
+    // final owner. Keep coalesced transfers for small tiles and retain
+    // the ordinary fold before screening when several ranks contribute.
+    int direct=direct_w && !destinations && !senders.empty();
+    if (direct) verdict.run([&] {
+        for (const auto& [k,r]:senders)
+            if (r.size()!=1 || weight(k)<64*1024) { direct=0; break; }
+    });
+    MPI_Allreduce(MPI_IN_PLACE,&direct,1,MPI_INT,MPI_MIN,comm);
+    verdict.agree();
+    if (direct) {
+        // A single sender can still hold periodic aliases. Reduce
+        // those in the original order and retain them through Waitall.
+        std::map<Key,Tile> folded;
+        std::map<Key,const Tile*> source;
+        verdict.run([&] {
+            keys.clear();
+            for (const auto& [k,parts]:aliases) {
+                const Tile* t=parts.front();
+                if (parts.size()>1) {
+                    auto& sum=folded.try_emplace(k,shape_fn(k)).first->second;
+                    for (auto p:parts) sum+=*p;
+                    t=&sum;
+                }
+                // LibRI's infinity norm is max(0, abs(t_i)...).
+                if (threshold<0 || std::any_of(std::begin(*t->data),std::end(*t->data),
+                        [threshold](const T& x){return std::abs(x)>threshold;})) {
+                    keys.push_back(k);
+                    source.emplace(k,t);
+                }
+            }
+        });
+        verdict.agree();
+        std::vector<Key> retained;
+        visit_keys(comm,rank,ranks,keys,[&](const Key& k,int) {
+            verdict.run([&]{retained.push_back(k);});
+        });
+        verdict.agree();
+        Store<T> result;
+        struct Transfer { const T* src; T* dst; int n,peer; };
+        std::vector<Transfer> moves;
+        std::vector<MPI_Request> requests;
+        verdict.run([&] {
+            result.owner=place(retained,ranks,weight);
+            for (const auto& [k,to]:result.owner) {
+                const int from=senders.at(k).front();
+                if (from!=rank && to!=rank) continue;
+                const auto shape=shape_fn(k);
+                const int n=count(shape);
+                auto* dst=to==rank ? result.local.try_emplace(k,shape).first->second.ptr() : nullptr;
+                const auto* src=from==rank ? source.at(k)->ptr() : nullptr;
+                if (from==to) std::copy_n(src,n,dst);
+                else moves.push_back({src,dst,n,to==rank ? from : to});
+            }
+            requests.resize(moves.size());
+        });
+        verdict.agree();
+        // All peers traverse the same ordered directory. Allocate and
+        // validate everything before posting the first transfer.
+        for (std::size_t i=0;i<moves.size();++i) {
+            const auto& m=moves[i];
+            if (m.dst) MPI_Irecv(m.dst,m.n,datatype<T>(),m.peer,0,comm,&requests[i]);
+            else MPI_Isend(m.src,m.n,datatype<T>(),m.peer,0,comm,&requests[i]);
+        }
+        for (std::size_t i=0;i<requests.size();) {
+            const int n=static_cast<int>(std::min<std::size_t>(requests.size()-i,INT_MAX));
+            MPI_Waitall(n,requests.data()+i,MPI_STATUSES_IGNORE);
+            i+=std::size_t(n);
+        }
+        return result;
+    }
     Directory first;
     auto post_coalesced=[&](std::map<int,std::vector<T>>& sends,std::map<int,std::vector<T>>& recvs,int tag) {
         std::vector<MPI_Request> reqs;
