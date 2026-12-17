@@ -226,10 +226,14 @@ selects a real coefficient cache when every coefficient is finite and
 has zero imaginary part. Each G panel uses twice as many real rows
 to keep its real and imaginary components in one DGEMM. A panel whose
 doubled row count would overflow the BLAS integer uses complex GEMM.
-The closure still reads complex C, reconstructed at stride two in a
-zeroed right panel. Replacing or freeing C invalidates both caches.
-Temporary host packing is limited to 8 MiB. This optimization does
-not require a mirror relation between Green functions.
+The resident direct closure also packs the right panel as real scalars.
+It splits each complex row of the first product into real and imaginary
+rows in the released X staging space. One batched DGEMM accumulates
+both rows with the same real C. The output keeps earlier signs and X
+batches and returns to interleaved storage before crossed terms run.
+Complex C keeps the complex closure. Replacing or freeing C invalidates
+both caches. Temporary host packing is limited to 8 MiB. This optimization
+does not require a mirror relation between Green functions.
 
 The collective `cal_chi0s_spinor()` checks the folded and screened G
 fields on every call. It requires real C and matching reversed support

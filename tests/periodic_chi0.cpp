@@ -1372,6 +1372,12 @@ int main(int argc,char** argv) {
     // set_parallel rejects an explicit shared-X request.
     const bool x_transport=!gpu || default_shared_x;
     checked_spinor(rank,ranks,gpu);
+    // Rectangular auxiliary blocks, odd packed lengths and more than
+    // one direct slice. Keep both signs without any mirror shortcut.
+    const int old_aux=aux.at(8);
+    aux.at(8)=3;
+    verify<std::complex<double>>(rank,ranks,Cell{59,2,1},gpu,Layout::automatic,Symmetry::auto_hermitian);
+    aux.at(8)=old_aux;
     for (Symmetry symmetry:{Symmetry::off,Symmetry::automatic,Symmetry::transpose}) {
         for (Cell period:{Cell{3,2,1},Cell{1,1,1}}) {
             verify<double>(rank,ranks,period,gpu,Layout::automatic,symmetry);
