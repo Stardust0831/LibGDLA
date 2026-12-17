@@ -1063,7 +1063,8 @@ private:
             auto other = compact_gw_->run({gw.a->device.get(), gw.w->device.get(), gw.g->device.get()},
                                           verdict, gw_stars_, restored_x_,
                                           partner ? partner->device.get() : nullptr,mirrors,
-                                          partner && gw.a==gw.b && gw.a->real);
+                                          partner && gw.a==gw.b && gw.a->real,
+                                          partner && check_spinor_ && gw.w->adjoint);
             auto first = compact_gw_->take_result();
             if (download) {
                 Native result;
@@ -1120,6 +1121,23 @@ private:
         std::set<Key> outputs;
 
         auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::ByBytes;
+#if DDLA_HAS_GPU
+        // Query once on a compact plan miss. Never enter a collective
+        // inside the allocation/graph traversal guarded by verdict.run.
+        const bool budget_rows = compact_gw_ && partner && check_spinor_ &&
+            !sectors_.active() && !accumulate_into_result && !gw_weights_ &&
+            gw_layout_ == GwLayout::Auto && left_[1].size() >= 2 &&
+            left_[1].size() <= std::size_t(ranks_) && stores[G]->owner.size()/ranks_ >= 16;
+        unsigned long long free_min = 0;
+        if (budget_rows) {
+            std::size_t available = 0, total = 0;
+            auto queue = device_->queue();
+            if (ddla::ddlaSetDevice(queue) == ddla::ddlaStatus_t::DDLA_STATUS_SUCCESS &&
+                ddla::ddlaMemGetInfo(queue,&available,&total) == ddla::ddlaStatus_t::DDLA_STATUS_SUCCESS)
+                free_min = std::min(available,total);
+            MPI_Allreduce(MPI_IN_PLACE,&free_min,1,MPI_UNSIGNED_LONG_LONG,MPI_MIN,comm_->value);
+        }
+#endif
         // Plan deduplicated intermediates and reachable outputs.
         verdict.run([&] {
             const auto& first = patterns.front();
@@ -1292,23 +1310,43 @@ private:
                 return sizeof(T) * std::size_t(count(out_shape(k)));
             };
 #if DDLA_HAS_GPU
+            bool common_rows = false;
             if (compact_gw_ && !sectors_.active()) {
                 if (gw_layout_ == GwLayout::Row) policy = Placement::GwRows;
                 if (gw_layout_ == GwLayout::Auto && !accumulate_into_result) {
                     out_owner = place_3d(outputs, ranks_, output_bytes);
+                    const GwRowBudget budget{std::size_t(free_min),panel_terms_,stores[C]->owner};
+                    const bool full = budget_rows && std::all_of(interms.begin(),interms.end(),
+                        [&](const auto& field) {
+                            return field.dir.size()==outputs.size() &&
+                                std::all_of(field.dir.begin(),field.dir.end(),[&](const auto& entry) {
+                                    return entry.second==0 && outputs.count(entry.first);
+                                });
+                        });
                     if (select_gw_rows<T>(outputs, out_owner, ranks_, period_, left_[1], left_[0],
-                                          stores[G]->owner.size(), stores[W]->owner.size()))
+                                          stores[G]->owner.size(), stores[W]->owner.size(),
+                                          full ? &budget : nullptr)) {
                         policy = Placement::GwRows;
+                        common_rows = full;
+                    }
                 }
             }
 #endif
             for (auto& spec : interms) {
-                std::vector<Key> needed;
-                for (const auto& [k, used] : spec.dir)
-                    if (used == 0) needed.push_back(k);
-                spec.dir = place_periodic(needed, ranks_, policy, [&](const Key& k) {
-                    return sizeof(T) * std::size_t(count(spec.shape_fn(k)));
-                });
+#if DDLA_HAS_GPU
+                // Keep every dense field on the owners priced above. A
+                // second, independent 1.25 check could split just X or H.
+                if (common_rows) spec.dir = out_owner;
+                else
+#endif
+                {
+                    std::vector<Key> needed;
+                    for (const auto& [k, used] : spec.dir)
+                        if (used == 0) needed.push_back(k);
+                    spec.dir = place_periodic(needed, ranks_, policy, [&](const Key& k) {
+                        return sizeof(T) * std::size_t(count(spec.shape_fn(k)));
+                    });
+                }
                 if (spec.stage == Stage::Pair11) {
                     visit_loop3(Stage::Pair11, spec.c_in->store.owner, empty, spec.m_in->store.owner,
                                 spec.g_in->store.owner, empty, empty, period_, [&](const Term& t) {

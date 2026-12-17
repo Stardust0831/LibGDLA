@@ -23,7 +23,7 @@ struct ResidentGWProfile {
     std::size_t cached=0,streamed=0,slices=0,green=0;
     bool reused=false,padded=false,row_policy=false;
     bool reused_w=false,reused_x=false,reversed_close12=false;
-    std::size_t mirrored=0;
+    std::size_t mirrored=0,folded_w=0;
     std::size_t real_pair_terms=0,real_close_terms=0;
 };
 
@@ -542,6 +542,39 @@ private:
     std::array<Directory,7> owners_;
     std::array<Route,7> routes_;
     Route right_return_;
+
+    struct ReverseW {
+        Key source;
+        RI::Shape_Vector dims;
+        std::size_t offset=0;
+    };
+    // A folded tile is a remote W not used by Close22. Its adjoint
+    // is already needed on this rank or held by this rank locally.
+    // Keep the full route as well. Replacing W can change the exact
+    // adjoint relation without changing either the keys or the owners.
+    Route folded_route_;
+    bool foldable_=false;
+    std::map<Key,ReverseW> reversed_w_;
+    // Close22 has several consumers including the paired WC scratch.
+    // Always keep its original W. Prefer to reconstruct Pair11, where
+    // only one W per panel is needed, over either mixed closure.
+    enum class WUse { Pair, Close12, Close21, Close22 };
+    using WNeeds=std::map<int,std::map<Key,WUse>>;
+    void route_w(const WNeeds& needs) {
+        const auto& owners=owners_[Screened];
+        for (const auto& [dst,keys]:needs) for (const auto& [k,priority]:keys) {
+            const int src=owners.at(k);
+            if (src==dst) continue;
+            const auto rev=reversed_key(k,period_);
+            const auto it=keys.find(rev);
+            const bool prefer=owners.at(rev)==dst || (it!=keys.end() &&
+                (it->second>priority || (it->second==priority && rev<k)));
+            if (priority!=WUse::Close22 && prefer) {
+                if (rank_==dst)
+                    reversed_w_.emplace(k,ReverseW{rev,shape(W,k,ao_,aux_)});
+            } else folded_route_.add(k,src,dst,rank_);
+        }
+    }
     Directory right_output_;
     Directory close22_;
     const Directory& destination(Stage s) const {
@@ -736,7 +769,7 @@ private:
         return halo;
     }
 
-    void load_halo(Slot s,Arena& local,Verdict& verdict) {
+    void load_halo(Slot s,Arena& local,Verdict& verdict,const Route* subset=nullptr) {
         if (sources_[s]==&local) return;
         if (s==Coeff) {
             // A rank-local failure can leave different C layouts on different
@@ -752,7 +785,7 @@ private:
             });
             verdict.agree();
         }
-        halos_[s]=exchange(s,local,verdict);
+        halos_[s]=exchange(s,local,verdict,subset);
         sources_[s]=&local;
     }
     std::unique_ptr<Arena> zero_output(Slot s,const Directory* subset=nullptr) {
@@ -1058,6 +1091,8 @@ public:
         std::array<int,4> fits{};
         planned_=false;
         paired_plan_=paired;
+        folded_route_={};
+        reversed_w_.clear();
         skipped_.clear();
         omit_={};
         row_policy_=row_layout;
@@ -1099,6 +1134,14 @@ public:
             left_.clear(); right_.clear(); pairs_.clear(); shared_.clear();
             // Keep at most 2^20 terms (80 MiB) per stage, plus 32-bit
             // slice indices. Larger stages retain the streaming fallback.
+            // For the checked spinor case, build the optional smaller W
+            // exchange alongside the original, independently of G symmetry.
+            foldable_=paired && check_pairs && ranks_>1 &&
+                std::all_of(owners_[Screened].begin(),owners_[Screened].end(),
+                    [&](const auto& entry) {
+                        return owners_[Screened].count(reversed_key(entry.first,period_));
+                    });
+            WNeeds needs;
             constexpr std::size_t max_cached_stage_terms=1u<<20;
             for (auto s:stages) {
                 const auto ops=operands(s);
@@ -1109,7 +1152,20 @@ public:
                     if (it==dest.end()) return;
                     for (int i=0;i<ops.count;++i) {
                         auto slot=input_slot(ops.field[i],s);
-                        routes_[slot].add(t.input[i],owners_[slot].at(t.input[i]),it->second,rank_);
+                        const auto& k=t.input[i];
+                        const auto src=owners_[slot].at(k),dst=it->second;
+                        routes_[slot].add(k,src,dst,rank_);
+                        if (slot==Screened && foldable_) {
+                            // Both possible senders and the receiver must agree.
+                            if (dst==rank_ || src==rank_ ||
+                                owners_[slot].at(reversed_key(k,period_))==rank_) {
+                                auto& priority=needs[dst][k];
+                                const auto use=s==Stage::Close22 ? WUse::Close22 :
+                                    s==Stage::Close21 ? WUse::Close21 :
+                                    s==Stage::Close12 ? WUse::Close12 : WUse::Pair;
+                                priority=std::max(priority,use);
+                            }
+                        }
                     }
                     if (it->second!=rank_ || streaming_[index]) return;
                     if (work_[index].size()==max_cached_stage_terms) {
@@ -1117,6 +1173,7 @@ public:
                     } else work_[index].push_back(t);
                 });
             }
+            route_w(needs);
             if (!skipped_.empty()) {
                 for (auto s:stages) if (output_slot(s)==Sigma) {
                     auto index=static_cast<std::size_t>(s);
@@ -1191,7 +1248,7 @@ public:
     // cached plan and inputs, so the next call rebuilds them consistently.
     std::unique_ptr<Arena> run(const Inputs& inputs,Verdict& verdict,
                                const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr,
-                               bool reduce=false,bool real_coeff=false) {
+                               bool reduce=false,bool real_coeff=false,bool fold_w=false) {
         engine_.use_real_coeff(real_coeff);
         // Count only the existing agreements between stages. Exchanges
         // and planning include their own synchronization in their timers.
@@ -1204,6 +1261,8 @@ public:
             profile().streamed=std::count(streaming_.begin(),streaming_.end(),true);
             reduce_outputs_=reduce && !skipped_.empty();
             profile().mirrored=reduce_outputs_ ? skipped_.size() : 0;
+            fold_w=fold_w && foldable_;
+            profile().folded_w=fold_w ? reversed_w_.size() : 0;
             profile().green=owners_[Green].size();
             profile().row_policy=row_policy_;
             profile().reversed_close12=!right_output_.empty();
@@ -1221,13 +1280,16 @@ public:
                 sources_[Screened]=nullptr;
             }
             profile().reused_w=hit;
-            for (auto s:{Coeff,Screened,Green}) load_halo(s,*inputs[s],verdict);
+            for (auto s:{Coeff,Screened,Green})
+                load_halo(s,*inputs[s],verdict,s==Screened && fold_w ? &folded_route_ : nullptr);
             ddla::vector<T> scratch(engine_.queue());
             verdict.run([&]{
                 sigma_=zero_output(Sigma);
                 std::size_t mx=0;
                 for (auto a : {inputs[Coeff],halos_[Coeff].get()})
                     for (const auto& [k,b]:a->blocks) mx=std::max(mx,std::size_t(b.size));
+                if (fold_w) for (const auto& [key,w]:reversed_w_)
+                    mx=std::max(mx,std::size_t(count(w.dims)));
                 scratch.resize(mx);
             });
             agree();
@@ -1253,7 +1315,30 @@ public:
                     auto target=[&](const Key& k) {
                         return moved && owners_[Sigma].at(k)!=rank_ ? remote->view(k) : output.view(k);
                     };
+                    // Recover the original W exactly. The source is [v,u]
+                    // row-major, hence [u,v] in column-major BLAS.
+                    auto adjoint=[&](const ReverseW& w,T* ptr) {
+                        const auto& k=w.source;
+                        auto* a=owners_[Screened].at(k)==rank_ ? inputs[Screened] : halos_[Screened].get();
+                        const auto u=w.dims[0],v=w.dims[1];
+                        ddla::geam<T>(engine_.queue(),'C','N',v,u,T(1),a->view(k).ptr,u,T{},nullptr,1,ptr,v);
+                    };
+                    ddla::vector<T> expanded(engine_.queue());
                     auto input=[&](Field f,const Key& k)->View {
+                        if (f==W && profile().folded_w) {
+                            auto it=reversed_w_.find(k);
+                            if (it!=reversed_w_.end()) {
+                                const auto& w=it->second;
+                                if (s==Stage::Pair11) {
+                                    // All terms of this panel read the same W.
+                                    adjoint(w,scratch.data());
+                                    return {scratch.data(),w.dims};
+                                }
+                                if (s!=Stage::Close21 && s!=Stage::Close12)
+                                    throw std::logic_error("Unexpected adjoint W in Close22");
+                                return {expanded.data()+w.offset,w.dims};
+                            }
+                        }
                         auto slot=input_slot(f,s);
                         if (second && slot==Green)
                             return (owners_[Green].at(k)==rank_ ? partner : other_g_halo.get())->view(k);
@@ -1317,8 +1402,33 @@ public:
                     // share the compact scratch budget with the W halo.
                     const auto capacity=moved ? std::min<std::size_t>(limit_,128) : limit_;
                     std::size_t jobs=0;
+                    // The two mixed closures can request several distinct
+                    // W tiles. Materialize only the missing ones in this
+                    // panel. products() synchronizes before reusing them.
                     auto flush=[&] {
-                        engine_.products(s,groups,jobs,input,target);
+                        if (jobs && profile().folded_w &&
+                            (s==Stage::Close21 || s==Stage::Close12)) {
+                            std::set<ReverseW*> active;
+                            std::size_t words=0;
+                            for (const auto& [key,terms]:groups) for (const auto* t:terms) {
+                                auto it=reversed_w_.find(t->input[1]);
+                                if (it==reversed_w_.end() || !active.insert(&it->second).second) continue;
+                                auto& w=it->second;
+                                w.offset=words;
+                                auto n=std::size_t(count(w.dims));
+                                if (n>expanded.max_size()-words) throw std::length_error("GW W panel overflow");
+                                words+=n;
+                            }
+                            if (words>expanded.capacity()) expanded.reset();
+                            expanded.resize(words);
+                            try {
+                                for (const auto* w:active) adjoint(*w,expanded.data()+w->offset);
+                                engine_.products(s,groups,jobs,input,target);
+                            } catch (...) {
+                                engine_.drain_pairs();
+                                throw;
+                            }
+                        } else engine_.products(s,groups,jobs,input,target);
                         groups.clear(); jobs=0;
                     };
                     auto add=[&](const Term& t) {

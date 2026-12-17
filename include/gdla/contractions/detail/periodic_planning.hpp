@@ -90,7 +90,8 @@ inline constexpr std::size_t gw_slice_bytes = std::size_t(2) << 30;
 // (partner, cell) keys share a rank, limiting the X/H rows and W columns that
 // must cross the network. The input is the same ordered key set on every rank.
 template<class Range, class Weight>
-Directory place_gw_rows(const Range& keys, int ranks, Weight bytes) {
+Directory place_gw_rows(const Range& keys, int ranks, Weight bytes,
+                        bool allow_remainder = false) {
     std::map<int, std::size_t> lengths;
     for (const auto& k : keys) ++lengths[k[0]];
     if (lengths.empty() || lengths.size() > std::size_t(ranks))
@@ -119,9 +120,27 @@ Directory place_gw_rows(const Range& keys, int ranks, Weight bytes) {
         first += group;
     }
     // Uneven atom sizes or sparse rows can defeat the locality gain.
-    if (peak * ranks > 1.25 * total) return place_3d(keys, ranks, bytes);
+    if (peak * ranks > 1.25 * total) {
+        // For equal, dense rows distinguish the unavoidable extra tiles of
+        // the smallest group from skew due to mismatched basis sizes.
+        const auto length = lengths.begin()->second;
+        const auto group = std::size_t(ranks / rows);
+        const auto tiles = length / group + std::size_t(length % group != 0);
+        if (!allow_remainder || ranks % rows == 0 || keys.size() / ranks < 16 ||
+            peak * keys.size() > 1.25 * total * tiles ||
+            std::any_of(lengths.begin(), lengths.end(),
+                        [&](const auto& item) { return item.second != length; }))
+            return place_3d(keys, ranks, bytes);
+    }
     return owners;
 }
+
+// Passed only for automatic, checked, paired GPU plans. All quantities
+// must be identical across the communicator before planning begins.
+struct GwRowBudget {
+    std::size_t free_bytes, panel_terms;
+    const Directory& coefficients;
+};
 
 // Model the bytes each rank would need if it used complete intermediate
 // rows. Close22/21 read X(A,*), Close11 reads H(A,*), and the reversed
@@ -131,7 +150,8 @@ Directory place_gw_rows(const Range& keys, int ranks, Weight bytes) {
 template<class T>
 bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
                     Cell period, const Basis& ao, const Basis& aux,
-                    std::size_t green, std::size_t screened) {
+                    std::size_t green, std::size_t screened,
+                    const GwRowBudget* budget = nullptr) {
     const auto n = ao.size();
     if (n < 2 || n > std::size_t(ranks) || outputs.size() != green ||
         outputs.size() != screened || grid.size() != outputs.size()) return false;
@@ -149,7 +169,7 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
         orbitals += double(m);
         weighted += double(m) * aux.at(a);
     }
-    // Use the same placement across paired and individual calls.
+    // Price both signs even for a single call.
     const double scale = 2.0 * sizeof(T) * cells;
     if (scale * orbitals * weighted <= gw_slice_bytes) return false;
     std::map<int,double> x,h;
@@ -158,9 +178,31 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
         h[a] = scale * m * weighted;
         if (std::max(x[a],h[a]) > gw_slice_bytes) return false;
     }
+    if (budget) {
+        // Count full C and W (no credit for local or adjoint tiles), two
+        // signs of G, Sigma and its return buffer, one live two-sign row
+        // and the C/W product panel. Leave 20% free for other workspaces.
+        double c = 0, u = 0, m = 0, row = 0;
+        std::set<std::pair<int,int>> partners;
+        for (const auto& [k,r] : budget->coefficients) {
+            c += double(aux.at(k[0])) * ao.at(k[0]) * ao.at(k[1]);
+            partners.emplace(k[0],k[1]);
+        }
+        if (partners.size() != n*n) return false;
+        double aux_sum = 0;
+        for (const auto& [a,width] : ao) {
+            m = std::max(m,double(width));
+            u = std::max(u,double(aux.at(a)));
+            aux_sum += aux.at(a);
+            row = std::max({row,x.at(a),h.at(a)});
+        }
+        const double inputs = c + cells * (aux_sum*aux_sum + 6*orbitals*orbitals);
+        const double panel = budget->panel_terms * (2*u*m*m + u*u);
+        if (row + sizeof(T)*(inputs + panel) > 0.8*budget->free_bytes) return false;
+    }
     auto rows = place_gw_rows(outputs,ranks,[&](const Key& k) {
         return sizeof(T) * ao.at(k[0]) * ao.at(k[1]);
-    });
+    }, budget != nullptr);
     if (rows == grid) return false;
     auto footprint = [&](const Directory& owners) {
         std::vector<double> bytes(ranks);
@@ -174,7 +216,25 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
         return std::make_pair(total,peak);
     };
     const auto before = footprint(grid), after = footprint(rows);
-    if (after.first >= before.first || after.second >= before.second) return false;
+    double penalty = 1;
+    if (budget) {
+        // Penalize the row footprint by the worst peak/mean work proxy
+        // across Sigma, X and H. Discount nothing for a balanced layout.
+        std::vector<std::array<double,3>> assigned(ranks);
+        std::array<double,3> sums{}, peaks{};
+        for (const auto& [k,r] : rows) {
+            const double b = double(ao.at(k[0]))*ao.at(k[1]);
+            const std::array<double,3> weights{b,b*aux.at(k[0]),b*aux.at(k[1])};
+            for (int i=0; i<3; ++i) {
+                sums[i] += weights[i];
+                assigned[r][i] += weights[i];
+                peaks[i] = std::max(peaks[i],assigned[r][i]);
+            }
+        }
+        for (int i=0; i<3; ++i) penalty = std::max(penalty,peaks[i]*ranks/sums[i]);
+        if (penalty <= 1.25) penalty = 1;
+    }
+    if (penalty*after.first >= before.first || penalty*after.second >= before.second) return false;
     grid.swap(rows);
     return true;
 }

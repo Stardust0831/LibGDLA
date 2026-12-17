@@ -665,6 +665,31 @@ void row_placement() {
     automatic(16,{64,1,1},n,n-1,false);
     automatic(16,{65,1,1},n,n,false);
     automatic(16,{INT_MAX,INT_MAX,INT_MAX},n,n,false);
+    // The automatic policy can admit a remainder only when the saved
+    // traffic pays for the extra work and all devices have room.
+    Directory coefficients;
+    for (const auto& k : keys) if (k[2] < 26) coefficients.emplace(k,0);
+    auto budgeted = [&](int np, std::size_t free, bool expect) {
+        const GwRowBudget budget{free,256,coefficients};
+        // Use the same byte scale for both owners and the grid cost.
+        auto bytes = [&](const Key& k) { return sizeof(std::complex<double>)*orbitals.at(k[0])*orbitals.at(k[1]); };
+        const auto grid = place_3d(keys,np,bytes);
+        auto selected = grid;
+        const bool row = select_gw_rows<std::complex<double>>(keys,selected,np,{64,1,1},
+                                      orbitals,auxiliary,n,n,&budget);
+        if (row!=expect || selected!=(row ? place_gw_rows(keys,np,bytes,true) : grid))
+            throw std::runtime_error("Incorrect memory-aware GW placement");
+    };
+    constexpr std::size_t plentiful = std::size_t(16)<<30;
+    budgeted(8,plentiful,true);
+    budgeted(8,std::size_t(8)<<30,false);
+    budgeted(8,0,false);
+    budgeted(9,plentiful,false); // Insufficient reduction after load penalty.
+    budgeted(12,plentiful,true);
+    budgeted(12,0,false);
+    for (int t=0; t<26; ++t) coefficients.erase({3,7,t,0,0});
+    budgeted(8,plentiful,false);
+    automatic(8,{64,1,1},n,n,false); // Existing unbudgeted placement stays guarded.
     auxiliary.at(3)=512;
     automatic(16,{64,1,1},n,n,false); // A single row exceeds the paired budget.
     for (auto& item : auxiliary) item.second=8;
@@ -1194,7 +1219,13 @@ void checked_spinor_pair(int rank,int ranks) {
         auto p=checked.compact_profile();
         const bool active=pass==0 || pass==2 || pass==4 || pass==7;
         const auto expected=std::size_t((8*ranks*ranks-4*ranks)/2);
-        int bad=(p.mirrored!=(active ? expected : 0) || direct.compact_profile().mirrored ||
+        // Unlike Sigma mirroring, folding W only needs the exact W
+        // relation. Recheck it after replacing W on the same support.
+        unsigned long long folded=p.folded_w;
+        MPI_Allreduce(MPI_IN_PLACE,&folded,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+        int bad=(direct.compact_profile().folded_w || ((pass==5 || pass==8) && folded) ||
+                 (p.reversed_close12 && pass!=5 && pass!=8 && !folded) ||
+                 p.mirrored!=(active ? expected : 0) || direct.compact_profile().mirrored ||
                  p.reused_w!=(pass==1 || pass==3) || (pass<8 && p.reused!=(pass!=0)));
         double error=0;
         auto compare=[&](const Blocks& candidate,const Blocks& reference) {
@@ -1218,7 +1249,7 @@ void checked_spinor_pair(int rank,int ranks) {
         compare(checked.Sigmas,actual[0]);
         MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
         MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
-        if (!rank) std::cout<<"Checked GW pass="<<pass<<" mirrored="<<p.mirrored
+        if (!rank) std::cout<<"Checked GW pass="<<pass<<" mirrored="<<p.mirrored<<" folded_w="<<folded
                             <<" cache="<<p.reused<<" W="<<p.reused_w
                             <<" max_abs="<<error<<" bad="<<bad<<std::endl;
         if (bad) throw std::runtime_error("Incorrect checked spinor GW result or reuse");

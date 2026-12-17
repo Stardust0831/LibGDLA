@@ -525,6 +525,17 @@ must independently satisfy the adjoint relation. Each sign's maximum
 error must be at most 1e-11 and at most 1e-8 times its largest magnitude.
 The check includes self-reversed blocks. It does not require W to be real.
 
+An exactly Hermitian W also allows a smaller remote W buffer on paired
+compact GPU calls, even when G fails the output mirror check. For each
+destination the plan can omit a remote tile if its adjoint is local
+or is already required there. Close22 keeps its original W. Pair11
+forms one adjoint at a time in the existing scratch. Close21 and
+Close12 reconstruct missing tiles for one product panel at a time.
+The transpose includes complex conjugation and preserves FP64 precision.
+Inspect `compact_profile().folded_w` for the local number of omitted
+remote blocks. The original route remains available when a replacement W
+fails the exact check, even if its support and distribution are unchanged.
+
 For native W in compact paired GW, ranks can screen blocks at the source
 and transfer them straight to the final owner. This requires a single
 contributing rank per folded key and at least 64 KiB per block. Local
@@ -566,7 +577,28 @@ estimate is shared by single and paired calls. For each output owner,
 the planner counts X and H rows for distinct first atoms and X rows for
 distinct second atoms (the reversed Close12). It switches from 3D only
 if both the sum and the maximum of these estimated bytes decrease.
-This model estimates reuse, not elapsed time or exact network traffic.
+These footprints are proxies for communication and reuse.
+
+On a plan miss, automatic paired GPU calls with spinor checks and dense
+intermediates can also handle uneven rank groups. This path needs at
+least 16 output blocks per rank on average and C coverage of every atom
+pair. The planner samples the smallest available device memory over the
+communicator with LibDDLA. It budgets full C and W, both signs of G,
+Sigma and its return buffer, the largest two-sign X or H row, and a
+product panel. It takes no credit for W folding. The estimated working
+set must fit in 80% of that minimum. A failed memory query contributes
+zero. This test screens row candidates only. It cannot guarantee that
+the fallback or all transient allocations fit. The decision is cached
+with the plan, including across changes of values on the same support.
+
+For equal-length rows, the smallest rank group determines how many
+tiles a rank must hold even with uniform dimensions. Allow at most
+1.25 times this tile count in average tile bytes. If the worst
+peak-to-mean ratio across owned Sigma, X and H bytes exceeds 1.25,
+multiply both row footprints by that ratio before comparing them with
+3D. Only a reduction of both the total and peak selects rows. In that
+case all three dense intermediate directories use the output owners.
+The user-supplied cost model and explicit layouts keep their own rules.
 
 Use `3d` to retain the original distribution or `row` to request rows
 without the automatic cost test. `compact_profile().row_policy` reports
@@ -577,10 +609,11 @@ blocks. For five atoms and 16 ranks the group sizes are 4, 3, 3, 3 and 3.
 With 64 cells the first group assigns 80 blocks to each rank. Its first
 rank owns all 64 cells for the first partner and 16 for the next partner.
 
-Active symmetry sectors keep the 3D distribution. Each stage also falls
-back to 3D if rows outnumber ranks, a row has fewer keys than its group
-has ranks, or the largest estimated tile storage exceeds 1.25 times the
-mean. This bound covers owned tiles only. Check sampled device peaks,
+Active symmetry sectors keep the 3D distribution. Outside the
+memory-aware automatic selection above, each stage falls back to 3D
+if rows outnumber ranks, a row has fewer keys than its group has ranks,
+or the largest estimated tile storage exceeds 1.25 times the mean.
+This bound covers owned tiles only. Check sampled device peaks,
 including temporary buffers and remote inputs. Changing owners can alter
 roundoff, so compare results by global key across both signs of time.
 Recompile consumers that instantiate the changed headers.
