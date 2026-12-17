@@ -503,6 +503,24 @@ freeing W invalidates the halo even if the new keys match. A new plan,
 a failed contraction or completion of the reuse also drops it. Check
 `compact_profile().reused_w` and measure device peaks across both calls.
 
+For periodic spinor GW, call `check_spinor_pairs()` on every rank before
+`set_parallel` to request adjoint output recovery. The compact paired GPU
+path checks the folded, screened inputs. C must be real and finite, W must
+be exactly Hermitian under atom and cell reversal, and both signs of G
+must independently satisfy the adjoint relation. Each sign's maximum
+error must be at most 1e-11 and at most 1e-8 times its largest magnitude.
+The check includes self-reversed blocks. It does not require W to be real.
+
+For full paired rows with reversed Close12 and no separate Close22 layout,
+the plan caches a mask for the four closing contractions. Full and reduced
+calls use the same input routes, slices and W halo. Each pair keeps one
+original owner. The host receives both complete signed results and the
+first remains available on the device. A failed check, a padded input
+or a reduced symmetry sector retains direct evaluation. Inspect
+`compact_profile().mirrored` for the global count of restored blocks per
+sign. Compare both spin calls including input setup and check `reused_w`
+on the second call.
+
 Compact periodic GPU GW selects a layout when it builds a plan. Set
 `LIBGDLA_PERIODIC_GW_LAYOUT` consistently on all ranks before `set_parallel`.
 The default `auto` considers rows only for complete G, W and output grids

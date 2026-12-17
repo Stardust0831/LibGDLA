@@ -23,6 +23,7 @@ struct ResidentGWProfile {
     std::size_t cached=0,streamed=0,slices=0,green=0;
     bool reused=false,padded=false,row_policy=false;
     bool reused_w=false,reused_x=false,reversed_close12=false;
+    std::size_t mirrored=0;
 };
 
 struct GWInterval {
@@ -464,7 +465,52 @@ private:
     std::array<std::unique_ptr<Arena>,3> halos_;
     std::unique_ptr<Arena> sigma_;
     bool planned_=false,paired_plan_=false,row_policy_=false;
+    // The two spin channels share all input routes and slices. Cache only
+    // the choice of outputs and the corresponding closure work for the
+    // reduced channel. A failed check selects the ordinary work list.
+    std::set<Key> skipped_;
+    std::array<std::vector<unsigned char>,7> omit_;
+    bool reduce_outputs_=false;
     std::unique_ptr<Arena> arena() { return std::make_unique<Arena>(engine_.queue()); }
+
+    // Full rows provide both orientations. Choose one original owner
+    // per pair, preserving the original intermediate and output routes.
+    void plan_mirrors() {
+        const auto& outputs=owners_[Sigma];
+        // Reserve fixed work before assigning either orientation.
+        std::vector<double> load(ranks_);
+        std::vector<std::pair<Key,Key>> pairs;
+        for (const auto& [k,r]:outputs) {
+            const auto other=reversed_key(k,period_);
+            // Model irreducible row work (including Pair11) as 7/8
+            // of one closure. Only the paired closures can move.
+            load[r]+=0.875;
+            if (k==other) ++load[r];
+            if (k<other) {
+                pairs.emplace_back(k,other);
+                if (r==outputs.at(other)) ++load[r];
+            }
+        }
+        for (auto& [first,second]:pairs) {
+            const int a=outputs.at(first),b=outputs.at(second);
+            if (a==b) continue;
+            if (load[a]>load[b]) std::swap(first,second);
+            ++load[outputs.at(first)];
+        }
+        // Move a representative only if the larger load drops.
+        for (int pass=0;pass<8;++pass) {
+            bool moved=false;
+            for (auto& [first,second]:pairs) {
+                const int a=outputs.at(first),b=outputs.at(second);
+                if (load[a]>load[b]+1.) {
+                    --load[a]; ++load[b]; moved=true;
+                    std::swap(first,second);
+                }
+            }
+            if (!moved) break;
+        }
+        for (const auto& p:pairs) skipped_.insert(p.second);
+    }
 
     template<class Emit> void walk(Stage s,Emit emit) const {
         const auto src=input_slot(operands(s).field[0],s);
@@ -733,7 +779,9 @@ private:
     template<class Emit>
     void local_terms(Stage s,const Slice* slice,Emit emit) const {
         const auto index=static_cast<std::size_t>(s);
+        const bool reduce=reduce_outputs_ && output_slot(s)==Sigma;
         auto take=[&](const Term& t) {
+            if (reduce && skipped(t.out)) return;
             if (!slice || slice->keys.count(output_slot(s)==Sigma ? t.input[0] : t.out)) emit(t);
         };
         if (streaming_[index]) {
@@ -743,7 +791,11 @@ private:
                 if (it!=assigned.end() && it->second==rank_) take(t);
             });
         } else if (slice) {
-            for (auto i:slice->tasks[index]) emit(work_[index][i]);
+            for (auto i:slice->tasks[index])
+                if (!reduce || !omit_[index][i]) emit(work_[index][i]);
+        } else if (reduce) {
+            for (std::size_t i=0;i<work_[index].size();++i)
+                if (!omit_[index][i]) emit(work_[index][i]);
         } else for (const auto& t:work_[index]) emit(t);
     }
     std::unique_ptr<Arena> remote_output(const Route* route=nullptr) {
@@ -905,14 +957,17 @@ public:
             halos_[i].reset(); sources_[i]=nullptr;
         }
     }
+    bool skipped(const Key& k) const { return skipped_.count(k)!=0; }
     void invalidate_plan() { planned_=false; }
     std::unique_ptr<Arena> take_result() { return std::move(sigma_); }
     const std::shared_ptr<const Directory>& output_owners() const { return output_owners_; }
     void plan(const Stores& stores,Directory left,Directory right,Directory h,Directory sigma,
-              bool paired,bool row_layout,Verdict& verdict) {
+              bool paired,bool row_layout,Verdict& verdict,bool check_pairs=false) {
         std::array<int,4> fits{};
         planned_=false;
         paired_plan_=paired;
+        skipped_.clear();
+        omit_={};
         row_policy_=row_layout;
         std::vector<unsigned long long> peaks;
         verdict.run([&] {
@@ -943,6 +998,8 @@ public:
                 for (const auto& [k,r]:close22_)
                     routes_[Sigma].add(k,r,owners_[Sigma].at(k),rank_);
             }
+            if (check_pairs && !right_output_.empty() && close22_.empty())
+                plan_mirrors();
             left_.clear(); right_.clear(); pairs_.clear(); shared_.clear();
             // Keep at most 2^20 terms (80 MiB) per stage, plus 32-bit
             // slice indices. Larger stages retain the streaming fallback.
@@ -963,6 +1020,14 @@ public:
                         std::vector<Term>().swap(work_[index]); streaming_[index]=true;
                     } else work_[index].push_back(t);
                 });
+            }
+            if (!skipped_.empty()) {
+                for (auto s:stages) if (output_slot(s)==Sigma) {
+                    auto index=static_cast<std::size_t>(s);
+                    auto& mask=omit_[index];
+                    mask.reserve(work_[index].size());
+                    for (const auto& t:work_[index]) mask.push_back(skipped(t.out));
+                }
             }
             // A row can fit on every device even when the global field
             // exceeds the slice budget. Never choose a local-only schedule.
@@ -1029,7 +1094,7 @@ public:
     // Collective. A failure on any rank throws on every rank and drops the
     // cached plan and inputs, so the next call rebuilds them consistently.
     std::unique_ptr<Arena> run(const Inputs& inputs,Verdict& verdict,
-                               const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr) {
+                               const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr,bool reduce=false) {
         // Count only the existing agreements between stages. Exchanges
         // and planning include their own synchronization in their timers.
         auto agree=[&] {
@@ -1039,6 +1104,8 @@ public:
         try {
             for (const auto& work:work_) profile().cached+=work.size();
             profile().streamed=std::count(streaming_.begin(),streaming_.end(),true);
+            reduce_outputs_=reduce && !skipped_.empty();
+            profile().mirrored=reduce_outputs_ ? skipped_.size() : 0;
             profile().green=owners_[Green].size();
             profile().row_policy=row_policy_;
             profile().reversed_close12=!right_output_.empty();

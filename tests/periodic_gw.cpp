@@ -1018,6 +1018,95 @@ void gw_stars(int rank,int ranks,bool gpu) {
     }
 }
 
+#if DDLA_HAS_GPU
+// Alternate the adjoint and direct schedules on one W. Compare every
+// owner-local block with a full paired contraction using the same inputs.
+void checked_spinor_pair(int rank,int ranks) {
+    using Z=std::complex<double>;
+    using Blocks=Input<Z>;
+    const Cell period{4,2,1};
+    Basis sizes;
+    std::map<int,Point> pos;
+    for (int a=0;a<ranks;++a) {
+        sizes[a]=2;
+        pos[a]={double(a)/ranks,0,0};
+    }
+    PeriodicGW<Z> direct(sizes,sizes),checked(sizes,sizes);
+    checked.check_spinor_pairs();
+    for (auto* s:{&direct,&checked}) {
+        s->use_gpu();
+        s->set_parallel(MPI_COMM_WORLD,pos,lattice,period);
+    }
+    auto coefficients=[&](bool complex) {
+        Blocks c;
+        for (int b=0;b<ranks;++b) {
+            RI::Tensor<Z> t({2,2,2});
+            for (int i=0;i<8;++i) t.ptr()[i]=double(i+rank+2*b+1)/64.;
+            if (complex && rank==0 && b==1) t.ptr()[1]+=Z(0,.125);
+            c[rank][{b,{0,0,0}}]=std::move(t);
+        }
+        return c;
+    };
+    auto field=[&](double factor,bool broken,bool hole=false) {
+        Blocks values;
+        for (int b=0;b<ranks;++b) for (int x=-2;x<2;++x) for (int y=-1;y<=0;++y) {
+            if (hole && rank==0 && b==1 && !x && !y) continue;
+            RI::Tensor<Z> t({2,2});
+            for (int i=0;i<2;++i) for (int j=0;j<2;++j)
+                t.ptr()[2*i+j]=factor*Z(5+rank+b+i+j+x*x+y,rank-b+i-j+(x==-2 ? 0 : x));
+            if (broken && rank==0 && !b && !x && !y) t.ptr()[0]+=Z(0,1.e-6);
+            values[rank][{b,{x,y,0}}]=std::move(t);
+        }
+        return values;
+    };
+    const std::array<std::string,2> names{"p","m"};
+    for (int pass=0;pass<9;++pass) {
+        std::array<Blocks,2> ref,actual;
+        for (auto* s:{&direct,&checked}) {
+            if (pass==0 || pass==6 || pass==7) s->set_Cs(coefficients(pass==6),0);
+            if (pass==4) s->free_Ws();
+            if (pass!=1 && pass!=3)
+                s->set_Ws(field(pass<2 ? 1./128. : -1./128.,pass==5,pass==8),0);
+            s->set_Gs_pair(field(.03125,pass==3),field(-.015625,pass==1),0,names);
+            auto& out=s==&checked ? actual : ref;
+            if (!s->try_cal_Sigmas_pair("","",names,out))
+                throw std::runtime_error("Expected signed GW call");
+        }
+        auto p=checked.compact_profile();
+        const bool active=pass==0 || pass==2 || pass==4 || pass==7;
+        const auto expected=std::size_t((8*ranks*ranks-4*ranks)/2);
+        int bad=(p.mirrored!=(active ? expected : 0) || direct.compact_profile().mirrored ||
+                 p.reused_w!=(pass==1 || pass==3) || (pass<8 && p.reused!=(pass!=0)));
+        double error=0;
+        auto compare=[&](const Blocks& candidate,const Blocks& reference) {
+            if (candidate.size()!=reference.size()) bad=1;
+            for (const auto& [a,row]:reference) {
+                const auto& other=candidate.at(a);
+                if (other.size()!=row.size()) bad=1;
+                for (const auto& [br,t]:row) {
+                    const auto& u=other.at(br);
+                    if (u.data->size()!=t.data->size()) throw std::runtime_error("Bad spinor block");
+                    for (std::size_t i=0;i<t.data->size();++i) {
+                        const double delta=std::abs(t.ptr()[i]-u.ptr()[i]);
+                        if (!(delta<=1.e-10)) bad=1;
+                        error=std::max(error,delta);
+                    }
+                }
+            }
+        };
+        for (int i:{0,1}) compare(actual[i],ref[i]);
+        checked.download_Sigmas();
+        compare(checked.Sigmas,actual[0]);
+        MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        if (!rank) std::cout<<"Checked GW pass="<<pass<<" mirrored="<<p.mirrored
+                            <<" cache="<<p.reused<<" W="<<p.reused_w
+                            <<" max_abs="<<error<<" bad="<<bad<<std::endl;
+        if (bad) throw std::runtime_error("Incorrect checked spinor GW result or reuse");
+    }
+}
+#endif
+
 // On one rank, 1025^2 terms exceed the compact planner's 2^20 term cap.
 void streaming_panel(int rank,int ranks) {
     const char* mode=std::getenv("LIBGDLA_PERIODIC_GW_COMPACT");
@@ -1113,6 +1202,15 @@ int main(int argc,char** argv) {
             }
         }
         if (gpu && ranks==1) streaming_panel(rank,ranks);
+#if DDLA_HAS_GPU
+        if (gpu && (ranks==2 || ranks==4) && std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT") &&
+            std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT"))=="row" &&
+            std::getenv("LIBGDLA_PERIODIC_GW_COMPACT") &&
+            std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_COMPACT"))=="1" &&
+            std::getenv("LIBGDLA_PERIODIC_GW_PAIR") &&
+            std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_PAIR"))=="1")
+            checked_spinor_pair(rank,ranks);
+#endif
         // Unequal AO/aux dimensions and 21 translations exercise both panel
         // tails, transposed complex G and the four-rank Close22 return route.
         if (gpu && std::getenv("LIBGDLA_PERIODIC_GW_COMPACT")) {
