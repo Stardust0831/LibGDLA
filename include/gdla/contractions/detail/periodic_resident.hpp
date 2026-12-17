@@ -442,6 +442,27 @@ inline bool gw_reverse_rows(const Directory& sigma,const Directory& right,
     return columns.size()>rows.size();
 }
 
+// Called only for checked, complete GW rows with reversed Close12.
+// Neighbour counts vary with B. Spread each (A,B) translation range
+// across the ranks already holding X(A,*), without moving Sigma or X.
+// Keep a continuous cursor so row totals still differ by at most one.
+inline Directory interleave_close22(const Directory& sigma) {
+    Directory plan;
+    for (auto first=sigma.begin();first!=sigma.end();) {
+        auto last=first;
+        std::set<int> peers;
+        for (;last!=sigma.end() && last->first[0]==first->first[0];++last)
+            peers.insert(last->second);
+        auto dst=peers.begin();
+        for (;first!=last;++first) {
+            plan.emplace_hint(plan.end(),first->first,*dst);
+            if (++dst==peers.end()) dst=peers.begin();
+        }
+    }
+    if (plan==sigma) return {};
+    return plan;
+}
+
 // Each peak is the largest owner-plus-halo footprint on any rank.
 // Summing the peaks is conservative even when different ranks attain them.
 // Only merge keys before building the task indices and peer routes.
@@ -953,8 +974,11 @@ private:
         };
         local_terms(Stage::Close22,&slice,[&](const Term& t) {
             if (inputs[Coeff]->direct.count(t.input[2])) return;
+            // The shared W fixes both auxiliary dimensions. After
+            // transposing X, the partner AO width alone fixes the
+            // remaining GEMM shapes, even across different atoms.
             if (!panel.empty() && (t.out!=panel.front().out ||
-                t.input[0][1]!=panel.front().input[0][1])) flush();
+                ao_.at(t.input[0][1])!=ao_.at(panel.front().input[0][1]))) flush();
             if (panel.empty()) {
                 const auto& k=t.out;
                 const auto n=count({ao_.at(k[1]),ao_.at(t.input[0][1]),aux_.at(k[0])});
@@ -1063,11 +1087,15 @@ public:
             if (transport_.ccl()) {
                 close22_=close22_layout(owners_[Sigma],owners_[Coeff],owners_[Screened],
                                          owners_[Left],ao_,aux_,period_,ranks_,paired);
+                if (check_pairs && !right_output_.empty() && close22_.empty()) {
+                    // Masks are keyed by global output, independent of the
+                    // worker. Return both signs before any later closure.
+                    plan_mirrors();
+                    close22_=interleave_close22(owners_[Sigma]);
+                }
                 for (const auto& [k,r]:close22_)
                     routes_[Sigma].add(k,r,owners_[Sigma].at(k),rank_);
             }
-            if (check_pairs && !right_output_.empty() && close22_.empty())
-                plan_mirrors();
             left_.clear(); right_.clear(); pairs_.clear(); shared_.clear();
             // Keep at most 2^20 terms (80 MiB) per stage, plus 32-bit
             // slice indices. Larger stages retain the streaming fallback.

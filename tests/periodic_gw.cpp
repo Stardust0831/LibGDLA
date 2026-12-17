@@ -887,6 +887,22 @@ void reduced_close22_schedule() {
         gw_reverse_rows(sector,sector,c,w,2,period,2) ||
         gw_reverse_rows(rows,rows,Directory{},w,2,period,2))
         throw std::runtime_error("Incorrect reversed Close12 selection");
+    if (!interleave_close22(rows).empty())
+        throw std::runtime_error("Single-rank rows need no extra Close22 return");
+    Directory split;
+    for (const auto& [k,r]:rows) split.emplace(k,3*r+(k[1]*32+k[2]+16)/22);
+    const auto rotated=interleave_close22(split);
+    if (rotated.size()!=split.size())
+        throw std::runtime_error("Interleaving lost a Close22 output");
+    int column[2][2][3]{};
+    for (const auto& [k,r]:rotated) {
+        if (!split.count(k) || r/3!=k[0])
+            throw std::runtime_error("Interleaving crossed an X row");
+        ++column[k[0]][k[1]][r%3];
+    }
+    for (const auto& row:column) for (const auto& col:row)
+        for (int n:col) if (n<10 || n>11)
+            throw std::runtime_error("Unbalanced translations in a Close22 column");
     auto mixed=rows;
     mixed.begin()->second=1;
     if (gw_reverse_rows(rows,mixed,c,w,2,period,2) ||
@@ -1331,6 +1347,10 @@ int main(int argc,char** argv) {
             // Cross the eight-slot queue boundary and drain a short final
             // group, then replay with the signs reversed and compare both.
             verify<double>(rank,ranks,{3,3,1},gpu,2,{-1,-1},true,{{3,2},{8,2}});
+            // A fixed W can close against different atoms with equal AO
+            // widths. A five-job limit crosses a nine-image boundary
+            // when the direct path skips images. Also exercise a short tail.
+            verify<std::complex<double>>(rank,ranks,{3,3,1},gpu,5,{-1,-1},true,{{3,2},{8,2}},true);
             // Exercise slot reuse and a short final panel with complex data.
             verify<std::complex<double>>(rank,ranks,{3,3,1},gpu,3,{-1,-1},true,{{3,2},{8,2}});
             verify<double>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);

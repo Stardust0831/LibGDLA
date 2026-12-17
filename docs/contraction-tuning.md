@@ -533,10 +533,10 @@ Multiple contributors or smaller blocks retain packed transfers and
 rank-ordered accumulation. Retained blocks have independent storage and
 undergo the same symmetry checks on either path.
 
-For full paired rows with reversed Close12 and no separate Close22 layout,
-the plan caches a mask for the four closing contractions. Full and reduced
-calls use the same input routes, slices and W halo. Each pair keeps one
-original owner. The host receives both complete signed results and the
+For full paired rows with reversed Close12 and no cost-based Close22
+redistribution, the plan caches a mask for the four closing contractions.
+Full and reduced calls use the same input routes, slices and W halo.
+Each pair keeps one original owner. The host receives both complete signed results and the
 first remains available on the device. A failed check, a padded input
 or a reduced symmetry sector retains direct evaluation. Inspect
 `compact_profile().mirrored` for the global count of restored blocks per
@@ -600,8 +600,8 @@ Sparse G and smaller panels keep the term-by-term schedule. The packed
 products change the order of floating-point additions.
 
 With CCL, complete W and complete C atom-pair coverage, Close22 estimates
-the cost of each output tile. A full output grid keeps the unsplit-column
-requirement. For a reduced sector only the paired path can move
+the cost of each output tile. The cost model on a full output grid
+requires unsplit columns. For a reduced sector only the paired path can move
 tiles. Each retained X row must span all neighbour atoms and translations.
 The planner includes all retained rows in each rank's load. To account for
 short panels it adds the C image count to GEMM work normalized by the
@@ -612,12 +612,20 @@ the maximum load. The paired estimate assumes WC reuse for every term.
 The solver rebuilds the plan when switching between single and paired calls.
 Other stages and the public output distribution keep their original owners.
 
+If the cost model leaves a full checked spinor row in place and Close12
+is reversed, Close22 instead assigns successive translations cyclically
+within the row. This spreads each B site's different C image count across
+the ranks that already hold the row of X. The representative mask follows
+the global key. Both signs return to the original Sigma owner before
+the next closure, even when a spin channel needs direct evaluation.
+
 The [paired sign API](#gamma-gw-and-paired-signs) also supports compact
 periodic GPU GW. Both G fields must have identical nonempty screened keys
 and owners. The paired path shares two products.
 
 * **Close22** uses the same W and C for both signs. For each W key and
-  fixed atom triple, form `Y[s,j,u] = sum_v W[u,v] C[v,s,j]` once. Then
+  partner AO width, form `Y[s,j,u] = sum_v W[u,v] C[v,s,j]` once per
+  image. Consecutive atoms with that width can share a panel. Then
   accumulate `sum_{j,u} X[p,j,u] Y[s,j,u]` for each sign. All transposes
   are ordinary transposes, including for complex input. The two signs use
   the same slices of X keys, including one complete slice when it fits. Each
