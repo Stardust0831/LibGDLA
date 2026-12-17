@@ -24,6 +24,7 @@ struct ResidentGWProfile {
     bool reused=false,padded=false,row_policy=false;
     bool reused_w=false,reused_x=false,reversed_close12=false;
     std::size_t mirrored=0;
+    std::size_t real_pair_terms=0,real_close_terms=0;
 };
 
 struct GWInterval {
@@ -39,9 +40,52 @@ class PeriodicDevice {
     BatchGemm<T> first_,second_,reduce_;
     PinnedHostBuffer<T> units_;
 
-    // The matrices stay on a single ordered stream. Only the pinned
-    // argument lists need distinct storage until their uploads complete.
+    // With strictly real C, C^T W can use one real GEMM on the
+    // interleaved columns [Re W, Im W]. Neither component is dropped.
+    // Only the current real C panel is packed, on the same stream as
+    // its readers. Use the complex path above the scratch limit.
+    bool real_c_=false;
+    ddla::vector<double> real_panel_{queue_};
+    static constexpr std::size_t real_limit=(128u<<20)/sizeof(double);
+
+    struct RealBatch {
+        BatchGemm<double> product;
+        PinnedHostBuffer<ChiCopy> host;
+        ddla::vector<ChiCopy> device;
+        std::size_t used=0,offset=0,largest=0;
+        explicit RealBatch(gpu::Queue q):product(q),host(q),device(q) {}
+        void prepare(std::size_t n) {
+            used=offset=largest=0;
+            host.resize(n);
+            device.resize(n);
+            product.prepare(n,true);
+        }
+        void add(int m,int n,int k,T* c,T* w,T* out,double* storage) {
+            const int words=m*k;  // Checked C tile size.
+            auto* packed=storage+offset;
+            host[used++]={c,packed,{0,0,2},{0,0,1},{1,1,words}};
+            offset+=words;
+            largest=std::max(largest,std::size_t(words));
+            product.add(m,2*n,k,packed,reinterpret_cast<double*>(w),reinterpret_cast<double*>(out));
+        }
+        void launch(gpu::Queue q) {
+#if GDLA_HAS_CHI0_KERNELS
+            gpu::upload(used,host.data(),device.data(),q);
+            copy_chi_tiles(ddla::ddlaGetStream(q),device.data(),used,largest,sizeof(double));
+            product.launch();
+#else
+            throw std::logic_error("Packing real coefficients requires the tile copy kernel");
+#endif
+        }
+    };
+    // Matrix scratch uses one ordered stream. Keep argument lists and
+    // copy descriptors separate until their asynchronous uploads finish.
     struct PairArgs {
+        std::optional<RealBatch> real;
+        void prepare_real(gpu::Queue q,std::size_t n) {
+            if (!real) real.emplace(q);
+            real->prepare(n);
+        }
         BatchGemm<T> cw,apply,reduce;
         explicit PairArgs(gpu::Queue q):cw(q),apply(q),reduce(q) {}
     };
@@ -55,6 +99,9 @@ class PeriodicDevice {
         gpu::upload(n,units_.data(),ones_.data(),queue_);
     }
 public:
+    void use_real_coeff(bool enabled) {
+        real_c_=enabled && GDLA_HAS_CHI0_KERNELS && std::is_same_v<T,std::complex<double>>;
+    }
     ResidentGWProfile profile;
     gpu::Queue queue() const { return queue_; }
     using View=typename Loop3Arena<T>::View;
@@ -63,6 +110,7 @@ public:
 
     // Flush only after the last synchronized products call of a stage.
     void release_work() {
+        real_panel_.reset();
         tmp_.reset();
         partials_.reset();
     }
@@ -86,28 +134,37 @@ public:
         const auto& w=panel.front().input[1];
         auto b=view(W,w);
         const auto v=b.shape[1];
-        std::size_t words=0;
+        std::size_t words=0,packed=0;
         for (const auto& t:panel) {
             const auto& dims=view(C,t.input[0]).shape;
             words+=dims[1]*dims[2]*v;
+            if (real_c_) packed+=dims[0]*dims[1]*dims[2];
         }
         // Both GEMMs of a panel precede the next scratch write. Fence
         // before growing scratch or reusing any asynchronous upload.
-        if (pending_pairs_==pair_args_.size() || words>tmp_.capacity()) finish_pairs();
+        const bool real=other_g && packed && packed<=real_limit && v<=INT_MAX/2;
+        if (pending_pairs_==pair_args_.size() || words>tmp_.capacity() ||
+            (real && packed>real_panel_.capacity())) finish_pairs();
         if (words>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
         tmp_.resize(words);
         auto& slot=pair_args_[pending_pairs_];
         if (other_g && !slot) slot.emplace(queue_);
         auto& cw=other_g ? slot->cw : first_;
         auto& apply=other_g ? slot->apply : second_;
-        cw.prepare(panel.size(),true);
+        if (real) {
+            if (packed>real_panel_.capacity()) real_panel_.reset();
+            real_panel_.resize(packed);
+            slot->prepare_real(queue_,panel.size());
+            profile.real_pair_terms+=panel.size();
+        } else cw.prepare(panel.size(),true);
         apply.prepare((other_g ? 2 : 1)*panel.size(),true);
         auto g=view(G,w);
         auto* tmp=tmp_.data();
         for (const auto& t:panel) {
             const auto a=view(C,t.input[0]);
             const auto p=a.shape[1],j=a.shape[2];
-            cw.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
+            if (real) slot->real->add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp,real_panel_.data());
+            else cw.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
             apply.add(j*v,g.shape[1],p,tmp,g.ptr,output(t.out).ptr);
             // Both signs consume the same C^T W before the scratch is reused.
             if (other_g) apply.add(j*v,g.shape[1],p,tmp,other_g,other_h(t.out).ptr);
@@ -117,7 +174,8 @@ public:
         // Count the slot before launching so an exception after the
         // first upload also drains the queue before the arenas unwind.
         if (other_g) ++pending_pairs_;
-        cw.launch();
+        if (real) slot->real->launch(queue_);
+        else cw.launch();
         apply.launch(T(1));
         if (!other_g) gpu::sync(queue_);
     }
@@ -133,10 +191,13 @@ public:
         const auto j=input(panel.front())[0].shape[2];
         const auto width=count({s,j,u}),elements=count(plus.shape);
         const auto nt=n*width,np=2*n*elements;
+        const std::size_t packed=n*s*j*v;
+        const bool real=real_c_ && packed<=real_limit && u<=INT_MAX/2;
         // A later panel may overwrite workspace in stream order. Reallocation
         // and reuse of pinned upload buffers require a completed queue.
         if (pending_pairs_==pair_args_.size() || nt>tmp_.capacity() ||
-            np>partials_.capacity() || n>ones_.size()) finish_pairs();
+            np>partials_.capacity() || n>ones_.size() ||
+            (real && packed>real_panel_.capacity())) finish_pairs();
         auto& slot=pair_args_[pending_pairs_];
         if (!slot) slot.emplace(queue_);
         if (nt>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
@@ -144,14 +205,20 @@ public:
         tmp_.resize(nt);
         partials_.resize(np);
         ensure_ones(n);
-        slot->cw.prepare(n,true);
+        if (real) {
+            if (packed>real_panel_.capacity()) real_panel_.reset();
+            real_panel_.resize(packed);
+            slot->prepare_real(queue_,n);
+            profile.real_close_terms+=n;
+        } else slot->cw.prepare(n,true);
         slot->apply.prepare(2*n,false,true);
         slot->reduce.prepare(2);
         for (std::size_t i=0;i<n;++i) {
             const auto [x,y,c]=input(panel[i]);
             auto* wc=tmp_.data()+i*width;
             // [s*j,u] = C[v,s*j]^T W[u,v]^T, then X[p,j*u] WC[s,j*u]^T.
-            slot->cw.add(s*j,u,v,c.ptr,w.ptr,wc);
+            if (real) slot->real->add(s*j,u,v,c.ptr,w.ptr,wc,real_panel_.data());
+            else slot->cw.add(s*j,u,v,c.ptr,w.ptr,wc);
             slot->apply.add(p,s,j*u,x.ptr,wc,partials_.data()+i*elements);
             slot->apply.add(p,s,j*u,y.ptr,wc,partials_.data()+(n+i)*elements);
         }
@@ -159,7 +226,8 @@ public:
         slot->reduce.add(1,elements,int(n),ones_.data(),partials_.data()+n*elements,minus.ptr);
         GWInterval timer{profile.products};
         ++pending_pairs_;
-        slot->cw.launch();
+        if (real) slot->real->launch(queue_);
+        else slot->cw.launch();
         slot->apply.launch();
         slot->reduce.launch(T(1));
     }
@@ -1094,7 +1162,9 @@ public:
     // Collective. A failure on any rank throws on every rank and drops the
     // cached plan and inputs, so the next call rebuilds them consistently.
     std::unique_ptr<Arena> run(const Inputs& inputs,Verdict& verdict,
-                               const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr,bool reduce=false) {
+                               const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr,
+                               bool reduce=false,bool real_coeff=false) {
+        engine_.use_real_coeff(real_coeff);
         // Count only the existing agreements between stages. Exchanges
         // and planning include their own synchronization in their timers.
         auto agree=[&] {

@@ -1057,7 +1057,8 @@ private:
             compact_gw_->profile().padded = padded;
             auto other = compact_gw_->run({gw.a->device.get(), gw.w->device.get(), gw.g->device.get()},
                                           verdict, gw_stars_, restored_x_,
-                                          partner ? partner->device.get() : nullptr,mirrors);
+                                          partner ? partner->device.get() : nullptr,mirrors,
+                                          partner && gw.a==gw.b && gw.a->real);
             auto first = compact_gw_->take_result();
             if (download) {
                 Native result;

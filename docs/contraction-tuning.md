@@ -521,6 +521,20 @@ or a reduced symmetry sector retains direct evaluation. Inspect
 sign. Compare both spin calls including input setup and check `reused_w`
 on the second call.
 
+The same check identifies strictly real, finite C after folding. On a
+paired complex GPU call the Pair11 and shared Close22 panels can then
+multiply real C by the interleaved real and imaginary columns of W with
+one FP64 GEMM. This also works for a non-Hermitian W and for a channel
+that computes both orientations. It does not change the transposes,
+the direct Close22 terms, or the complex accumulation of either sign.
+If any rank has a nonzero imaginary coefficient, both stages use complex
+products. An individual panel also uses complex products if packing C
+would exceed 128 MiB or doubling the column count would overflow the
+BLAS integer. The real panel is shared on one stream and released with
+the other GEMM scratch. The profile reports local counts in
+`real_pair_terms` and `real_close_terms`. Sum them over ranks for each
+call. Include packing and both signed products in performance comparisons.
+
 Compact periodic GPU GW selects a layout when it builds a plan. Set
 `LIBGDLA_PERIODIC_GW_LAYOUT` consistently on all ranks before `set_parallel`.
 The default `auto` considers rows only for complete G, W and output grids

@@ -1019,6 +1019,68 @@ void gw_stars(int rank,int ranks,bool gpu) {
 }
 
 #if DDLA_HAS_GPU
+// Non-symmetric complex W forces both orientations to be computed.
+// Exercise unequal auxiliary widths and both a short panel and a queue
+// rollover. The complex input on one rank must veto the entire fast path.
+void checked_real_products(int rank,int ranks) {
+    using Z=std::complex<double>;
+    const Cell period{5,4,1};
+    const Basis sizes{{3,3},{8,2}};
+    PeriodicGW<Z> reference(sizes,aux,3),candidate(sizes,aux,3);
+    candidate.check_spinor_pairs();
+    const std::array<std::string,2> signs{"p","m"};
+    for (auto* s:{&reference,&candidate}) {
+        s->use_gpu();
+        s->set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        s->set_Ws(fixture<Z>(1,rank,ranks,period,false,true,sizes),0);
+        s->set_Gs_pair(fixture<Z>(2,rank,ranks,period,false,true,sizes),
+                       fixture<Z>(3,rank,ranks,period,false,true,sizes),0,signs);
+    }
+    for (int pass=0;pass<3;++pass) {
+        auto c=fixture<Z>(0,rank,ranks,period,false,true,sizes,true);
+        for (auto& [a,row]:c)
+            for (auto& [br,t]:row)
+                for (auto& z:*t.data) z=Z(z.real()/8.,0.);
+        if (pass==1 && rank==0) c.begin()->second.begin()->second.ptr()[0]+=Z(0.,.015625);
+        std::array<Input<Z>,2> direct,actual;
+        const auto order=pass==2 ? std::array<std::string,2>{"m","p"} : signs;
+        for (auto* s:{&reference,&candidate}) {
+            s->set_Cs(c,0);
+            if (!s->try_cal_Sigmas_pair("","",order,s==&reference ? direct : actual))
+                throw std::runtime_error("Expected two-signed periodic GW products");
+        }
+        const auto p=candidate.compact_profile();
+        const auto ref=reference.compact_profile();
+        int bad=p.mirrored || ref.real_pair_terms || ref.real_close_terms;
+        unsigned long long terms[2]={p.real_pair_terms,p.real_close_terms};
+        MPI_Allreduce(MPI_IN_PLACE,terms,2,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+        for (auto n:terms)
+            if (bool(n)!=(pass!=1 && GDLA_HAS_CHI0_KERNELS)) bad=1;
+        double error=0;
+        for (int i:{0,1}) {
+            if (direct[i].size()!=actual[i].size()) bad=1;
+            for (const auto& [a,row]:direct[i]) {
+                if (row.size()!=actual[i].at(a).size()) bad=1;
+                for (const auto& [br,t]:row) {
+                    const auto& other=actual[i].at(a).at(br);
+                    if (other.data->size()!=t.data->size())
+                        throw std::runtime_error("Mismatched paired output size");
+                    for (std::size_t j=0;j<t.data->size();++j) {
+                        const auto diff=std::abs(other.ptr()[j]-t.ptr()[j]);
+                        if (!(diff<=1.e-10)) bad=1;
+                        error=std::max(error,diff);
+                    }
+                }
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+        if (!rank) std::cout<<"Real C pass="<<pass<<" pair="<<terms[0]<<" close="<<terms[1]
+                            <<" max_abs="<<error<<" bad="<<bad<<std::endl;
+        if (bad) throw std::runtime_error("Invalid paired real-coefficient dispatch or result");
+    }
+}
+
 // Alternate the adjoint and direct schedules on one W. Compare every
 // owner-local block with a full paired contraction using the same inputs.
 void checked_spinor_pair(int rank,int ranks) {
@@ -1209,7 +1271,10 @@ int main(int argc,char** argv) {
             std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_COMPACT"))=="1" &&
             std::getenv("LIBGDLA_PERIODIC_GW_PAIR") &&
             std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_PAIR"))=="1")
+        {
             checked_spinor_pair(rank,ranks);
+            checked_real_products(rank,ranks);
+        }
 #endif
         // Unequal AO/aux dimensions and 21 translations exercise both panel
         // tails, transposed complex G and the four-rank Close22 return route.
