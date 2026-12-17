@@ -405,6 +405,21 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         const std::size_t row=std::size_t(b.ao)*b.width;
         auto [target,fill]=blas_.right_slot(b.left.data(),std::size_t(b.aux)*row);
         if (!fill) return target;
+        // The closure still consumes complex C. Write real components
+        // at stride two into a zeroed complex right panel.
+        if (blas_.real_c) {
+            const auto aux=std::size_t(b.aux);
+            const double* r=blas_.real_left(b.left.data(),aux*row);
+            pending_=true;
+            ddla::DDLA_CHECK(ddla::ddlaMemset(queue_,target,0,aux*row*sizeof(T)));
+            transposes.clear();
+            for (std::size_t u=0;u<aux;++u)
+                transposes.add({r+u*row,target+u,{std::size_t(b.width),1,1},
+                                {2*aux,2*std::size_t(b.ao)*aux,2},{b.ao,b.width,1}});
+            transposes.launch(sizeof(double));
+            sync();
+            return target;
+        }
         const T* left=blas_.resident_left(b.left.data(),std::size_t(b.aux)*row);
         pending_=true;
         transposes.clear();

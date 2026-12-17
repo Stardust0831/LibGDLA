@@ -197,7 +197,7 @@ void checked_spinor(int rank,int ranks,bool gpu) {
     configure(solver,gpu,Layout::automatic,Symmetry::off);
     solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
     enum Case { Adjoint, Skew, Mixed, Broken, ComplexC, Missing };
-    for (Case test:{Adjoint,Skew,Mixed,Broken,ComplexC,Missing,Skew}) {
+    for (Case test:{Adjoint,Skew,Mixed,Broken,ComplexC,Missing,Skew,ComplexC,Adjoint}) {
         auto field=[&](int f,int r,int n) {
             auto g=fixture<Z>(f,r,n,period,false);
             if (f==0) return test==ComplexC ? g : real_part<Z>(std::move(g));

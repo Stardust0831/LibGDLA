@@ -262,7 +262,7 @@ public:
         if constexpr (!std::is_floating_point_v<T>) {
             for (const auto& [k,t]:store.local)
                 real=real && std::all_of(t.ptr(),t.ptr()+periodic_detail::count(t.shape),
-                                         [](const T& x){return x.imag()==0;});
+                                         [](const T& x){return x.imag()==0 && std::isfinite(x.real());});
             MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
         }
         // Allocate the map node before any rank changes its inputs. Moving the
@@ -354,6 +354,7 @@ private:
         require(comm_->value,cs_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
                 "Missing periodic chi0 input");
         const auto& c_input=cs_.at(names[0]);
+        blas_->real_c=std::is_same_v<T,std::complex<double>> && c_input.real;
         const auto& cs_store=c_input.store;
         const auto& pos_store=positive_.at(names[1]);
         const auto& neg_store=negative_.at(names[2]);

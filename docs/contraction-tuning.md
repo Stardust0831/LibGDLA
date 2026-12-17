@@ -221,6 +221,16 @@ half-products intact. Inspect `transpose_symmetry`, `conjugate` and the local
 `mirrored` count. The rank computing a mirror pair returns both blocks, so
 compare outputs by global key across ranks.
 
+For complex FP64 GPU half-products, a collective check on folded C
+selects a real coefficient cache when every coefficient is finite and
+has zero imaginary part. Each G panel uses twice as many real rows
+to keep its real and imaginary components in one DGEMM. A panel whose
+doubled row count would overflow the BLAS integer uses complex GEMM.
+The closure still reads complex C, reconstructed at stride two in a
+zeroed right panel. Replacing or freeing C invalidates both caches.
+Temporary host packing is limited to 8 MiB. This optimization does
+not require a mirror relation between Green functions.
+
 The collective `cal_chi0s_spinor()` checks the folded and screened G
 fields on every call. It requires real C and matching reversed support
 at each sign. If both fields are Hermitian it returns adjoint mirrors.
