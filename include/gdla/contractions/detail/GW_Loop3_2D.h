@@ -61,7 +61,7 @@ public:
     }
     void set_parallel(const MPI_Comm &comm, const std::map<int, Position> &positions,
                       const std::array<Position, 3> &lattice, const Cell &period) {
-        mpi_dense_pair_ = false;
+        mpi_dense_pair_ = PairMode::Disabled;
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         mpi_dense_cache_enabled_ = false;
         mpi_dense_coefficients_.reset();
@@ -120,13 +120,15 @@ public:
                 int enabled = 0;
                 if (grid_->rank() == 0) {
                     const char* opt = std::getenv("GDLA_MPI_DENSE_PAIR");
-                    enabled = opt && std::string_view(opt) == "1" && grid_->atoms().size() <= 256
-                           && std::all_of(ao_.begin(), ao_.end(), [](const auto& e) { return e.second == 13; })
-                           && std::all_of(aux_.begin(), aux_.end(), [](const auto& e) { return e.second == 61; });
+                    const bool supported = Pair2D::supports_mpi_dense_pair(*grid_, ao_, aux_);
+                    if (supported && !opt)
+                        enabled = static_cast<int>(PairMode::Automatic);
+                    if (supported && opt && std::string_view(opt) == "1")
+                        enabled = static_cast<int>(PairMode::Enabled);
                 }
                 MPI_Bcast(&enabled, 1, MPI_INT, 0, grid_->comm());
-                mpi_dense_pair_ = enabled != 0;
-                if (mpi_dense_pair_) {
+                mpi_dense_pair_ = static_cast<PairMode>(enabled);
+                if (mpi_dense_pair_ != PairMode::Disabled) {
                     int cache = 0;
                     if (grid_->rank() == 0) {
                         const char* value = std::getenv("GDLA_MPI_DENSE_CACHE_C");
@@ -217,7 +219,8 @@ public:
     bool can_try_Sigmas_pair() const {
         if (periodic_) return periodic_->can_try_Sigmas_pair();
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
-        return mpi_dense_pair_ || (block_gpu_ && uses_dense_blocks() && grid_->size() == 1);
+        return mpi_dense_pair_ != PairMode::Disabled ||
+               (block_gpu_ && uses_dense_blocks() && grid_->size() == 1);
 #else
         return false;
 #endif
@@ -234,16 +237,20 @@ public:
         const auto& w = field("Ws_" + w_name);
         const auto& g0 = field("Gs_" + g_names[0]);
         const auto& g1 = field("Gs_" + g_names[1]);
+        if (mpi_dense_cache_enabled_ && mpi_dense_c_name_ != c_name) {
+            mpi_dense_coefficients_.reset();
+            mpi_dense_c_name_ = c_name;
+        }
         std::array<Tiles,2> tiles;
         bool ran;
-        if (mpi_dense_cache_enabled_) {
-            if (mpi_dense_c_name_ != c_name) {
-                mpi_dense_coefficients_.reset();
-                mpi_dense_c_name_ = c_name;
-            }
+        if (mpi_dense_pair_ == PairMode::Automatic) {
+            auto *cache = mpi_dense_cache_enabled_ ? &mpi_dense_coefficients_ : nullptr;
+            ran = Pair2D::try_contract_mpi_dense_auto_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles, cache);
+            if (!ran) mpi_dense_coefficients_.reset();
+        } else if (mpi_dense_cache_enabled_) {
             ran = Pair2D::try_contract_mpi_dense_cached_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
                                                                     mpi_dense_coefficients_);
-        } else if (mpi_dense_pair_) {
+        } else if (mpi_dense_pair_ != PairMode::Disabled) {
             ran = Pair2D::try_contract_mpi_dense_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles);
         } else {
             ran = Pair2D::try_contract_dense_fixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
@@ -295,7 +302,8 @@ private:
     std::unique_ptr<PeriodicGW<double>> periodic_;
     bool selected_ = false, force_periodic_ = false;
     bool gpu_requested_ = false, resident_requested_ = false, prefer_compact_ = false;
-    bool mpi_dense_pair_ = false;
+    enum class PairMode : unsigned char { Disabled, Enabled, Automatic };
+    PairMode mpi_dense_pair_ = PairMode::Disabled;
     int edge_ = 64;
     int tiles_per_panel_ = 1;
     bool overlap_panels_ = false;

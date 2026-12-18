@@ -11,6 +11,7 @@
 #include <array>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -52,7 +53,7 @@ class PanelGroups {
     const int device_;
     std::array<ncclComm_t, 2> group_{};
     bool enabled_ = false;
-    ncclComm_t transpose_ = nullptr;
+    std::map<int, ncclComm_t> transpose_groups_;
 
   public:
     PanelGroups(const Grid &grid, int device) : comm_(grid.comm()), device_(device) {
@@ -82,7 +83,8 @@ class PanelGroups {
             MPI_Abort(comm_, 74);
         for (auto comm : group_)
             if (comm && ncclCommDestroy(comm) != ncclSuccess) MPI_Abort(comm_, 74);
-        if (transpose_ && ncclCommDestroy(transpose_) != ncclSuccess) MPI_Abort(comm_, 74);
+        for (const auto &[peer, comm] : transpose_groups_)
+            if (comm && ncclCommDestroy(comm) != ncclSuccess) MPI_Abort(comm_, 74);
         if (current != device_ && GPU_RUNTIME(SetDevice)(current) != gpu::success)
             MPI_Abort(comm_, 74);
     }
@@ -97,7 +99,8 @@ class PanelGroups {
 
     void exchange_transpose(int rank, int peer, const double *send, double *recv, size_t words) {
         const int local = rank < peer ? 0 : 1;
-        if (!transpose_) {
+        auto &transpose = transpose_groups_[peer];
+        if (!transpose) {
             ncclUniqueId id;
             if (local == 0) {
                 check_rccl(ncclGetUniqueId(&id));
@@ -105,11 +108,11 @@ class PanelGroups {
             } else {
                 check_mpi(MPI_Recv(&id, sizeof(id), MPI_BYTE, peer, 0, comm_, MPI_STATUS_IGNORE));
             }
-            check_rccl(ncclCommInitRank(&transpose_, 2, id, local));
+            check_rccl(ncclCommInitRank(&transpose, 2, id, local));
         }
         check_rccl(ncclGroupStart());
-        const auto sent = ncclSend(send, words, ncclDouble, 1 - local, transpose_, 0);
-        const auto received = ncclRecv(recv, words, ncclDouble, 1 - local, transpose_, 0);
+        const auto sent = ncclSend(send, words, ncclDouble, 1 - local, transpose, 0);
+        const auto received = ncclRecv(recv, words, ncclDouble, 1 - local, transpose, 0);
         const auto finished = ncclGroupEnd();
         check_rccl(sent);
         check_rccl(received);
