@@ -510,8 +510,9 @@ Compact execution stores one coefficient layout and reorders it on the DDLA
 stream using one block of scratch. CCL sends rotate over peers so the outgoing
 buffer fits the largest noncontiguous message. Temporary product panels are released before
 intermediate exchanges. Pair11 normally releases the screened interaction
-halo. On multiple ranks with paired row placement, unsliced H and one
-shared X slice, the solver can keep it for one additional call. Every
+halo. Paired row execution on multiple ranks can retain it across two
+spin channels when H is unsliced and X uses one shared slice, or when
+each of the two passes described below handles complete rows. Every
 rank must still hold the same W input it used previously. Replacing or
 freeing W invalidates the halo even if the new keys match. A new plan,
 a failed contraction or completion of the reuse also drops it. Check
@@ -568,10 +569,13 @@ the other GEMM scratch. The profile reports local counts in
 `real_pair_terms` and `real_close_terms`. Sum them over ranks for each
 call. Include packing and both signed products in performance comparisons.
 
+#### Automatic compact GW placement
+
 Compact periodic GPU GW selects a layout when it builds a plan. Set
 `LIBGDLA_PERIODIC_GW_LAYOUT` consistently on all ranks before `set_parallel`.
 The default `auto` considers rows only for complete G, W and output grids
-with at least two atoms and at least one rank per atom. The full two-sign
+with at least two atoms. Normally each atom needs at least one rank.
+The budgeted planner can also share one extra row. The full two-sign
 X field must exceed 2 GiB while each two-sign X and H row fits. This
 estimate is shared by single and paired calls. For each output owner,
 the planner counts X and H rows for distinct first atoms and X rows for
@@ -591,8 +595,36 @@ zero. This test screens row candidates only. It cannot guarantee that
 the fallback or all transient allocations fit. The decision is cached
 with the plan, including across changes of values on the same support.
 
-For equal-length rows, the smallest rank group determines how many
-tiles a rank must hold even with uniform dimensions. Allow at most
+If there is exactly one more atom than ranks and at least three ranks,
+the planner counts each rank's already resident W payload toward its
+capacity before taking the minimum, capped at total device memory.
+The estimate includes the full W and retains the 20% reserve. A zero
+memory reading stays zero. Each rank can then own one private row. The
+last atom's sorted (partner, cell) blocks go round-robin to all ranks.
+For five atoms and four ranks with 64 cells, each rank gets 320 private
+blocks and 80 shared-row blocks. Reject the layout if the largest owned
+Sigma, X or H load exceeds 1.25 times its mean. The footprint estimate
+accounts for returning Close12 results from the reversed owners.
+
+When CCL routes Close12 in reverse and Close22 stays on its owners,
+process the private rows first and the shared row second. Each pass
+preserves the full X row for both signs through Close22 and Close21.
+The output rows are disjoint. The existing per-row 2 GiB check still
+applies. Other plans keep their normal slice and reuse checks.
+
+For these two passes, strictly real C may stay in FP64 on the device
+between calls. Pair11 and shared Close22 read it directly. Packed C×G
+fills only the real lanes of its zeroed coefficient panel. Complex
+closures expand one atom row at a time and reuse it across batches.
+`compact_profile().resident_real_words` counts local plus imported
+FP64 coefficients. A changed route restores the original complex
+exchange format before sending. Include this setup and the temporary
+complex row in memory measurements. See the [four-device Bi₂Se₃
+comparison](periodic-gw-bi2se3.md) for complete and replay measurements.
+
+For equal-length rows with at least one rank per atom, the smallest
+rank group determines how many tiles a rank must hold even with uniform
+dimensions. Allow at most
 1.25 times this tile count in average tile bytes. If the worst
 peak-to-mean ratio across owned Sigma, X and H bytes exceeds 1.25,
 multiply both row footprints by that ratio before comparing them with
@@ -602,8 +634,8 @@ The user-supplied cost model and explicit layouts keep their own rules.
 
 Use `3d` to retain the original distribution or `row` to request rows
 without the automatic cost test. `compact_profile().row_policy` reports
-the policy used by the current plan, including on cache hits. With rows,
-each first atom gets a disjoint group of ranks. The group splits the sorted
+the policy used by the current plan, including on cache hits. With enough
+ranks, each first atom gets a disjoint group of ranks. The group splits the sorted
 (partner atom, cell) sequence into consecutive ranges of whole matrix
 blocks. For five atoms and 16 ranks the group sizes are 4, 3, 3, 3 and 3.
 With 64 cells the first group assigns 80 blocks to each rank. Its first
@@ -620,9 +652,10 @@ Recompile consumers that instantiate the changed headers.
 
 In row mode the compact planner also checks the local footprint of each
 intermediate, including all receive tiles and both signs when live together.
-If every rank fits within the existing 2 GiB intermediate budget, that
-field can run without subdivision. Otherwise all ranks retain the global
-slicing rule for that field. This limit excludes other live fields, send
+The two-pass plan above checks complete rows individually. For other
+plans a field runs without subdivision if it fits the existing 2 GiB
+intermediate budget on every rank. Otherwise all ranks retain the same
+global cuts. This limit excludes other live fields, send
 buffers, products and library workspaces.
 
 For a complete periodic G, compact LeftCG and RightCG can concatenate
@@ -677,9 +710,9 @@ and owners. The paired path shares two products.
   central atom, blocks exceeding 16 times the upper median of these
   maxima keep the original XW order. This heuristic changes the order
   of operations only. No terms are discarded. When a complete paired
-  X fits in one row slice and the single-sign left plan is unsliced, the
-  solver restores both X layouts in place for these terms and Close21.
-  It releases both before starting RightCG. Other plans rebuild X one
+  X fits in one slice or the two-pass plan keeps whole rows together,
+  the solver can restore both X layouts in place for these terms and
+  Close21. It releases both before RightCG. Other plans rebuild X one
   sign at a time. Check `compact_profile().reused_x` for this choice.
   Both Close22 contributions reach the output owner
   before Close21 begins. The XW contribution is added to the WC result.
@@ -693,8 +726,9 @@ and owners. The paired path shares two products.
   paired rows and CCL, the owner of (B, A, −R) can compute this term
   and send back only the AO contribution. This requires matching right
   and output placements on full grids, all C atom pairs, at least 16
-  outputs per rank on average, and one first atom per active rank. At
-  least one rank must otherwise need multiple right rows. The original
+  outputs per rank on average, and one first atom per active rank
+  (up to two with the budgeted extra row). The reversal must reduce the
+  total number of right rows consumed across ranks. The original
   output owner adds each contribution to its previous sum. The new
   grouping can change roundoff. Check `compact_profile().reversed_close12`
   and compare complex outputs by global key.

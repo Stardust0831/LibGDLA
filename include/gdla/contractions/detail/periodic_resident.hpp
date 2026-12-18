@@ -24,6 +24,7 @@ struct ResidentGWProfile {
     bool reused=false,padded=false,row_policy=false;
     bool reused_w=false,reused_x=false,reversed_close12=false;
     std::size_t mirrored=0,folded_w=0;
+    std::size_t resident_real_words=0;
     std::size_t real_pair_terms=0,real_close_terms=0;
 };
 
@@ -42,9 +43,9 @@ class PeriodicDevice {
 
     // With strictly real C, C^T W can use one real GEMM on the
     // interleaved columns [Re W, Im W]. Neither component is dropped.
-    // Only the current real C panel is packed, on the same stream as
-    // its readers. Use the complex path above the scratch limit.
-    bool real_c_=false;
+    // Reuse verified resident FP64 blocks directly. For complex storage,
+    // pack only the current C panel and cap the scratch size.
+    bool real_c_=false,resident_real_=false;
     ddla::vector<double> real_panel_{queue_};
     static constexpr std::size_t real_limit=(128u<<20)/sizeof(double);
 
@@ -60,7 +61,11 @@ class PeriodicDevice {
             device.resize(n);
             product.prepare(n,true);
         }
-        void add(int m,int n,int k,T* c,T* w,T* out,double* storage) {
+        void add(int m,int n,int k,T* c,T* w,T* out,double* storage,double* direct) {
+            if (direct) {
+                product.add(m,2*n,k,direct,reinterpret_cast<double*>(w),reinterpret_cast<double*>(out));
+                return;
+            }
             const int words=m*k;  // Checked C tile size.
             auto* packed=storage+offset;
             host[used++]={c,packed,{0,0,2},{0,0,1},{1,1,words}};
@@ -70,8 +75,10 @@ class PeriodicDevice {
         }
         void launch(gpu::Queue q) {
 #if GDLA_HAS_CHI0_KERNELS
-            gpu::upload(used,host.data(),device.data(),q);
-            copy_chi_tiles(ddla::ddlaGetStream(q),device.data(),used,largest,sizeof(double));
+            if (used) {
+                gpu::upload(used,host.data(),device.data(),q);
+                copy_chi_tiles(ddla::ddlaGetStream(q),device.data(),used,largest,sizeof(double));
+            }
             product.launch();
 #else
             throw std::logic_error("Packing real coefficients requires the tile copy kernel");
@@ -99,7 +106,8 @@ class PeriodicDevice {
         gpu::upload(n,units_.data(),ones_.data(),queue_);
     }
 public:
-    void use_real_coeff(bool enabled) {
+    void use_real_coeff(bool enabled,bool resident) {
+        resident_real_=resident;
         real_c_=enabled && GDLA_HAS_CHI0_KERNELS && std::is_same_v<T,std::complex<double>>;
     }
     ResidentGWProfile profile;
@@ -138,11 +146,11 @@ public:
         for (const auto& t:panel) {
             const auto& dims=view(C,t.input[0]).shape;
             words+=dims[1]*dims[2]*v;
-            if (real_c_) packed+=dims[0]*dims[1]*dims[2];
+            if (real_c_ && !resident_real_) packed+=dims[0]*dims[1]*dims[2];
         }
         // Both GEMMs of a panel precede the next scratch write. Fence
         // before growing scratch or reusing any asynchronous upload.
-        const bool real=other_g && packed && packed<=real_limit && v<=INT_MAX/2;
+        const bool real=other_g && (packed || resident_real_) && packed<=real_limit && v<=INT_MAX/2;
         if (pending_pairs_==pair_args_.size() || words>tmp_.capacity() ||
             (real && packed>real_panel_.capacity())) finish_pairs();
         if (words>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
@@ -163,7 +171,7 @@ public:
         for (const auto& t:panel) {
             const auto a=view(C,t.input[0]);
             const auto p=a.shape[1],j=a.shape[2];
-            if (real) slot->real->add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp,real_panel_.data());
+            if (real) slot->real->add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp,real_panel_.data(),a.real);
             else cw.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
             apply.add(j*v,g.shape[1],p,tmp,g.ptr,output(t.out).ptr);
             // Both signs consume the same C^T W before the scratch is reused.
@@ -191,7 +199,7 @@ public:
         const auto j=input(panel.front())[0].shape[2];
         const auto width=count({s,j,u}),elements=count(plus.shape);
         const auto nt=n*width,np=2*n*elements;
-        const std::size_t packed=n*s*j*v;
+        const std::size_t packed=resident_real_ ? 0 : n*s*j*v;
         const bool real=real_c_ && packed<=real_limit && u<=INT_MAX/2;
         // A later panel may overwrite workspace in stream order. Reallocation
         // and reuse of pinned upload buffers require a completed queue.
@@ -217,7 +225,7 @@ public:
             const auto [x,y,c]=input(panel[i]);
             auto* wc=tmp_.data()+i*width;
             // [s*j,u] = C[v,s*j]^T W[u,v]^T, then X[p,j*u] WC[s,j*u]^T.
-            if (real) slot->real->add(s*j,u,v,c.ptr,w.ptr,wc,real_panel_.data());
+            if (real) slot->real->add(s*j,u,v,c.ptr,w.ptr,wc,real_panel_.data(),c.real);
             else slot->cw.add(s*j,u,v,c.ptr,w.ptr,wc);
             slot->apply.add(p,s,j*u,x.ptr,wc,partials_.data()+i*elements);
             slot->apply.add(p,s,j*u,y.ptr,wc,partials_.data()+(n+i)*elements);
@@ -416,13 +424,13 @@ inline Directory close22_layout(const Directory& sigma,const Directory& cs,const
     return plan;
 }
 
-// Require full, identically placed rows. One right row per rank
-// must replace more than one row on at least one peer. A sparse C
-// directory or a sector can invalidate that dense footprint estimate.
+// Require full, identically placed rows. Moving Close12 must reduce
+// the number of consumed right rows. A sparse C directory or a sector
+// can invalidate that dense footprint estimate.
 inline bool gw_reverse_rows(const Directory& sigma,const Directory& right,
                             const Directory& cs,const Directory& ws,
-                            std::size_t atoms,Cell period,int ranks) {
-    if (atoms<2 || atoms>std::size_t(ranks) || sigma!=right ||
+                            std::size_t atoms,Cell period,int ranks,bool split=false) {
+    if (atoms<2 || (atoms>std::size_t(ranks) && !split) || sigma!=right ||
         sigma.size()!=ws.size() || sigma.size()/ranks<16) return false;
     auto n=sigma.size();
     for (auto dim:{atoms,atoms,std::size_t(period[0]),std::size_t(period[1]),std::size_t(period[2])}) {
@@ -433,13 +441,16 @@ inline bool gw_reverse_rows(const Directory& sigma,const Directory& right,
     std::set<std::pair<int,int>> partners;
     for (const auto& [k,r]:cs) partners.emplace(k[0],k[1]);
     if (partners.size()/atoms!=atoms) return false;
-    std::map<int,int> rows;
+    std::map<int,std::set<int>> rows;
     std::set<std::pair<int,int>> columns;
+    std::size_t count=0;
     for (const auto& [k,r]:sigma) {
-        if (rows.emplace(r,k[0]).first->second!=k[0]) return false;
+        auto& atoms_here=rows[r];
+        count+=atoms_here.insert(k[0]).second;
+        if (atoms_here.size()>(split ? 2u : 1u)) return false;
         columns.emplace(r,k[1]);
     }
-    return columns.size()>rows.size();
+    return columns.size()>count;
 }
 
 // Called only for checked, complete GW rows with reversed Close12.
@@ -644,12 +655,84 @@ private:
                     owners_[Screened],owners_[Green],owners_[src],{},period_,emit);
     }
 
+    // Rebuild exchanges in the original scalar type. Convert the resident
+    // copies only after exact, collective validation of the screened C.
+    static void store_real(Arena& a,bool pack) {
+#if GDLA_HAS_CHI0_KERNELS
+        if (bool(a.real_values)==pack || !a.length) return;
+        auto q=a.values.handle();
+        auto real=pack ? std::make_unique<ddla::vector<double>>(q) : nullptr;
+        if (pack) real->resize(a.length);
+        else {
+            a.values.resize(a.length);
+            ddla::DDLA_CHECK(ddla::ddlaMemset(q,a.values.data(),0,gpu::bytes<T>(a.length)));
+        }
+        std::vector<ChiCopy> copies;
+        copies.reserve(a.blocks.size());
+        std::size_t largest=0;
+        for (const auto& [k,b]:a.blocks) {
+            largest=std::max(largest,std::size_t(b.size));
+            auto* z=a.values.data()+b.offset;
+            if (pack) copies.push_back({z,real->data()+b.offset,{0,0,2},{0,0,1},{1,1,b.size}});
+            else copies.push_back({a.real_values->data()+b.offset,z,{0,0,1},{0,0,2},{1,1,b.size}});
+        }
+        ddla::vector<ChiCopy> args(q);
+        args.resize(copies.size());
+        gpu::upload(copies.size(),copies.data(),args.data(),q);
+        copy_chi_tiles(ddla::ddlaGetStream(q),args.data(),copies.size(),largest,sizeof(double));
+        gpu::sync(q);
+        a.real_values=std::move(real);
+        if (pack) a.values.reset();
+#endif
+    }
+    // Each mixed closure visits contiguous runs of one C row. The
+    // converted row lives only until that atom changes or the stage ends.
+    template<class Input>
+    void expand_row(int atom,Input input,ddla::vector<T>& row,
+                    std::unordered_map<Key,std::size_t,KeyHash>& offsets) {
+#if GDLA_HAS_CHI0_KERNELS
+        std::size_t size=0,largest=0;
+        offsets.clear();
+        std::vector<ChiCopy> copies;
+        for (auto it=owners_[Coeff].lower_bound({atom,INT_MIN,INT_MIN,INT_MIN,INT_MIN});
+             it!=owners_[Coeff].end() && it->first[0]==atom;++it) {
+            const auto& k=it->first;
+            if (it->second!=rank_ && !halos_[Coeff]->index.count(k)) continue;
+            const auto a=input(C,k);
+            const int n=count(a.shape);
+            offsets.emplace(k,size);
+            if (std::size_t(n)>row.max_size()-size)
+                throw std::length_error("GW coefficient row overflow");
+            size+=n;
+            largest=std::max(largest,std::size_t(n));
+            copies.push_back({a.real,nullptr,{0,0,1},{0,0,2},{1,1,n}});
+        }
+        if (size>row.size()) {
+            row.reset();
+            row.resize(size);
+            ddla::DDLA_CHECK(ddla::ddlaMemset(engine_.queue(),row.data(),0,gpu::bytes<T>(size)));
+        }
+        std::size_t off=0;
+        for (auto& copy:copies) {
+            copy.target=row.data()+off;
+            off+=copy.extent[2];
+        }
+        auto q=engine_.queue();
+        ddla::vector<ChiCopy> args(q);
+        args.resize(copies.size());
+        gpu::upload(copies.size(),copies.data(),args.data(),q);
+        copy_chi_tiles(ddla::ddlaGetStream(q),args.data(),copies.size(),largest,sizeof(double));
+        gpu::sync(q);
+#endif
+    }
     static void arrange(Arena& a,int next,ddla::vector<T>& scratch) {
 #if GDLA_HAS_CHI0_KERNELS
         if (a.compact_layout==next) return;
         for (const auto& [k,b]:a.blocks)
-            permute_gw_coeff(ddla::ddlaGetStream(a.values.handle()),scratch.data(),a.values.data()+b.offset,
-                sizeof(T),b.dims[0],b.dims[1],b.dims[2],a.compact_layout,next);
+            permute_gw_coeff(ddla::ddlaGetStream(a.values.handle()),scratch.data(),
+                a.real_values ? static_cast<void*>(a.real_values->data()+b.offset)
+                              : static_cast<void*>(a.values.data()+b.offset),
+                a.real_values ? sizeof(double) : sizeof(T),b.dims[0],b.dims[1],b.dims[2],a.compact_layout,next);
         a.compact_layout=next;
 #else
         throw std::logic_error("Compact GW requires device kernels");
@@ -775,6 +858,7 @@ private:
             // A rank-local failure can leave different C layouts on different
             // peers. Normalize each sender before rebuilding its halo.
             verdict.run([&] {
+                store_real(local,false);
                 if (!local.compact_layout) return;
                 std::size_t mx=0;
                 for (const auto& [k,b]:local.blocks) mx=std::max(mx,std::size_t(b.size));
@@ -803,6 +887,18 @@ private:
         std::array<std::vector<std::uint32_t>,7> tasks;
     };
     std::vector<Slice> left_,right_,pairs_,shared_;
+    bool row_waves_=false;
+    // The dense planner budgets both signs of one complete row per rank.
+    // Each rank owns a private row, then all ranks share the last row.
+    // Both waves are disjoint in the first atom of every left closure.
+    void split_rows(Slot slot,std::vector<Slice>& parts) const {
+        parts.resize(2);
+        const auto last=owners_[slot].rbegin()->first[0];
+        for (const auto& [k,r]:owners_[slot]) {
+            auto& keys=parts[k[0]==last].keys;
+            keys.emplace_hint(keys.end(),k,r);
+        }
+    }
     // Index local work once, preserving the traversal (and FP64 reduction)
     // order within each slice. The key is always the intermediate tile.
     void index_slices(Slot slot,std::vector<Slice>& parts,std::initializer_list<Stage> stages_in_slice) {
@@ -1087,7 +1183,7 @@ public:
     std::unique_ptr<Arena> take_result() { return std::move(sigma_); }
     const std::shared_ptr<const Directory>& output_owners() const { return output_owners_; }
     void plan(const Stores& stores,Directory left,Directory right,Directory h,Directory sigma,
-              bool paired,bool row_layout,Verdict& verdict,bool check_pairs=false) {
+              bool paired,bool row_layout,Verdict& verdict,bool check_pairs=false,bool shared_row=false) {
         std::array<int,4> fits{};
         planned_=false;
         paired_plan_=paired;
@@ -1111,7 +1207,7 @@ public:
             // Sigma ownership unchanged, including for the other stages.
             if (paired && row_layout && transport_.ccl() &&
                 gw_reverse_rows(owners_[Sigma],owners_[Right],owners_[Coeff],
-                                owners_[Screened],ao_.size(),period_,ranks_)) {
+                                owners_[Screened],ao_.size(),period_,ranks_,shared_row)) {
                 for (const auto& [k,r]:owners_[Sigma]) {
                     const auto dst=owners_[Right].at(reversed_key(k,period_));
                     right_output_.emplace_hint(right_output_.end(),k,dst);
@@ -1194,6 +1290,15 @@ public:
             MPI_Allreduce(MPI_IN_PLACE,fits.data(),int(fits.size()),MPI_INT,MPI_MIN,comm_);
         }
         verdict.run([&] {
+            row_waves_=shared_row &&
+                       !right_output_.empty() && close22_.empty() &&
+                       owners_[Left]==owners_[Sigma] && owners_[Pair]==owners_[Sigma];
+            if (row_waves_) {
+                split_rows(Left,shared_);
+                split_rows(Pair,pairs_);
+                if (!fits[1]) split_rows(Right,right_);
+                return;
+            }
             if (!fits[0]) left_=split_large(Left,false);
             if (!fits[1]) right_=split_large(Right,false);
             if (!fits[2]) pairs_=split_large(Pair,paired);
@@ -1230,7 +1335,7 @@ public:
             index_slices(Right,right_,{Stage::RightCG,Stage::Close12});
             index_slices(Pair,pairs_,{Stage::Pair11,Stage::Close11});
             if (paired) {
-                if (fits[3]) {
+                if (fits[3] && !row_waves_) {
                     shared_.resize(1);
                     shared_.front().keys=owners_[Left];
                 }
@@ -1238,7 +1343,9 @@ public:
                     shared_.resize(2);
                     split_left(shared_);
                 }
-                index_slices(Left,shared_,{Stage::LeftCG,Stage::Close22});
+                if (row_waves_)
+                    index_slices(Left,shared_,{Stage::LeftCG,Stage::Close22,Stage::Close21});
+                else index_slices(Left,shared_,{Stage::LeftCG,Stage::Close22});
             }
         });
         verdict.agree();
@@ -1249,7 +1356,10 @@ public:
     std::unique_ptr<Arena> run(const Inputs& inputs,Verdict& verdict,
                                const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr,
                                bool reduce=false,bool real_coeff=false,bool fold_w=false) {
-        engine_.use_real_coeff(real_coeff);
+        const bool resident_real=real_coeff && GDLA_HAS_CHI0_KERNELS &&
+            std::is_same_v<T,std::complex<double>> && row_waves_ &&
+            std::all_of(aux_.begin(),aux_.end(),[](const auto& a){return a.second<=INT_MAX/2;});
+        engine_.use_real_coeff(real_coeff,resident_real);
         // Count only the existing agreements between stages. Exchanges
         // and planning include their own synchronization in their timers.
         auto agree=[&] {
@@ -1268,11 +1378,11 @@ public:
             profile().reversed_close12=!right_output_.empty();
             profile().slices=left_.size()+right_.size()+pairs_.size()+shared_.size();
             // A second spin channel may use the same W. Retain at most
-            // one halo for one extra call, only on unsliced paired rows.
+            // one halo for one extra call on complete paired rows.
             // discard() clears the source before free or replacement, even
             // when a new W has the same support and the plan survives.
             const bool keep_w=partner && row_policy_ && ranks_>1 &&
-                              pairs_.empty() && shared_.size()==1;
+                              (row_waves_ || (pairs_.empty() && shared_.size()==1));
             int hit=keep_w && sources_[Screened]==inputs[Screened];
             if (keep_w) MPI_Allreduce(MPI_IN_PLACE,&hit,1,MPI_INT,MPI_MIN,comm_);
             if (!hit) {
@@ -1280,7 +1390,17 @@ public:
                 sources_[Screened]=nullptr;
             }
             profile().reused_w=hit;
-            for (auto s:{Coeff,Screened,Green})
+            load_halo(Coeff,*inputs[Coeff],verdict);
+            if (resident_real) {
+                verdict.run([&] {
+                    for (auto* a:{inputs[Coeff],halos_[Coeff].get()}) {
+                        store_real(*a,true);
+                        profile().resident_real_words+=a->length;
+                    }
+                });
+                agree();
+            }
+            for (auto s:{Screened,Green})
                 load_halo(s,*inputs[s],verdict,s==Screened && fold_w ? &folded_route_ : nullptr);
             ddla::vector<T> scratch(engine_.queue());
             verdict.run([&]{
@@ -1355,7 +1475,7 @@ public:
                         const double start=MPI_Wtime();
                         if (packed_cg<T>(engine_.queue(),s,owners_[Coeff],owners_[Green],
                                          output.blocks,output.values.data(),ao_,aux_,period_,limit_,input,target,
-                                         profile().padded ? no_stars_ : stars,restored)) {
+                                         profile().padded ? no_stars_ : stars,restored,resident_real)) {
                             profile().packed_cg+=MPI_Wtime()-start;
                             return;
                         }
@@ -1397,6 +1517,17 @@ public:
                         }
                         return;
                     }
+                    // Products that still need complex C traverse the C rows
+                    // by first atom. Materialize a row once, keeping the
+                    // imaginary lanes zero across all of its panels.
+                    std::optional<int> current;
+                    std::unordered_map<Key,std::size_t,KeyHash> offsets;
+                    ddla::vector<T> row(engine_.queue());
+                    auto product_input=[&](Field f,const Key& k) {
+                        auto a=input(f,k);
+                        if (a.real) a.ptr=row.data()+offsets.at(k);
+                        return a;
+                    };
                     std::map<Key,std::vector<const Term*>> groups;
                     // Additional result tiles and mixed auxiliary sizes
                     // share the compact scratch budget with the W halo.
@@ -1423,15 +1554,24 @@ public:
                             expanded.resize(words);
                             try {
                                 for (const auto* w:active) adjoint(*w,expanded.data()+w->offset);
-                                engine_.products(s,groups,jobs,input,target);
+                                engine_.products(s,groups,jobs,product_input,target);
                             } catch (...) {
                                 engine_.drain_pairs();
                                 throw;
                             }
-                        } else engine_.products(s,groups,jobs,input,target);
+                        } else engine_.products(s,groups,jobs,product_input,target);
                         groups.clear(); jobs=0;
                     };
                     auto add=[&](const Term& t) {
+                        if (resident_real) {
+                            const int ci=s==Stage::Close11 ? 1 : dest==Sigma ? 2 : 0;
+                            const int atom=t.input[ci][0];
+                            if (!current || *current!=atom) {
+                                if (jobs) flush();
+                                expand_row(atom,input,row,offsets);
+                                current=atom;
+                            }
+                        }
                         groups[t.out].push_back(&t);
                         if (++jobs==capacity) flush();
                     };
@@ -1479,7 +1619,10 @@ public:
                         panel.reserve(capacity);
                         local_terms(s,slice,[&](const Term& t) {
                             if (skip(t)) return;
-                            if (split(t)) { flush(); panel.clear(); }
+                            // A C row change can flush jobs inside add() while
+                            // earlier terms still occupy the streaming panel.
+                            // Never grow it with live pointers in groups.
+                            if (panel.size()==capacity || split(t)) { flush(); panel.clear(); }
                             panel.push_back(t); add(panel.back());
                             if (!jobs) panel.clear();
                         });
@@ -1528,9 +1671,10 @@ public:
                     agree();
                 }
             };
-            // Only reuse a complete X. A partial slice cannot feed a
-            // different set of cuts or change the direct reduction order.
-            const bool reuse_x=partner && row_policy_ && left_.empty() && shared_.size()==1;
+            // A complete row feeds both left closures in their original
+            // per-output order. Translation cuts still need separate passes.
+            const bool reuse_x=partner && row_policy_ && left_.empty() &&
+                               (shared_.size()==1 || row_waves_);
             profile().reused_x=reuse_x;
             auto close_left=[&](bool second,const Slice* slice) {
                 if (!partner || !inputs[Coeff]->direct.empty()) stage(Stage::Close22,second,slice);
@@ -1590,7 +1734,20 @@ public:
                     });
                     agree();
                 };
-                for (const auto& slice:shared_) shared_slice(slice);
+                auto finish_left=[&](const Slice* slice) {
+                    close_left(false,slice);
+                    intermediate=std::move(second_x);
+                    halo=std::move(second_halo);
+                    sigma_.swap(other_sigma);
+                    close_left(true,slice);
+                    sigma_.swap(other_sigma);
+                    intermediate.reset();
+                    halo.reset();
+                };
+                for (const auto& slice:shared_) {
+                    shared_slice(slice);
+                    if (row_waves_) finish_left(&slice);
+                }
                 if (!close22_.empty()) {
                     return_closure(*remote,*sigma_,verdict);
                     return_closure(*other_remote,*other_sigma,verdict);
@@ -1598,16 +1755,7 @@ public:
                 // Large Close21 and Close22 terms can nearly cancel. Close
                 // both signs in their original per-output order, releasing
                 // both X fields before allocating any right-hand products.
-                if (reuse_x) {
-                    close_left(false,nullptr);
-                    intermediate=std::move(second_x);
-                    halo=std::move(second_halo);
-                    sigma_.swap(other_sigma);
-                    close_left(true,nullptr);
-                    sigma_.swap(other_sigma);
-                    intermediate.reset();
-                    halo.reset();
-                }
+                if (reuse_x && !row_waves_) finish_left(nullptr);
                 for (bool second:{false,true}) {
                     if (second) sigma_.swap(other_sigma);
                     single_sign(second);

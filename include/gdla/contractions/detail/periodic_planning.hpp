@@ -94,6 +94,25 @@ Directory place_gw_rows(const Range& keys, int ranks, Weight bytes,
                         bool allow_remainder = false) {
     std::map<int, std::size_t> lengths;
     for (const auto& k : keys) ++lengths[k[0]];
+    // When there is one excess row, keep the first rows local and
+    // stripe the last row over (partner, translation). This is only
+    // proposed by the budgeted dense planner. Each rank consumes
+    // two rows, one at a time when the reverse route is available.
+    if (allow_remainder && ranks>=3 && lengths.size()==std::size_t(ranks)+1) {
+        Directory owners;
+        const auto width=lengths.begin()->second;
+        if (width<std::size_t(ranks) ||
+            std::any_of(lengths.begin(),lengths.end(),[&](auto& a){return a.second!=width;}))
+            return place_3d(keys,ranks,bytes);
+        std::size_t i=0;
+        for (const auto& k:keys) {
+            const auto row=i/width;
+            const int rank=row<std::size_t(ranks) ? int(row) : int((i%width)%ranks);
+            owners.emplace_hint(owners.end(),k,rank);
+            ++i;
+        }
+        return owners;
+    }
     if (lengths.empty() || lengths.size() > std::size_t(ranks))
         return place_3d(keys, ranks, bytes);
 
@@ -142,6 +161,16 @@ struct GwRowBudget {
     const Directory& coefficients;
 };
 
+// The extra-row estimate includes the complete W. Its local payload
+// already occupies part of the device at the time of the free-memory
+// query. Count it once, preserving the reserve and failed-query fallback.
+inline std::size_t gw_row_capacity(std::size_t available,std::size_t total,
+                                   std::size_t resident_w) {
+    if (!available) return 0;
+    available=std::min(available,total);
+    return available+std::min(total-available,resident_w);
+}
+
 // Model the bytes each rank would need if it used complete intermediate
 // rows. Close22/21 read X(A,*), Close11 reads H(A,*), and the reversed
 // Close12 reads X(B,*). Count each distinct row once per rank and field.
@@ -153,7 +182,8 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
                     std::size_t green, std::size_t screened,
                     const GwRowBudget* budget = nullptr) {
     const auto n = ao.size();
-    if (n < 2 || n > std::size_t(ranks) || outputs.size() != green ||
+    const bool split = budget && ranks>=3 && n==std::size_t(ranks)+1;
+    if (n < 2 || (n > std::size_t(ranks) && !split) || outputs.size() != green ||
         outputs.size() != screened || grid.size() != outputs.size()) return false;
     // The canonical directories contain unique keys. Test full coverage
     // by division so a large sparse supercell cannot overflow the product.
@@ -179,7 +209,7 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
         if (std::max(x[a],h[a]) > gw_slice_bytes) return false;
     }
     if (budget) {
-        // Count full C and W (no credit for local or adjoint tiles), two
+        // Count full C and W without assuming adjoint folding, two
         // signs of G, Sigma and its return buffer, one live two-sign row
         // and the C/W product panel. Leave 20% free for other workspaces.
         double c = 0, u = 0, m = 0, row = 0;
@@ -204,18 +234,19 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
         return sizeof(T) * ao.at(k[0]) * ao.at(k[1]);
     }, budget != nullptr);
     if (rows == grid) return false;
-    auto footprint = [&](const Directory& owners) {
+    auto footprint = [&](const Directory& owners,bool reverse=false) {
         std::vector<double> bytes(ranks);
         std::set<std::pair<int,int>> left, right;
         for (const auto& [k,r] : owners) {
             if (left.emplace(r,k[0]).second) bytes[r] += x.at(k[0]) + h.at(k[0]);
-            if (right.emplace(r,k[1]).second) bytes[r] += x.at(k[1]);
+            const auto b=reverse ? k[0] : k[1];
+            if (right.emplace(r,b).second) bytes[r] += x.at(b);
         }
         double total = 0, peak = 0;
         for (double b : bytes) { total += b; peak = std::max(peak,b); }
         return std::make_pair(total,peak);
     };
-    const auto before = footprint(grid), after = footprint(rows);
+    const auto before = footprint(grid), after = footprint(rows,split);
     double penalty = 1;
     if (budget) {
         // Penalize the row footprint by the worst peak/mean work proxy
@@ -232,6 +263,7 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
             }
         }
         for (int i=0; i<3; ++i) penalty = std::max(penalty,peaks[i]*ranks/sums[i]);
+        if (split && penalty>1.25) return false;
         if (penalty <= 1.25) penalty = 1;
     }
     if (penalty*after.first >= before.first || penalty*after.second >= before.second) return false;

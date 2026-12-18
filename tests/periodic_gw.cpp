@@ -681,6 +681,30 @@ void row_placement() {
             throw std::runtime_error("Incorrect memory-aware GW placement");
     };
     constexpr std::size_t plentiful = std::size_t(16)<<30;
+    // Four ranks own a private row each plus one quarter of the last
+    // row. Both signs together must fit for every individual X/H row.
+    budgeted(4,plentiful,true);
+    constexpr std::size_t gib=std::size_t(1)<<30;
+    budgeted(4,13*gib,false);
+    budgeted(4,gw_row_capacity(13*gib,plentiful,gib),true);
+    if (gw_row_capacity(0,plentiful,gib) || gw_row_capacity(15*gib,plentiful,2*gib)!=plentiful)
+        throw std::runtime_error("Invalid GW capacity with resident W");
+    budgeted(4,std::size_t(8)<<30,false);
+    budgeted(3,plentiful,false);
+    const auto split=place_gw_rows(keys,4,uniform,true);
+    const std::array<int,4> primary{3,7,8,11};
+    std::array<int,4> extra{};
+    for (const auto& [k,r]:split) {
+        if (k[0]==15) {
+            if (r!=k[2]%4) throw std::runtime_error("Incorrect shared GW row stripe");
+            ++extra.at(r);
+        } else if (k[0]!=primary.at(r))
+            throw std::runtime_error("Split a private GW row");
+    }
+    if (extra!=std::array<int,4>{80,80,80,80})
+        throw std::runtime_error("Uneven GW remainder");
+    if (place_gw_rows(keys,4,uniform)!=place_3d(keys,4,uniform))
+        throw std::runtime_error("Unbudgeted shared GW row");
     budgeted(8,plentiful,true);
     budgeted(8,std::size_t(8)<<30,false);
     budgeted(8,0,false);
@@ -689,6 +713,7 @@ void row_placement() {
     budgeted(12,0,false);
     for (int t=0; t<26; ++t) coefficients.erase({3,7,t,0,0});
     budgeted(8,plentiful,false);
+    budgeted(4,plentiful,false);
     automatic(8,{64,1,1},n,n,false); // Existing unbudgeted placement stays guarded.
     auxiliary.at(3)=512;
     automatic(16,{64,1,1},n,n,false); // A single row exceeds the paired budget.

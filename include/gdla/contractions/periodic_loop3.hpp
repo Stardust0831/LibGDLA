@@ -518,8 +518,12 @@ private:
         using namespace periodic_detail;
         const auto& store=input.store;
         if (store.owner.empty() || input.padded || ranks_<2 ||
-            gw_layout_==GwLayout::Grid || left_[1].size()<2 ||
-            left_[1].size()>std::size_t(ranks_)) return;
+            gw_layout_==GwLayout::Grid || left_[1].size()<2) return;
+        // The budgeted extra row also benefits from checked W and real C
+        // when a low-memory vote leaves it on the sliced grid.
+        if (left_[1].size()>std::size_t(ranks_) &&
+            (gw_layout_!=GwLayout::Auto || ranks_<3 ||
+             left_[1].size()!=std::size_t(ranks_)+1)) return;
         if (role==Link::a) {
             int real=1;
             for (const auto& [k,t]:store.local)
@@ -1124,17 +1128,19 @@ private:
 #if DDLA_HAS_GPU
         // Query once on a compact plan miss. Never enter a collective
         // inside the allocation/graph traversal guarded by verdict.run.
+        bool shared_row = false;
         const bool budget_rows = compact_gw_ && partner && check_spinor_ &&
             !sectors_.active() && !accumulate_into_result && !gw_weights_ &&
             gw_layout_ == GwLayout::Auto && left_[1].size() >= 2 &&
-            left_[1].size() <= std::size_t(ranks_) && stores[G]->owner.size()/ranks_ >= 16;
+            left_[1].size() <= std::size_t(ranks_)+1 && stores[G]->owner.size()/ranks_ >= 16;
         unsigned long long free_min = 0;
         if (budget_rows) {
             std::size_t available = 0, total = 0;
             auto queue = device_->queue();
             if (ddla::ddlaSetDevice(queue) == ddla::ddlaStatus_t::DDLA_STATUS_SUCCESS &&
                 ddla::ddlaMemGetInfo(queue,&available,&total) == ddla::ddlaStatus_t::DDLA_STATUS_SUCCESS)
-                free_min = std::min(available,total);
+                free_min = gw_row_capacity(available,total,
+                    left_[1].size()>std::size_t(ranks_) ? gw.w->device->values.size()*sizeof(T) : 0);
             MPI_Allreduce(MPI_IN_PLACE,&free_min,1,MPI_UNSIGNED_LONG_LONG,MPI_MIN,comm_->value);
         }
 #endif
@@ -1328,6 +1334,7 @@ private:
                                           full ? &budget : nullptr)) {
                         policy = Placement::GwRows;
                         common_rows = full;
+                        shared_row = full && left_[1].size()>std::size_t(ranks_);
                     }
                 }
             }
@@ -1431,7 +1438,7 @@ private:
                 if (spec.stage == Stage::Pair11) h = std::move(spec.dir);
             }
             compact_gw_->plan(stores, std::move(left), std::move(right), std::move(h),
-                              std::move(out_owner), partner != nullptr, policy == Placement::GwRows, verdict,check_spinor_);
+                              std::move(out_owner), partner != nullptr, policy == Placement::GwRows, verdict,check_spinor_,shared_row);
             run_compact();
             return;
         }
