@@ -573,10 +573,11 @@ struct Store {
     std::map<Key,RI::Tensor<T>> local;
 };
 
+// A block present in keep stays even when it falls below the threshold.
 template<class T, class ShapeFn>
 Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
                            const ShapeFn& shape_fn,const Native<T>& input,double threshold,
-                           const Directory* destinations=nullptr) {
+                           const Directory* destinations=nullptr,const Directory* keep=nullptr) {
     using Tile = RI::Tensor<T>;
     Verdict verdict(comm);
     std::map<Key,std::vector<const Tile*>> aliases;
@@ -696,7 +697,7 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
                     off += static_cast<std::size_t>(n);
                 }
             }
-            if (sum.norm(std::numeric_limits<double>::max()) > threshold)
+            if (sum.norm(std::numeric_limits<double>::max()) > threshold || (keep && keep->count(k)))
                 combined.emplace(k,std::move(sum));
         }
         keys.clear();

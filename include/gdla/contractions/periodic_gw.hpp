@@ -132,6 +132,10 @@ public:
     void set_Ws(const Matrix<T>& m, double t = 0.0, const std::string& s = "", Cell cell = {0, 0, 0}) {
         engine_.set_tensor(Link::a0b0, m, t, s, cell);
     }
+    // Keep each G block of the previous set_Gs with the same name even when it is now below
+    // the threshold. The G directory then only grows, so repeated calls on a slowly changing
+    // density (an SCF loop) reuse the execution plan. Off by default.
+    void retain_screened_Gs(bool enabled = true) { engine_.retain_screened(enabled); }
     void set_Gs(const Native& v, double t, const std::string& s = "") {
         engine_.set_tensors({Link::a1b1, Link::a1b2, Link::a2b1, Link::a2b2}, v, t, s);
     }

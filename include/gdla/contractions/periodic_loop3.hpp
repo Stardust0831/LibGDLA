@@ -268,9 +268,19 @@ public:
                      const std::string& name = "") {
         if (roles.size() == 0) return;
         validate_shared_roles(roles, false);
-        auto shared = make_input(*roles.begin(), values, threshold);
+        // With retained screening the blocks of the input being replaced stay present, so a
+        // directory that only grows lets the cached plan serve the next call.
+        const Directory* keep = nullptr;
+        if (retain_screened_) {
+            const auto fit = fields_.find(RoleKeyView{*roles.begin(), name});
+            if (fit != fields_.end()) keep = &fit->second->store.owner;
+        }
+        auto shared = make_input(*roles.begin(), values, threshold, keep);
         commit_fields(roles, name, std::move(shared));
     }
+    // Keep every block of a replaced shared input (set_tensors) even when it is now below
+    // the threshold. Off by default.
+    void retain_screened(bool enabled) { retain_screened_ = enabled; }
     void set_tensors(std::initializer_list<Link> roles, const Matrix<T>& matrix, double threshold = 0.0,
                      const std::string& name = "", Cell cell = {0, 0, 0}) {
         if (roles.size() == 0) return;
@@ -510,7 +520,8 @@ private:
         return out;
     }
 
-    std::shared_ptr<Input> make_input(Link role, const Native& values, double threshold) {
+    std::shared_ptr<Input> make_input(Link role, const Native& values, double threshold,
+                                      const periodic_detail::Directory* keep = nullptr) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
         double root_threshold = threshold;
@@ -519,7 +530,8 @@ private:
         auto shape_fn = [this, role](const Key& k) {
             return loop3_tensor_shape(role, k, left_, right_);
         };
-        auto next_store = distribute_shaped(comm_->value, rank_, ranks_, period_, shape_fn, values, threshold);
+        auto next_store = distribute_shaped(comm_->value, rank_, ranks_, period_, shape_fn, values, threshold,
+                                            nullptr, keep);
         return finish_input(role, std::move(next_store), false);
     }
 
@@ -2298,6 +2310,7 @@ private:
     };
     periodic_detail::PeriodicPlanStats plan_stats_;
     std::unique_ptr<GwHostPlan> gw_host_plan_;
+    bool retain_screened_ = false;
     bool cache_gw_host_ = false, gw_model_pair_ = false;
     std::optional<periodic_detail::GwCostWeights> gw_weights_;
     std::optional<periodic_detail::GwCost> gw_cost_;
