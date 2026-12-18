@@ -575,7 +575,7 @@ Compact periodic GPU GW selects a layout when it builds a plan. Set
 `LIBGDLA_PERIODIC_GW_LAYOUT` consistently on all ranks before `set_parallel`.
 The default `auto` considers rows only for complete G, W and output grids
 with at least two atoms. Normally each atom needs at least one rank.
-The budgeted planner can also share one extra row. The full two-sign
+The budgeted planner can also schedule rows in waves (below). The full two-sign
 X field must exceed 2 GiB while each two-sign X and H row fits. This
 estimate is shared by single and paired calls. For each output owner,
 the planner counts X and H rows for distinct first atoms and X rows for
@@ -595,22 +595,42 @@ zero. This test screens row candidates only. It cannot guarantee that
 the fallback or all transient allocations fit. The decision is cached
 with the plan, including across changes of values on the same support.
 
-If there is exactly one more atom than ranks and at least three ranks,
-the planner counts each rank's already resident W payload toward its
-capacity before taking the minimum, capped at total device memory.
-The estimate includes the full W and retains the 20% reserve. A zero
-memory reading stays zero. Each rank can then own one private row. The
-last atom's sorted (partner, cell) blocks go round-robin to all ranks.
-For five atoms and four ranks with 64 cells, each rank gets 320 private
-blocks and 80 shared-row blocks. Reject the layout if the largest owned
-Sigma, X or H load exceeds 1.25 times its mean. The footprint estimate
-accounts for returning Close12 results from the reversed owners.
+With at least three ranks, the budgeted planner can also schedule rows
+in waves. This applies when there are more first atoms than ranks or
+the rank count is not a multiple of the row count, and every row has
+the same number of (partner, cell) blocks, at least one per rank. Each
+wave takes the largest number of remaining rows m that divides the
+rank count. Each row in the wave gets ranks/m consecutive ranks. Its
+sorted blocks go round-robin within that group. Rows that share a rank
+fall into different passes, coloured greedily. Before taking the
+minimum, the planner counts each rank's resident W payload toward its
+capacity, capped at total device memory. The estimate includes the
+full W and keeps the 20% reserve. A zero memory reading stays zero.
+
+For five rows of 320 blocks the rank counts give:
+
+| Ranks | Waves | Blocks per rank |
+| ---: | ---: | --- |
+| 3 | 3 | 534, 534, 532 |
+| 4 | 2 | 400 (320 private + 80 shared) |
+| 8 | 2 | 200 (four rows on pairs, then one row on all eight) |
+| 16 | 1 | rank groups 4, 3, 3, 3, 3 kept |
+
+With more rows than ranks, waves are the only candidate. Otherwise they
+compete with the rank-group layout. The planner compares the largest
+per-rank load, counted as owned blocks plus
+`GDLA_GW_WAVE_ROW_COST` × row width for every row a rank touches
+(default 0.25, a compile-time macro). On Bi₂Se₃ the replays put the
+break-even near 0.375 at eight ranks and below 0.03 at sixteen.
+Reject the layout if the largest owned Sigma, X or H load exceeds 1.25
+times its mean. The footprint estimate accounts for returning Close12
+results from the reversed owners.
 
 When CCL routes Close12 in reverse and Close22 stays on its owners,
-process the private rows first and the shared row second. Each pass
-preserves the full X row for both signs through Close22 and Close21.
-The output rows are disjoint. The existing per-row 2 GiB check still
-applies. Other plans keep their normal slice and reuse checks.
+run one pass per wave. Each pass keeps the full X row for both signs
+through Close22 and Close21. The output rows of a pass are disjoint.
+The per-row 2 GiB check still applies. Other plans keep their normal
+slice and reuse checks.
 
 For these two passes, strictly real C may stay in FP64 on the device
 between calls. Pair11 and shared Close22 read it directly. Packed C×G
@@ -727,7 +747,7 @@ and owners. The paired path shares two products.
   and send back only the AO contribution. This requires matching right
   and output placements on full grids, all C atom pairs, at least 16
   outputs per rank on average, and one first atom per active rank
-  (up to two with the budgeted extra row). The reversal must reduce the
+  (one per wave with budgeted waves). The reversal must reduce the
   total number of right rows consumed across ranks. The original
   output owner adds each contribution to its previous sum. The new
   grouping can change roundoff. Check `compact_profile().reversed_close12`

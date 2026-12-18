@@ -690,7 +690,42 @@ void row_placement() {
     if (gw_row_capacity(0,plentiful,gib) || gw_row_capacity(15*gib,plentiful,2*gib)!=plentiful)
         throw std::runtime_error("Invalid GW capacity with resident W");
     budgeted(4,std::size_t(8)<<30,false);
-    budgeted(3,plentiful,false);
+    // Three ranks: three private rows, then two rows striped over all.
+    budgeted(3,plentiful,true);
+    // Waves for 3, 4 and 8 ranks: every rank owns the same number of blocks
+    // and one row per wave. Sixteen ranks keep groups of 4, 3, 3, 3 and 3.
+    auto check_waves=[&](int np,int expect) {
+        const auto owners=place_gw_rows(keys,np,uniform,true);
+        const auto waves=gw_row_waves(owners);
+        std::vector<int> loads(np);
+        std::map<std::pair<int,int>,int> per_wave;
+        for (const auto& [k,r]:owners) {
+            ++loads.at(r);
+            ++per_wave[{r,waves.at(k[0])}];
+        }
+        std::map<std::pair<int,int>,std::set<int>> rows_in_wave;
+        for (const auto& [k,r]:owners) rows_in_wave[{r,waves.at(k[0])}].insert(k[0]);
+        for (const auto& [rw,rows]:rows_in_wave)
+            if (rows.size()!=1) throw std::runtime_error("Two GW rows on a rank in one wave");
+        if (gw_wave_count(owners)!=expect || (expect>1 &&
+            *std::max_element(loads.begin(),loads.end())-*std::min_element(loads.begin(),loads.end())>expect))
+            throw std::runtime_error("Unbalanced GW row waves");
+    };
+    check_waves(3,3);
+    check_waves(4,2);
+    check_waves(8,2);
+    check_waves(16,1);
+    {
+        const auto eight=place_gw_rows(keys,8,uniform,true);
+        for (const auto& [k,r]:eight) {
+            const int row=k[0]==3 ? 0 : k[0]==7 ? 1 : k[0]==8 ? 2 : k[0]==11 ? 3 : 4;
+            const int j=(k[1]==3 ? 0 : k[1]==7 ? 1 : k[1]==8 ? 2 : k[1]==11 ? 3 : 4)*64+k[2];
+            if (r!=(row<4 ? 2*row+j%2 : j%8))
+                throw std::runtime_error("Unexpected eight-rank GW waves");
+        }
+        if (place_gw_rows(keys,16,uniform,true)!=place_gw_rows(keys,16,uniform))
+            throw std::runtime_error("Sixteen ranks should keep GW row groups");
+    }
     const auto split=place_gw_rows(keys,4,uniform,true);
     const std::array<int,4> primary{3,7,8,11};
     std::array<int,4> extra{};

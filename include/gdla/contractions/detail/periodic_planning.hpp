@@ -86,35 +86,95 @@ void visit_cg_support(const Directory& cs,const Directory& gs,Cell period,bool r
 enum class GwLayout { Auto, Grid, Row };
 inline constexpr std::size_t gw_slice_bytes = std::size_t(2) << 30;
 
+// Extra cost of each atom row a rank touches, as a fraction of the row
+// width. Touching a row means building, exchanging and holding its X and
+// H rows, whatever share of the row's blocks the rank owns.
+#ifndef GDLA_GW_WAVE_ROW_COST
+#define GDLA_GW_WAVE_ROW_COST 0.25
+#endif
+
+// Waves of equal-width rows. Each wave takes as many of the remaining rows
+// as divide the ranks evenly, and gives each of them its own group of
+// ranks. Every rank is in one group per wave, so all ranks touch the same
+// number of rows. Returns (first rank, group size) for each row in order.
+inline std::vector<std::pair<int,int>> gw_wave_groups(std::size_t rows,int ranks) {
+    std::vector<std::pair<int,int>> groups;
+    if (ranks<1) return groups;
+    while (groups.size()<rows) {
+        int m=int(std::min<std::size_t>(rows-groups.size(),std::size_t(ranks)));
+        while (ranks%m) --m;
+        for (int j=0;j<m;++j) groups.emplace_back(j*(ranks/m),ranks/m);
+    }
+    return groups;
+}
+
+// Assign each first atom to a wave. Rows that share a rank get different
+// waves; atoms are visited in order and take the lowest free wave. This
+// only depends on the owners, so every rank derives the same waves.
+inline std::map<int,int> gw_row_waves(const Directory& owners) {
+    std::map<int,std::set<int>> ranks;
+    for (const auto& [k,r]:owners) ranks[k[0]].insert(r);
+    std::map<int,std::set<int>> busy;
+    std::map<int,int> waves;
+    for (const auto& [atom,group]:ranks) {
+        int w=0;
+        while (std::any_of(group.begin(),group.end(),[&](int r){ return busy[r].count(w)!=0; })) ++w;
+        waves[atom]=w;
+        for (int r:group) busy[r].insert(w);
+    }
+    return waves;
+}
+
+inline int gw_wave_count(const Directory& owners) {
+    int n=0;
+    for (const auto& [atom,w]:gw_row_waves(owners)) n=std::max(n,w+1);
+    return n;
+}
+
+// Largest per-rank load, in blocks plus the row cost above.
+inline double gw_row_load(const Directory& owners,int ranks,std::size_t width) {
+    std::vector<double> load(ranks);
+    std::set<std::pair<int,int>> touched;
+    for (const auto& [k,r]:owners) {
+        load[r]+=1;
+        if (touched.emplace(r,k[0]).second) load[r]+=GDLA_GW_WAVE_ROW_COST*double(width);
+    }
+    return *std::max_element(load.begin(),load.end());
+}
+
 // Keep each first-atom row on a disjoint rank group. Within a row, consecutive
 // (partner, cell) keys share a rank, limiting the X/H rows and W columns that
 // must cross the network. The input is the same ordered key set on every rank.
+//
+// The budgeted dense planner may instead process equal rows in waves (see
+// gw_wave_groups), dealing the (partner, translation) blocks of each row
+// round-robin over its group. It does so when the rows outnumber the ranks
+// or do not divide them, and the waves lower the largest per-rank load.
+// With one extra row this gives each rank a private row plus a stripe of
+// the last row. Execution handles one wave at a time.
 template<class Range, class Weight>
 Directory place_gw_rows(const Range& keys, int ranks, Weight bytes,
                         bool allow_remainder = false) {
     std::map<int, std::size_t> lengths;
     for (const auto& k : keys) ++lengths[k[0]];
-    // When there is one excess row, keep the first rows local and
-    // stripe the last row over (partner, translation). This is only
-    // proposed by the budgeted dense planner. Each rank consumes
-    // two rows, one at a time when the reverse route is available.
-    if (allow_remainder && ranks>=3 && lengths.size()==std::size_t(ranks)+1) {
-        Directory owners;
-        const auto width=lengths.begin()->second;
-        if (width<std::size_t(ranks) ||
-            std::any_of(lengths.begin(),lengths.end(),[&](auto& a){return a.second!=width;}))
-            return place_3d(keys,ranks,bytes);
-        std::size_t i=0;
-        for (const auto& k:keys) {
-            const auto row=i/width;
-            const int rank=row<std::size_t(ranks) ? int(row) : int((i%width)%ranks);
-            owners.emplace_hint(owners.end(),k,rank);
-            ++i;
+    Directory waves;
+    std::size_t width=0;
+    if (allow_remainder && ranks>=3 && !lengths.empty() &&
+        (lengths.size()>std::size_t(ranks) || ranks%int(lengths.size()))) {
+        width=lengths.begin()->second;
+        if (width>=std::size_t(ranks) &&
+            std::all_of(lengths.begin(),lengths.end(),[&](auto& a){return a.second==width;})) {
+            const auto groups=gw_wave_groups(lengths.size(),ranks);
+            std::size_t i=0;
+            for (const auto& k:keys) {
+                const auto [first,size]=groups[i/width];
+                waves.emplace_hint(waves.end(),k,first+int((i%width)%std::size_t(size)));
+                ++i;
+            }
         }
-        return owners;
     }
     if (lengths.empty() || lengths.size() > std::size_t(ranks))
-        return place_3d(keys, ranks, bytes);
+        return waves.empty() ? place_3d(keys, ranks, bytes) : waves;
 
     const int rows = int(lengths.size());
     Directory owners;
@@ -138,6 +198,9 @@ Directory place_gw_rows(const Range& keys, int ranks, Weight bytes,
         }
         first += group;
     }
+    // Waves of equal rows remove the unequal group sizes below.
+    if (!waves.empty() && gw_row_load(waves,ranks,width) < gw_row_load(owners,ranks,width))
+        return waves;
     // Uneven atom sizes or sparse rows can defeat the locality gain.
     if (peak * ranks > 1.25 * total) {
         // For equal, dense rows distinguish the unavoidable extra tiles of
@@ -182,8 +245,7 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
                     std::size_t green, std::size_t screened,
                     const GwRowBudget* budget = nullptr) {
     const auto n = ao.size();
-    const bool split = budget && ranks>=3 && n==std::size_t(ranks)+1;
-    if (n < 2 || (n > std::size_t(ranks) && !split) || outputs.size() != green ||
+    if (n < 2 || (n > std::size_t(ranks) && !(budget && ranks>=3)) || outputs.size() != green ||
         outputs.size() != screened || grid.size() != outputs.size()) return false;
     // The canonical directories contain unique keys. Test full coverage
     // by division so a large sparse supercell cannot overflow the product.
@@ -234,6 +296,9 @@ bool select_gw_rows(const std::set<Key>& outputs, Directory& grid, int ranks,
         return sizeof(T) * ao.at(k[0]) * ao.at(k[1]);
     }, budget != nullptr);
     if (rows == grid) return false;
+    // Several waves imply the reversed Close12 route; see gw_reverse_rows.
+    const bool split = budget && gw_wave_count(rows)>1;
+    if (n > std::size_t(ranks) && !split) return false;
     auto footprint = [&](const Directory& owners,bool reverse=false) {
         std::vector<double> bytes(ranks);
         std::set<std::pair<int,int>> left, right;

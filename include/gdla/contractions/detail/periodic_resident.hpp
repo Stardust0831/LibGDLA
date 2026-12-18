@@ -447,7 +447,7 @@ inline bool gw_reverse_rows(const Directory& sigma,const Directory& right,
     for (const auto& [k,r]:sigma) {
         auto& atoms_here=rows[r];
         count+=atoms_here.insert(k[0]).second;
-        if (atoms_here.size()>(split ? 2u : 1u)) return false;
+        if (!split && atoms_here.size()>1) return false;
         columns.emplace(r,k[1]);
     }
     return columns.size()>count;
@@ -889,13 +889,17 @@ private:
     std::vector<Slice> left_,right_,pairs_,shared_;
     bool row_waves_=false;
     // The dense planner budgets both signs of one complete row per rank.
-    // Each rank owns a private row, then all ranks share the last row.
-    // Both waves are disjoint in the first atom of every left closure.
+    // Each wave gives every rank at most one row, and every row is in one
+    // wave (gw_row_waves), so the waves are disjoint in the first atom of
+    // every left closure. With one extra row, each rank owns a private row
+    // in the first wave and all ranks share the last row in the second.
     void split_rows(Slot slot,std::vector<Slice>& parts) const {
-        parts.resize(2);
-        const auto last=owners_[slot].rbegin()->first[0];
+        const auto waves=gw_row_waves(owners_[Sigma]);
+        int n=0;
+        for (const auto& [atom,w]:waves) n=std::max(n,w+1);
+        parts.assign(std::size_t(n),Slice{});
         for (const auto& [k,r]:owners_[slot]) {
-            auto& keys=parts[k[0]==last].keys;
+            auto& keys=parts.at(std::size_t(waves.at(k[0]))).keys;
             keys.emplace_hint(keys.end(),k,r);
         }
     }

@@ -64,6 +64,54 @@ reversed computation returned AO contributions. The shorter exchanges
 and reduced work in the other stages outweighed this cost. The
 eight-device case kept its original one-slice schedule.
 
+## Row waves at eight and sixteen devices
+
+The extra row only covered five atoms on four ranks. With eight ranks
+the rank groups were 2, 2, 2, 1, 1. The two single-rank rows each held
+320 blocks, while the other ranks held 160. Six of eight ranks then
+waited about 275 s per run in agreement. Row waves (see
+[automatic placement](contraction-tuning.md#automatic-compact-gw-placement))
+give every rank 200 blocks in two passes. With sixteen ranks the
+planner keeps the 4, 3, 3, 3, 3 groups. Waves were 1.6% slower there in
+the replay at row cost zero.
+
+The replay medians of four alternating launches per side, at the second
+spin channel with W reused, are below. Both sides ran in one job on the
+same nodes.
+
+| Devices | Warm call, extra row (s) | Warm call, waves (s) |
+| ---: | ---: | ---: |
+| 4 | 29.75 | 29.76 (same layout) |
+| 8 | 23.73 | 16.90 |
+| 16 | 10.06 | 10.22 (waves forced) |
+
+The full driver used the same inputs and placement as the four-device
+run, with UCX across nodes. Each side ran once per device count, on
+different nodes.
+
+| Metric | 4 | 8, extra row | 8, waves | 16 (both) |
+| --- | ---: | ---: | ---: | ---: |
+| Driver time (s) | 1992.88 | 1443.57 | 1287.66 | 887.87 / 891.91 |
+| χ₀ (s) | 770.7 | 489.36 | 491.13 | 331.34 / 331.63 |
+| Σc (s) | 966.89 | 730.64 | 573.97 | 362.43 / 360.91 |
+| LibGDLA contraction (s) | 828.40 | 640.58 | 485.46 | 301.73 / 300.96 |
+| Largest rank products / agreement (s) | — | 520.6 / 35.1 | 367.6 / 7.1 | 200.4 / 13.5 |
+| Smallest rank products / agreement (s) | — | 298.7 / 282.4 | 356.7 / 19.8 | 163.8 / 55.3 |
+| Busiest device peak (GiB) | 9.35 | 8.92 | 8.79 | 7.57 / 7.59 |
+| Host high-water mark per node (GiB) | 38.53 | 25.99 | 25.78 | 22.90 / 22.92 |
+
+Relative to four devices the driver reaches 77% parallel efficiency on
+eight devices (69% before) and 56% on sixteen. Σc alone reaches 84% and
+67%. χ₀ reaches 78% and 58%. About 100 to 140 s of the driver lies
+outside χ₀, W, Σc and exchange and does not shrink with more devices.
+The busiest device stays near 8 to 9 GiB because every rank holds the full
+W and the C it needs.
+
+Waves changed the largest differences against the extra-row run by at most
+3.7e-12 Ha over 1,781,350 self-energy values and 2e-11 in the
+quasiparticle energies. The GW, KS and EXX path energies were identical.
+The sixteen-device outputs were bitwise identical.
+
 ## Reproduction checks
 
 Rebuild the LibRPA translation units that instantiate LibGDLA. Enable
@@ -73,7 +121,7 @@ Set `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to 7. Use the
 and check the actual plan in the full driver. The device memory already
 in use at planning time can differ from an isolated replay.
 
-For this input, expect four slices per call, X reuse on both spin
+For this input on four or eight devices, expect four slices per call, X reuse on both spin
 channels and W reuse on the second channel. Only the eligible channel
 restores 780 blocks per sign. Check both signs against the original
 output by global block key. Changing the layout can change rounding.
