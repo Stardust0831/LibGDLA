@@ -6,6 +6,7 @@
 #include "../periodic_gw.hpp"
 #include "GW_Block2D.h"
 #include "Loop3_2D.h"
+#include "SuperAtom_Clusters.h"
 #include <gdla/gdla_config.h>
 #include <array>
 #include <cstdlib>
@@ -59,6 +60,15 @@ public:
         use_atom_pairs(std::move(ao),std::move(aux));
         force_periodic_ = true;
     }
+    // Opt-in spatial / sparsity-graph super-atom cluster blocking for Gamma GPU GW.
+    // Pass 0 or 1 to disable; values >= 2 group atoms into super-atom clusters.
+    void use_superatom_clusters(int target_size = 8) {
+        if (grid_ || periodic_) throw std::logic_error("Configure super-atom clusters before set_parallel");
+        if (target_size < 0) throw std::invalid_argument("Super-atom cluster size must be non-negative");
+        superatom_cluster_size_ = target_size;
+        superatom_explicit_ = true;
+    }
+    int superatom_cluster_size() const { return superatom_cluster_size_; }
     void set_parallel(const MPI_Comm &comm, const std::map<int, Position> &positions,
                       const std::array<Position, 3> &lattice, const Cell &period) {
         mpi_dense_pair_ = PairMode::Disabled;
@@ -66,9 +76,13 @@ public:
         mpi_dense_cache_enabled_ = false;
         mpi_dense_coefficients_.reset();
         mpi_dense_c_name_.clear();
+        superatom_caches_.clear();
 #endif
-        const std::array<int, 6> options{period[0], period[1], period[2], tiles_per_panel_,
-                                         overlap_panels_, force_periodic_};
+        if (!superatom_explicit_) {
+            superatom_cluster_size_ = Pair2D::superatom_env_cluster_size(comm);
+        }
+        const std::array<int, 7> options{period[0], period[1], period[2], tiles_per_panel_,
+                                         overlap_panels_, force_periodic_, superatom_cluster_size_};
         auto root_options = options;
         MPI_Bcast(root_options.data(), int(root_options.size()), MPI_INT, 0, comm);
         const bool custom_panels = tiles_per_panel_ != 1 || overlap_panels_;
@@ -173,6 +187,7 @@ public:
             GW_AtomPair::set_Cs(in, threshold, suffix);
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
+            superatom_caches_.erase(suffix);
 #endif
             return;
         }
@@ -197,6 +212,7 @@ public:
             GW_AtomPair::free_Cs(suffix);
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
             if (mpi_dense_c_name_ == suffix) mpi_dense_coefficients_.reset();
+            superatom_caches_.erase(suffix);
 #endif
             return;
         }
@@ -219,7 +235,8 @@ public:
     bool can_try_Sigmas_pair() const {
         if (periodic_) return periodic_->can_try_Sigmas_pair();
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
-        return mpi_dense_pair_ != PairMode::Disabled ||
+        return (block_gpu_ && !selected_ && superatom_cluster_size_ >= 2) ||
+               mpi_dense_pair_ != PairMode::Disabled ||
                (block_gpu_ && uses_dense_blocks() && grid_->size() == 1);
 #else
         return false;
@@ -243,7 +260,11 @@ public:
         }
         std::array<Tiles,2> tiles;
         bool ran;
-        if (mpi_dense_pair_ == PairMode::Automatic) {
+        if (block_gpu_ && !selected_ && superatom_cluster_size_ >= 2) {
+            Pair2D::contract_superatom_pair_device(*grid_, ao_, aux_, positions_, c, w, g0, g1, tiles,
+                                                   superatom_cluster_size_, superatom_caches_[c_name]);
+            ran = true;
+        } else if (mpi_dense_pair_ == PairMode::Automatic) {
             auto *cache = mpi_dense_cache_enabled_ ? &mpi_dense_coefficients_ : nullptr;
             ran = Pair2D::try_contract_mpi_dense_auto_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles, cache);
             if (!ran) mpi_dense_coefficients_.reset();
@@ -283,11 +304,16 @@ public:
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
         if (block_gpu_) {
             const bool dense = uses_dense_blocks();
-            const bool ran_fixed = dense && grid_->size() == 1 &&
-                Pair2D::try_contract_dense_fixed_device(*grid_, ao_, aux_, c->second, w->second, g->second,
-                    out, block_gpu_->context.queue(), &block_gpu_->coefficients[suffix[0]]);
-            if (!ran_fixed)
-                Pair2D::contract_device(*grid_, ao_, aux_, c->second, w->second, g->second, out);
+            if (!dense && superatom_cluster_size_ >= 2) {
+                Pair2D::contract_superatom_device(*grid_, ao_, aux_, positions_, c->second, w->second, g->second,
+                                                  out, superatom_cluster_size_, superatom_caches_[suffix[0]]);
+            } else {
+                const bool ran_fixed = dense && grid_->size() == 1 &&
+                    Pair2D::try_contract_dense_fixed_device(*grid_, ao_, aux_, c->second, w->second, g->second,
+                        out, block_gpu_->context.queue(), &block_gpu_->coefficients[suffix[0]]);
+                if (!ran_fixed)
+                    Pair2D::contract_device(*grid_, ao_, aux_, c->second, w->second, g->second, out);
+            }
             if (dense) Block2D::detail::drop_zero_sigma_blocks(out);
         } else
 #endif
@@ -307,6 +333,8 @@ private:
     int edge_ = 64;
     int tiles_per_panel_ = 1;
     bool overlap_panels_ = false;
+    int superatom_cluster_size_ = 0;
+    bool superatom_explicit_ = false;
     std::unique_ptr<Block2D::BasisAxes> axes_;
     std::unique_ptr<BlockCyclic::Layout> layout_;
 #if DDLA_HAS_GPU
@@ -321,6 +349,7 @@ private:
     bool mpi_dense_cache_enabled_ = false;
     std::string mpi_dense_c_name_;
     Pair2D::MpiDenseCache mpi_dense_coefficients_;
+    std::map<std::string, Pair2D::SuperAtomCache> superatom_caches_;
 #endif
 #endif
 

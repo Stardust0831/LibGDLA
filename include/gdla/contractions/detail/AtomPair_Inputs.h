@@ -54,6 +54,7 @@ public:
         MPI_Allreduce(&local, &all_valid, 1, MPI_INT, MPI_MIN, comm);
         if (!all_valid) throw std::invalid_argument("Invalid atom list or dimensions for the 2D basis");
         grid_ = std::make_shared<Pair2D_Grid>(comm, atoms);
+        positions_ = positions;
         inputs_.clear();
     }
 
@@ -73,6 +74,7 @@ public:
 protected:
     Basis ao_, aux_;
     std::shared_ptr<Pair2D_Grid> grid_;
+    std::map<int, Position> positions_;
     std::map<std::string, Tiles> inputs_;
 
     // dimensions: C = (aux_i,ao_i,ao_j), W = (aux_i,aux_j), G = (ao_i,ao_j).

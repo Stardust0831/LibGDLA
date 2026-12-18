@@ -263,4 +263,24 @@ if(BUILD_TESTING)
             endif()
         endforeach()
     endif()
+
+    add_executable(gdla_superatom_test tests/superatom_clusters.cpp)
+    target_link_libraries(gdla_superatom_test PRIVATE gdla)
+    foreach(np IN ITEMS 1 2 4)
+        add_test(NAME superatom_clusters_cpu_${np}
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_superatom_test> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(superatom_clusters_cpu_${np} PROPERTIES
+            PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        if((gdla_test_gamma_gpu AND np EQUAL 1) OR gdla_test_gamma_multi_gpu)
+            add_test(NAME superatom_clusters_gpu_${np}
+                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_superatom_test> ${MPIEXEC_POSTFLAGS} --gpu)
+            set_tests_properties(superatom_clusters_gpu_${np} PROPERTIES
+                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        endif()
+    endforeach()
+
+    add_executable(gdla_superatom_bench tests/superatom_bench.cpp)
+    target_link_libraries(gdla_superatom_bench PRIVATE gdla)
 endif()

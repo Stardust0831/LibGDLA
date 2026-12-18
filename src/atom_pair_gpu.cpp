@@ -1,6 +1,7 @@
 // Adapted from LibRI. See licenses/LibRI-NOTICE.md.
 // Device implementation for the real, period-one atom-pair CWCG path.
 #include <gdla/contractions/detail/AtomPair_Device.h>
+#include <gdla/contractions/detail/SuperAtom_Clusters.h>
 #include <gdla/pgemm.hpp>
 #include <gdla/gdla_config.h>
 #include "detail/atom_pair_gpu_api.hpp"
@@ -1487,6 +1488,36 @@ void broadcast_panel([[maybe_unused]] double *data, [[maybe_unused]] size_t word
     throw std::logic_error("Missing transport for a distributed device panel");
 }
 
+bool panel_transport_is_ccl() {
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    if (auto queue = DevicePanelScope::queue()) {
+        return ddla::ddlaGetCommunication(queue) == ddla::DdlaCommunication::CCL;
+    }
+#endif
+    return false;
+}
+
+void broadcast_panel_on_stream([[maybe_unused]] double *data, [[maybe_unused]] size_t words,
+                               [[maybe_unused]] int root, [[maybe_unused]] bool row,
+                               [[maybe_unused]] void *stream) {
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    if (auto queue = DevicePanelScope::queue()) {
+        const bool can_async = (stream != nullptr) &&
+                               (ddla::ddlaGetCommunication(queue) == ddla::DdlaCommunication::CCL);
+        if (can_async) {
+            ddla::DDLA_CHECK(ddla::ddlaSetStream(queue, stream));
+        }
+        const auto scope = row ? ddla::DdlaCommScope::Row : ddla::DdlaCommScope::Col;
+        ddla::DDLA_CHECK(ddla::ddlaBroadcast(queue, scope, data, words * sizeof(double), root));
+        if (can_async) {
+            ddla::DDLA_CHECK(ddla::ddlaSetStream(queue, nullptr));
+        }
+        return;
+    }
+#endif
+    broadcast_panel(data, words, root, row);
+}
+
 void exchange_panel([[maybe_unused]] int peer, [[maybe_unused]] const double *send,
                     [[maybe_unused]] double *recv, [[maybe_unused]] size_t words) {
 #if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
@@ -2227,5 +2258,8 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
         return result;
     });
 }
+
+
+#include "detail/superatom_gpu.inc"
 
 } // namespace gdla::contractions::detail::Pair2D
