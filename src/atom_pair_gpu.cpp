@@ -467,21 +467,47 @@ __global__ void variable_gemm(const VariableOp *ops, int count, std::uint64_t ti
         }
     }
 }
-// Reuse one packed table for the three pointer arrays of each batched GEMM.
+// A few recurring shapes (e.g. two atomic species) can use vendor kernels
+// without padding the tensors. Keep the variable kernel for fragmented work.
+bool use_blas_batches(const Batch &batch) {
+    if (batch.groups.size() <= 1) return true;
+#if defined(__HIPCC__)
+    constexpr size_t max_groups = 4;
+    constexpr double min_fmas_per_launch = 8 * 1024 * 1024;
+    if (batch.groups.size() > max_groups) return false;
+    double work = 0;
+    for (const auto &[shape, ops] : batch.groups)
+        work += double(shape[2]) * shape[3] * shape[4] * ops.size();
+    return work >= min_fmas_per_launch * batch.groups.size();
+#else
+    return false;
+#endif
+}
+
+// One upload per sweep step, including mixed shapes. Each group has
+// adjacent A, B and C pointer arrays. The tensor payloads stay in place.
 class PointerTables {
     std::vector<const double *> host_;
     Buffer<const double *> device_;
 
   public:
-    const double **upload(const std::vector<Operands> &operands) {
-        const size_t count = operands.size();
-        if (count > INT_MAX || count > host_.max_size() / 3)
-            throw std::length_error("GPU contraction batch exceeds pointer-array limit");
+    const double **upload(const Batch &batch) {
+        size_t count = 0;
+        for (const auto &[shape, ops] : batch.groups) {
+            if (ops.size() > INT_MAX || ops.size() > host_.max_size() / 3 - count)
+                throw std::length_error("GPU contraction batch exceeds pointer-array limit");
+            count += ops.size();
+        }
         host_.resize(3 * count);
-        for (size_t i = 0; i < count; ++i) {
-            host_[i] = operands[i].a;
-            host_[count + i] = operands[i].b;
-            host_[2 * count + i] = operands[i].c;
+        auto next = host_.data();
+        for (const auto &[shape, ops] : batch.groups) {
+            const size_t n = ops.size();
+            for (size_t i = 0; i < n; ++i) {
+                next[i] = ops[i].a;
+                next[n + i] = ops[i].b;
+                next[2 * n + i] = ops[i].c;
+            }
+            next += 3 * n;
         }
         device_.upload(host_);
         return device_.ptr();
@@ -532,11 +558,13 @@ struct Engine {
         batch.groups.clear();
     }
     void run(Batch &batch, double beta) {
-        if (batch.groups.size() > 1) {
+        if (batch.groups.empty()) return;
+        if (!use_blas_batches(batch)) {
             variable(batch, beta);
             return;
         }
         const double one = 1;
+        auto ap = pointer_arrays.upload(batch);
         for (const auto &group : batch.groups) {
             const auto &s = group.first;
             const auto &ops = group.second;
@@ -544,10 +572,11 @@ struct Engine {
             const auto ta = s[0] ? gpu::transpose : gpu::no_transpose,
                        tb = s[1] ? gpu::transpose : gpu::no_transpose;
             const size_t count = ops.size();
-            auto ap = pointer_arrays.upload(ops), bp = ap + count;
+            auto bp = ap + count;
             auto cp = const_cast<double **>(bp + count);
             blas(GPU_BLAS(DgemmBatched)(handle, tb, ta, n, m, k, &one, bp, s[1] ? k : n, ap, s[0] ? m : k,
                                         &beta, cp, n, static_cast<int>(count)));
+            ap += 3 * count;
         }
         batch.groups.clear();
     }
