@@ -1511,7 +1511,6 @@ struct AsyncComm {
 
     void ensure_init() {
         if (initialized) return;
-        check(GPU_RUNTIME(StreamCreateWithFlags)(&comm_stream, kStreamNonBlocking));
         for (int i = 0; i < 2; ++i) {
             check(GPU_RUNTIME(EventCreateWithFlags)(&bcast_done[i], kEventDisableTiming));
             check(GPU_RUNTIME(EventCreateWithFlags)(&slot_free[i], kEventDisableTiming));
@@ -1525,12 +1524,38 @@ struct AsyncComm {
             if (bcast_done[i]) (void)GPU_RUNTIME(EventDestroy)(bcast_done[i]);
             if (slot_free[i]) (void)GPU_RUNTIME(EventDestroy)(slot_free[i]);
         }
-        if (comm_stream) (void)GPU_RUNTIME(StreamDestroy)(comm_stream);
     }
 
     AsyncComm() = default;
     AsyncComm(const AsyncComm &) = delete;
     AsyncComm &operator=(const AsyncComm &) = delete;
+};
+
+struct AsyncStreamGuard {
+    AsyncComm &async;
+    GpuStream stream = nullptr;
+    bool owned_by_ddla = false;
+
+    AsyncStreamGuard(AsyncComm &a, bool enable) : async(a) {
+        if (!enable) return;
+        check(GPU_RUNTIME(StreamCreateWithFlags)(&stream, kStreamNonBlocking));
+        owned_by_ddla = bind_panel_stream(static_cast<void *>(stream));
+        async.comm_stream = stream;
+    }
+
+    ~AsyncStreamGuard() {
+        async.comm_stream = nullptr;
+        if (!stream) return;
+        (void)GPU_RUNTIME(StreamSynchronize)(stream);
+        if (owned_by_ddla) {
+            release_panel_stream();
+        } else {
+            (void)GPU_RUNTIME(StreamDestroy)(stream);
+        }
+    }
+
+    AsyncStreamGuard(const AsyncStreamGuard &) = delete;
+    AsyncStreamGuard &operator=(const AsyncStreamGuard &) = delete;
 };
 
 struct Workspace {
@@ -1917,6 +1942,7 @@ inline void compute_x_multi(const SuperAtomCoefficients &sc, int n_g,
     }
     if (plans.empty()) return;
 
+    AsyncStreamGuard async_stream_guard(ws.async, use_async);
     if (use_async) {
         ws.async.ensure_init();
         if (!all_pack_src.empty()) {
@@ -2131,6 +2157,7 @@ inline void compute_y_chunk_multi(const SuperAtomCoefficients &sc, int n_g,
     }
     if (plans.empty()) return;
 
+    AsyncStreamGuard async_stream_guard(ws.async, use_async);
     if (use_async) {
         ws.async.ensure_init();
         if (!all_pack_src.empty()) {
@@ -2336,6 +2363,7 @@ inline void run_cwcg_term22(const SuperAtomCoefficients &sc, const Buffer<double
     }
     if (plans.empty()) return;
 
+    AsyncStreamGuard async_stream_guard(ws.async, use_async);
     if (use_async) {
         ws.async.ensure_init();
         if (!all_pack_src.empty()) {
@@ -2703,6 +2731,7 @@ inline void run_cwcg_left_partner(const SuperAtomCoefficients &sc, const Buffer<
     }
     if (plans.empty()) return;
 
+    AsyncStreamGuard async_stream_guard(ws.async, use_async);
     if (use_async) {
         ws.async.ensure_init();
         if (!all_pack_src.empty()) {
@@ -3084,6 +3113,7 @@ inline void run_cwcg_hc(const SuperAtomCoefficients &sc, int n_g,
     }
     if (plans.empty()) return;
 
+    AsyncStreamGuard async_stream_guard(ws.async, use_async);
     if (use_async) {
         ws.async.ensure_init();
         ws.async.db_a[0].reserve(max_h_words);
@@ -3505,6 +3535,7 @@ inline void run_chi0_direct_multi(const SuperAtomCoefficients &sc, int n_g,
     }
     if (plans.empty()) return;
 
+    AsyncStreamGuard async_stream_guard(ws.async, use_async);
     if (use_async) {
         ws.async.ensure_init();
         if (!all_pack_src.empty()) {

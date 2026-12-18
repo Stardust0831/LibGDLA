@@ -1497,21 +1497,39 @@ bool panel_transport_is_ccl() {
     return false;
 }
 
+// Bind a caller-created non-blocking GPU stream to the active LibDDLA CCL handle.
+// LibDDLA::ddlaSetStream takes ownership of non-null streams and destroys the
+// previous owned stream on replacement; bind once per async phase and restore
+// nullptr via release_panel_stream() on exit so LibDDLA destroys it cleanly.
+bool bind_panel_stream([[maybe_unused]] void *stream) {
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    if (stream != nullptr) {
+        if (auto queue = DevicePanelScope::queue()) {
+            if (ddla::ddlaGetCommunication(queue) == ddla::DdlaCommunication::CCL) {
+                ddla::DDLA_CHECK(ddla::ddlaSetStream(queue, stream));
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
+void release_panel_stream() {
+#if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
+    if (auto queue = DevicePanelScope::queue()) {
+        (void)ddla::ddlaSetStream(queue, nullptr);
+    }
+#endif
+}
+
 void broadcast_panel_on_stream([[maybe_unused]] double *data, [[maybe_unused]] size_t words,
                                [[maybe_unused]] int root, [[maybe_unused]] bool row,
                                [[maybe_unused]] void *stream) {
 #if GDLA_HAS_DDLA_BUFFER_COMMUNICATION
     if (auto queue = DevicePanelScope::queue()) {
-        const bool can_async = (stream != nullptr) &&
-                               (ddla::ddlaGetCommunication(queue) == ddla::DdlaCommunication::CCL);
-        if (can_async) {
-            ddla::DDLA_CHECK(ddla::ddlaSetStream(queue, stream));
-        }
         const auto scope = row ? ddla::DdlaCommScope::Row : ddla::DdlaCommScope::Col;
         ddla::DDLA_CHECK(ddla::ddlaBroadcast(queue, scope, data, words * sizeof(double), root));
-        if (can_async) {
-            ddla::DDLA_CHECK(ddla::ddlaSetStream(queue, nullptr));
-        }
         return;
     }
 #endif
