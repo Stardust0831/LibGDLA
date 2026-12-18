@@ -1645,6 +1645,79 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
     });
 }
 
+// Two signs on an MPI atom-pair grid. Keep only one X (or Y) at a time.
+// Both H fields must be live when we reuse each C^T W panel in H11.
+bool try_contract_mixed_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                    const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                    std::array<Map,2> &sigma) {
+    if (grid.size() < 2) return false;
+    detail::check_basis(grid, ao, aux);
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, w, ao, aux, 'W');
+    detail::check_field(grid, g0, ao, aux, 'G');
+    detail::check_field(grid, g1, ao, aux, 'G');
+    // Screening can give different G sparsity at positive and negative times.
+    // The shared H11 traversal is valid only for matching partner keys.
+    int ready = g0.size() == g1.size() &&
+        std::equal(g0.begin(), g0.end(), g1.begin(), [](const auto &a, const auto &b) {
+            return a.first == b.first;
+        });
+    size_t free_bytes = 0, total_bytes = 0;
+    check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total_bytes));
+    long double working = 0;
+    for (int a : grid.row_atoms()) for (int b : grid.col_atoms()) {
+        const long double pq = static_cast<long double>(ao.at(a)) * ao.at(b);
+        const long double u = aux.at(a), v = aux.at(b);
+        working += sizeof(double) * (pq * (2 + 2*v + std::max(u,v)) + u*v);
+    }
+    // Leave headroom for panels, BLAS and the engine's scratch buffers.
+    if (2 * working + (size_t(1) << 30) > free_bytes) ready = 0;
+    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, grid.comm());
+    if (!ready) return false;
+
+    DevicePanelScope collectives(grid);
+    run_sweep(grid, "mixed-width paired contraction", [&] {
+        Engine engine;
+        const auto reversed_c = reversed_coefficients(grid, c);
+        const CoefficientPanels forward{c, nullptr, false, nullptr}, reversed{reversed_c, nullptr, true, nullptr};
+        Panel weight;
+        weight.set(local_weights(grid, w));
+        std::vector<double>().swap(weight.host);
+        const Map *greens[] = {&g0, &g1};
+        std::array<std::optional<Field>, 2> h, out;
+        auto orbital = [&](int a, int b) { return Shape_Vector{ao.at(a), ao.at(b)}; };
+        auto x_shape = [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; };
+        auto h_shape = [&](int a, int b) { return Shape_Vector{ao.at(a), aux.at(b), ao.at(b)}; };
+        for (size_t i = 0; i < 2; ++i) {
+            out[i].emplace(grid, orbital);
+            Field x(grid, x_shape);
+            multiply(grid, ao, aux, c, *greens[i], Product::X, x, engine);
+            both_centers(grid, ao, aux, reversed_c, weight, x, *out[i], engine);
+            h[i].emplace(grid, h_shape);
+            weighted_right(grid, ao, aux, weight, x, *h[i], engine);
+        }
+        add_h11(grid, ao, aux, reversed, w, g0, weight, *h[0], engine, &g1, &*h[1]);
+        for (size_t i = 0; i < 2; ++i) {
+            multiply(grid, ao, aux, *h[i], forward, Product::HC, *out[i], engine);
+            h[i].reset();
+        }
+        std::array<Map, 2> result;
+        for (size_t i = 0; i < 2; ++i) {
+            Field t(grid, x_shape);
+            {
+                Field y(grid, [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; });
+                multiply(grid, ao, aux, *greens[i], reversed, Product::Y, y, engine);
+                weighted_y(grid, ao, aux, weight, y, t, engine);
+            }
+            multiply(grid, ao, aux, reversed, t, Product::CT, *out[i], engine);
+            auto tiles = out[i]->download();
+            result[i] = detail::release(grid, tiles);
+        }
+        sigma = std::move(result);
+    });
+    return true;
+}
+
 struct MpiDenseCoefficients {
     struct DeviceCopies {
         Buffer<double> forward, reversed;

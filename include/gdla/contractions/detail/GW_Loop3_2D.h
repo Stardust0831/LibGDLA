@@ -217,7 +217,12 @@ public:
     bool can_try_Sigmas_pair() const {
         if (periodic_) return periodic_->can_try_Sigmas_pair();
 #if DDLA_HAS_GPU && GDLA_HAS_ATOM_PAIR_KERNELS
-        return mpi_dense_pair_ || (block_gpu_ && uses_dense_blocks() && grid_->size() == 1);
+        if (mpi_dense_pair_) return true;
+        if (!block_gpu_) return false;
+        if (uses_dense_blocks()) return grid_->size() == 1;
+        // The uniform-width path has its own eligibility and cache contract.
+        return grid_->size() > 1 && !aux_.empty() &&
+            std::any_of(aux_.begin(), aux_.end(), [&](const auto &e) { return e.second != aux_.begin()->second; });
 #else
         return false;
 #endif
@@ -245,6 +250,11 @@ public:
                                                                     mpi_dense_coefficients_);
         } else if (mpi_dense_pair_) {
             ran = Pair2D::try_contract_mpi_dense_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles);
+        } else if (!uses_dense_blocks()) {
+            // Keep native atom-pair ownership, including explicitly zero tiles.
+            if (!Pair2D::try_contract_mixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles)) return false;
+            result = {gw_output(std::move(tiles[0])), gw_output(std::move(tiles[1]))};
+            return true;
         } else {
             ran = Pair2D::try_contract_dense_fixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
                                                                 block_gpu_->context.queue(),

@@ -15,6 +15,9 @@ Map chi0_atom_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
 void release_chi0_coefficients(const Grid &grid);
 void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &c, const Map &w,
                      const Map &g, Map &sigma);
+bool try_contract_mixed_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                    const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                    std::array<Map,2> &sigma);
 struct DenseFixedCoefficients;
 using DenseFixedCache = std::shared_ptr<DenseFixedCoefficients>;
 

@@ -434,9 +434,17 @@ invalid inputs or runtime failures as errors.
 | GPU configuration | How to select it | Input requirements |
 |---|---|---|
 | One rank | `use_dense_blocks(ao, aux, block_size)` and `use_gpu()` | At most 128 atoms, exactly 13 orbitals and 61 auxiliary functions per atom, all pairs present in C, W and both G fields. |
-| Multiple ranks | `use_atom_pairs(ao, aux)`, `use_gpu()` and `GDLA_MPI_DENSE_PAIR=1` | Same 13/61 dimensions, at most 256 atoms and at least the larger grid dimension. Sparse keys are allowed. |
+| Multiple ranks, uniform 13/61 | `use_atom_pairs(ao, aux)`, `use_gpu()` and `GDLA_MPI_DENSE_PAIR=1` | Same 13/61 dimensions, at most 256 atoms and at least the larger grid dimension. Sparse keys are allowed. |
+| Multiple ranks, mixed auxiliary widths | `use_atom_pairs(ao, aux)` and `use_gpu()` | The two G fields have identical local keys after screening on every rank. The memory preflight must pass on all devices. |
 
-On multiple ranks, `GDLA_MPI_DENSE_CACHE_C` defaults to 1 for the paired path.
+For mixed auxiliary widths, the two contractions share the reversed
+coefficients, W and each intermediate `C^T W` in H11. Both H fields
+are live, while X and Y are built one sign at a time. The collective
+preflight can decline the pair before either result is modified.
+Measure both signs together, including preparation. A shared product
+counts once when estimating executed work.
+
+For the multiple-rank 13/61 path, `GDLA_MPI_DENSE_CACHE_C` defaults to 1.
 Use `0` to compare per-call uploads when memory is tight or C changes often.
 Set `GDLA_DENSE22_AUDIT=1` to check `GDLA_MPI_DENSE_PAIR` and
 `GDLA_MPI_DENSE_C_CACHE rebuilt=`. `GDLA_MPI_DENSE_PANEL` defaults to 32

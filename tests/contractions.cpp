@@ -272,6 +272,22 @@ void check_mixed_gamma(int rank) {
         pair::contract_device(grid, orbitals, auxiliaries, c, w, *g, got);
         compare_blocks(ref, got);
     }
+    if (grid.size() > 1) {
+        std::array<pair::Map,2> both;
+        if (!pair::try_contract_mixed_pair_device(grid, orbitals, auxiliaries, c, w, gp, gn, both))
+            throw std::runtime_error("Mixed Gamma pair declined");
+        for (int sign = 0; sign < 2; ++sign) {
+            pair::Map ref;
+            pair::contract(grid, orbitals, auxiliaries, c, w, sign ? gn : gp, ref);
+            compare_blocks(ref, both[sign]);
+        }
+        auto screened = gn;
+        if (!rank) screened.erase(screened.begin());
+        auto saved = both;
+        if (pair::try_contract_mixed_pair_device(grid, orbitals, auxiliaries, c, w, gp, screened, both))
+            throw std::runtime_error("Mixed Gamma accepted inconsistent screening");
+        for (int sign = 0; sign < 2; ++sign) compare_blocks(saved[sign], both[sign]);
+    }
 }
 
 void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
