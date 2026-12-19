@@ -603,6 +603,25 @@ and owners. The paired path shares two products.
   to one shared matrix scratch buffer. The solver waits before reusing
   the lists, growing the buffer or leaving Pair11.
 
+A single-sign compact call, such as raw exchange, batches the closures by
+operand shape instead:
+
+* Close22, Close21, Close12 and Close11 collect terms whose X or H, W, C
+  and output tiles have equal shapes, across outputs and partner atoms,
+  up to the panel limit (128 terms for moved Close22 tiles). Every launch
+  is then a uniform batch. Within a batch each output sums its terms in
+  traversal order, but one output's terms can span several batches, so
+  the order of floating-point additions changes.
+* Close21 and Close12 share the X·W product only within a batch.
+* Pair11 batches equal shapes across W keys, and each term reads its own
+  W and G. A term goes to the first open batch of its shape that does not
+  yet hold its H tile, so no launch writes a tile twice.
+
+For Mo2C HSE with spin-orbit coupling on a 9x9x9 mesh and 4 DCUs, one
+exchange call fell from 20.0 s to 11.0 s. Close22 went from about 3,800
+batches of 9 terms each, at 0.49 TFLOP/s per DCU (7.0 s), to 140 batches
+taking 1.2 s.
+
 For large intermediates, paired compact GW first cuts the global key list
 into slices. For each slice it counts owned tiles and distinct receive
 tiles on each rank, then takes the maximum across ranks. Adjacent slices

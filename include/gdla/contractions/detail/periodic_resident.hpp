@@ -120,6 +120,36 @@ public:
         if (!other_g) gpu::sync(queue_);
     }
 
+    // Single-sign Pair11 across W keys: every term reads its own W and G.
+    // The caller keeps the H outputs of one batch distinct, so the second
+    // GEMM still accumulates directly.
+    template<class Input,class Output>
+    void pair_batch(const std::vector<Term>& batch,Input view,Output output) {
+        if (batch.empty()) return;
+        std::size_t words=0;
+        for (const auto& t:batch) {
+            const auto& dims=view(C,t.input[0]).shape;
+            words+=dims[1]*dims[2]*view(W,t.input[1]).shape[1];
+        }
+        if (pending_pairs_ || words>tmp_.capacity()) finish_pairs();
+        if (words>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
+        tmp_.resize(words);
+        first_.prepare(batch.size(),true);
+        second_.prepare(batch.size(),true);
+        auto* tmp=tmp_.data();
+        for (const auto& t:batch) {
+            const auto a=view(C,t.input[0]),b=view(W,t.input[1]),g=view(G,t.input[1]);
+            const auto p=a.shape[1],j=a.shape[2],v=b.shape[1];
+            first_.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
+            second_.add(j*v,g.shape[1],p,tmp,g.ptr,output(t.out).ptr);
+            tmp+=p*j*v;
+        }
+        GWInterval timer{profile.products};
+        first_.launch();
+        second_.launch(T(1));
+        gpu::sync(queue_);
+    }
+
     // W has logical shape [u,v] and transposed storage. X has been transposed
     // once per image to [p,j,u]. Ordinary transposes also apply to complex GW.
     template<class Input>
@@ -1044,6 +1074,33 @@ public:
 #endif
                     GWInterval local{profile().local_work};
                     const auto index=static_cast<std::size_t>(s);
+                    if (s==Stage::Pair11 && !partner) {
+                        // One sign: batch equal shapes across W keys. No two
+                        // GEMMs of one launch may write the same H tile, so a
+                        // term goes to the first open batch of its shape that
+                        // does not hold its tile yet.
+                        const auto capacity=std::min<std::size_t>(limit_,128);
+                        struct Batch { std::vector<Term> terms; std::set<Key> outs; };
+                        std::map<std::array<std::size_t,5>,std::vector<Batch>> batches;
+                        auto launch=[&](Batch& b) {
+                            engine_.pair_batch(b.terms,input,target);
+                            b.terms.clear(); b.outs.clear();
+                        };
+                        local_terms(s,slice,[&](const Term& t) {
+                            const auto& c=t.input[0];
+                            const auto& w=t.input[1];
+                            auto& open=batches[{aux_.at(c[0]),ao_.at(c[0]),ao_.at(c[1]),
+                                                aux_.at(w[1]),ao_.at(w[1])}];
+                            auto b=std::find_if(open.begin(),open.end(),
+                                [&](const Batch& x) { return !x.outs.count(t.out); });
+                            if (b==open.end()) b=open.emplace(open.end());
+                            b->terms.push_back(t);
+                            b->outs.insert(t.out);
+                            if (b->terms.size()==capacity) launch(*b);
+                        });
+                        for (auto& [sig,open]:batches) for (auto& b:open) launch(b);
+                        return;
+                    }
                     if (s==Stage::Pair11) {
                         const auto capacity=std::min<std::size_t>(limit_,128);
                         std::vector<Term> panel;
@@ -1110,6 +1167,32 @@ public:
                             if (!jobs) panel.clear();
                         });
                         flush();
+                    } else if (s!=Stage::LeftCG && s!=Stage::RightCG) {
+                        // Batch the closures by equal operand shapes across
+                        // outputs and partners, so the GEMMs of a launch are
+                        // uniform: Close22 otherwise runs one short batch per
+                        // (output, X partner), the others variable-size batches.
+                        // Close21 and Close12 still share X W within a batch.
+                        // Each output keeps its terms in traversal order within a batch.
+                        struct Batch { std::map<Key,std::vector<const Term*>> groups; std::size_t jobs=0; };
+                        std::map<std::vector<std::size_t>,Batch> batches;
+                        const auto ops=operands(s);
+                        std::vector<std::size_t> shapes;
+                        auto launch=[&](Batch& b) {
+                            engine_.products(s,b.groups,b.jobs,input,target);
+                            b.groups.clear(); b.jobs=0;
+                        };
+                        local_terms(s,slice,[&](const Term& t) {
+                            if (skip(t)) return;
+                            shapes.clear();
+                            for (int i=0;i<ops.count;++i)
+                                for (auto d:shape(ops.field[i],t.input[i],ao_,aux_)) shapes.push_back(d);
+                            for (auto d:shape(G,t.out,ao_,aux_)) shapes.push_back(d);
+                            auto& b=batches[shapes];
+                            b.groups[t.out].push_back(&t);
+                            if (++b.jobs==capacity) launch(b);
+                        });
+                        for (auto& [sig,b]:batches) launch(b);
                     } else {
                         local_terms(s,slice,[&](const Term& t) {
                             if (skip(t)) return;
