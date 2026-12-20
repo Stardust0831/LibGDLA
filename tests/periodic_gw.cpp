@@ -43,6 +43,47 @@ const Basis ao{{3,2},{8,1}}, aux{{3,1},{8,2}};
 const std::map<int,Point> positions{{3,{0,0,0}},{8,{.5,.5,.5}}};
 template<class T> using Input=typename PeriodicGW<T>::Native;
 
+// A large single-source W may bypass both packed buffers. Repeated
+// translations still fold first, screening is strict, and the result
+// must own its storage after the caller edits or releases the input.
+void check_w_distribution(int rank,int ranks) {
+    using namespace periodic_detail;
+    using Z=std::complex<double>;
+    for (bool overlap:{false,true}) {
+        Input<Z> input;
+        auto add=[&](int r,Z value) {
+            RI::Tensor<Z> tile({64,64});
+            tile.ptr()[4095]=value;
+            input[3][{8,Cell{r,0,0}}]=std::move(tile);
+        };
+        if (!rank) {
+            add(0,{0.,2.}); add(9,{0.,-1.});  // exactly the threshold
+            add(1,{0.,3.}); add(10,{0.,-1.});
+            add(2,{2.,0.}); add(3,{.75,0.});
+        }
+        if (rank==ranks-1) {
+            add(4,{.8,.8});
+            if (overlap && ranks>1) add(3,{.75,0.});
+        }
+        auto calc=[&](bool direct) {
+            return distribute_shaped(MPI_COMM_WORLD,rank,ranks,{9,1,1},
+                [](const Key&){return RI::Shape_Vector{64,64};},input,1.,nullptr,nullptr,direct);
+        };
+        auto ref=calc(false),got=calc(true);
+        for (auto& [i,row]:input)
+            for (auto& [j,t]:row) t.ptr()[4095]=Z(-9.,-9.);
+        int bad=got.owner!=ref.owner || got.owner.size()!=std::size_t(3+(overlap && ranks>1)) ||
+                got.local.size()!=ref.local.size();
+        for (const auto& [k,t]:ref.local) {
+            auto it=got.local.find(k);
+            if (it==got.local.end() || !std::equal(t.ptr(),t.ptr()+4096,it->second.ptr())) bad=1;
+        }
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        if (bad) throw std::runtime_error("Direct periodic W changed screening, ownership or storage");
+    }
+    if (!rank) std::cout<<"Checked direct W distribution and fallback"<<std::endl;
+}
+
 // The initial owner of the third equal-weight key is rank 2. Summing
 // its contribution first would round away the one and screen the tile.
 void check_screening_order(int rank, int ranks) {
@@ -66,7 +107,8 @@ void check_screening_order(int rank, int ranks) {
 }
 
 template<class T>
-Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=false,const Basis& sizes=ao) {
+Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=false,const Basis& sizes=ao,
+                 bool extra_direct=false) {
     Input<T> result;
     int id=0;
     for (auto [a,p] : sizes) for (auto [b,q] : sizes)
@@ -82,7 +124,8 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=fals
                     double re=double((id*3+i+f)%13+1)/19;
                     if (dense) re+=.16; // Keep singleton blocks above the screening threshold.
                     // Exercise mixed Close22 orders on moved and local outputs.
-                    if (dense && f==0 && a==b && !x && !y && i==0) re=16.;
+                    if (dense && f==0 && !y && i==0 &&
+                        ((a==b && !x) || (extra_direct && a!=b && x<2))) re=16.;
                     if ((id+i)%3==0) re=-re;
                     if constexpr (std::is_same_v<T,double>) t.ptr()[i]=fraction*re;
                     else t.ptr()[i]=fraction*T(re,double(int((id+f*2+i)%5)-2)/11);
@@ -98,9 +141,9 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split,bool dense=fals
 template<class T>
 void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
             std::array<int,2> expected={-1,-1},bool dense=false,
-            const Basis& dense_sizes={{3,5},{8,4}}) {
+            const Basis& dense_sizes={{3,5},{8,4}},bool extra_direct=false) {
     const Basis& sizes=dense ? dense_sizes : ao;
-    auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true,dense,sizes); };
+    auto field=[&](int f){ return fixture<T>(f,rank,ranks,period,true,dense,sizes,extra_direct); };
     PeriodicGW<T> gw(sizes,aux,panel);
     gw.use_gpu(gpu);
     gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
@@ -137,7 +180,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
         RI::GW<int,int,3,T> original;
         original.set_parallel(MPI_COMM_SELF,positions,lattice,period);
         original.set_symmetry(false,{});
-        original.set_Cs(fixture<T>(0,0,1,period,false,dense,sizes),.15);
+        original.set_Cs(fixture<T>(0,0,1,period,false,dense,sizes,extra_direct),.15);
         original.set_Ws(fixture<T>(1,0,1,period,false,dense,sizes),.15);
         original.set_Gs(fixture<T>(2,0,1,period,false,dense,sizes),.15);
         original.cal_Sigmas();
@@ -317,6 +360,37 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
             check(result[1],gw.Sigmas);
             check(reversed[1],previous);
             check(reversed[0],gw.Sigmas);
+#if DDLA_HAS_GPU
+            if (gpu && forced_layout && std::string_view(layout)=="row" && extra_direct && ranks>1) {
+                // The preceding single-sign call rebuilt the plan. Replacing W
+                // must refresh its halo even with identical screened keys.
+                std::array<Input<T>,2> changed;
+                if (!gw.try_cal_Sigmas_pair("c","w",{"g","other"},changed) ||
+                    gw.compact_profile().reused_w || !gw.compact_profile().reused_x) bad=1;
+                check(changed[0],result[0]);
+                check(changed[1],result[1]);
+                auto opposite=field(1);
+                for (auto& [a,row]:opposite)
+                    for (auto& [br,t]:row) for (auto& x:*t.data) x=-x;
+                gw.set_Ws(opposite,.15,"w");
+                for (int pass=0;pass<2;++pass) {
+                    if (!gw.try_cal_Sigmas_pair("c","w",{"g","other"},changed) ||
+                        gw.compact_profile().reused_w!=(pass==1)) bad=1;
+                    for (int i=0;i<2;++i) {
+                        for (auto& [a,row]:changed[i])
+                            for (auto& [br,t]:row) for (auto& x:*t.data) x=-x;
+                        check(changed[i],result[i]);
+                    }
+                }
+                gw.free_Ws("w");
+                gw.set_Ws(field(1),.15,"w");
+                if (!gw.try_cal_Sigmas_pair("c","w",{"g","other"},changed) ||
+                    gw.compact_profile().reused_w) bad=1;
+                check(changed[0],result[0]);
+                check(changed[1],result[1]);
+                if (!rank) std::cout<<"Paired X reuse and W replacement checked, ranks="<<ranks<<std::endl;
+            }
+#endif
             // A valid empty contraction clears both paired outputs only.
             gw.set_Ws({},0,"empty");
             if (!gw.try_cal_Sigmas_pair("c","empty",{"g","other"},reversed) ||
@@ -594,6 +668,91 @@ void row_placement() {
     automatic(16,{64,1,1},n,n-1,false);
     automatic(16,{65,1,1},n,n,false);
     automatic(16,{INT_MAX,INT_MAX,INT_MAX},n,n,false);
+    // The automatic policy can admit a remainder only when the saved
+    // traffic pays for the extra work and all devices have room.
+    Directory coefficients;
+    for (const auto& k : keys) if (k[2] < 26) coefficients.emplace(k,0);
+    auto budgeted = [&](int np, std::size_t free, bool expect) {
+        const GwRowBudget budget{free,256,coefficients};
+        // Use the same byte scale for both owners and the grid cost.
+        auto bytes = [&](const Key& k) { return sizeof(std::complex<double>)*orbitals.at(k[0])*orbitals.at(k[1]); };
+        const auto grid = place_3d(keys,np,bytes);
+        auto selected = grid;
+        const bool row = select_gw_rows<std::complex<double>>(keys,selected,np,{64,1,1},
+                                      orbitals,auxiliary,n,n,&budget);
+        if (row!=expect || selected!=(row ? place_gw_rows(keys,np,bytes,true) : grid))
+            throw std::runtime_error("Incorrect memory-aware GW placement");
+    };
+    constexpr std::size_t plentiful = std::size_t(16)<<30;
+    // Four ranks own a private row each plus one quarter of the last
+    // row. Both signs together must fit for every individual X/H row.
+    budgeted(4,plentiful,true);
+    constexpr std::size_t gib=std::size_t(1)<<30;
+    budgeted(4,13*gib,false);
+    budgeted(4,gw_row_capacity(13*gib,plentiful,gib),true);
+    if (gw_row_capacity(0,plentiful,gib) || gw_row_capacity(15*gib,plentiful,2*gib)!=plentiful)
+        throw std::runtime_error("Invalid GW capacity with resident W");
+    budgeted(4,std::size_t(8)<<30,false);
+    // Three ranks: three private rows, then two rows striped over all.
+    budgeted(3,plentiful,true);
+    // Waves for 3, 4 and 8 ranks: every rank owns the same number of blocks
+    // and one row per wave. Sixteen ranks keep groups of 4, 3, 3, 3 and 3.
+    auto check_waves=[&](int np,int expect) {
+        const auto owners=place_gw_rows(keys,np,uniform,true);
+        const auto waves=gw_row_waves(owners);
+        std::vector<int> loads(np);
+        std::map<std::pair<int,int>,int> per_wave;
+        for (const auto& [k,r]:owners) {
+            ++loads.at(r);
+            ++per_wave[{r,waves.at(k[0])}];
+        }
+        std::map<std::pair<int,int>,std::set<int>> rows_in_wave;
+        for (const auto& [k,r]:owners) rows_in_wave[{r,waves.at(k[0])}].insert(k[0]);
+        for (const auto& [rw,rows]:rows_in_wave)
+            if (rows.size()!=1) throw std::runtime_error("Two GW rows on a rank in one wave");
+        if (gw_wave_count(owners)!=expect || (expect>1 &&
+            *std::max_element(loads.begin(),loads.end())-*std::min_element(loads.begin(),loads.end())>expect))
+            throw std::runtime_error("Unbalanced GW row waves");
+    };
+    check_waves(3,3);
+    check_waves(4,2);
+    check_waves(8,2);
+    check_waves(16,1);
+    {
+        const auto eight=place_gw_rows(keys,8,uniform,true);
+        for (const auto& [k,r]:eight) {
+            const int row=k[0]==3 ? 0 : k[0]==7 ? 1 : k[0]==8 ? 2 : k[0]==11 ? 3 : 4;
+            const int j=(k[1]==3 ? 0 : k[1]==7 ? 1 : k[1]==8 ? 2 : k[1]==11 ? 3 : 4)*64+k[2];
+            if (r!=(row<4 ? 2*row+j%2 : j%8))
+                throw std::runtime_error("Unexpected eight-rank GW waves");
+        }
+        if (place_gw_rows(keys,16,uniform,true)!=place_gw_rows(keys,16,uniform))
+            throw std::runtime_error("Sixteen ranks should keep GW row groups");
+    }
+    const auto split=place_gw_rows(keys,4,uniform,true);
+    const std::array<int,4> primary{3,7,8,11};
+    std::array<int,4> extra{};
+    for (const auto& [k,r]:split) {
+        if (k[0]==15) {
+            if (r!=k[2]%4) throw std::runtime_error("Incorrect shared GW row stripe");
+            ++extra.at(r);
+        } else if (k[0]!=primary.at(r))
+            throw std::runtime_error("Split a private GW row");
+    }
+    if (extra!=std::array<int,4>{80,80,80,80})
+        throw std::runtime_error("Uneven GW remainder");
+    if (place_gw_rows(keys,4,uniform)!=place_3d(keys,4,uniform))
+        throw std::runtime_error("Unbudgeted shared GW row");
+    budgeted(8,plentiful,true);
+    budgeted(8,std::size_t(8)<<30,false);
+    budgeted(8,0,false);
+    budgeted(9,plentiful,false); // Insufficient reduction after load penalty.
+    budgeted(12,plentiful,true);
+    budgeted(12,0,false);
+    for (int t=0; t<26; ++t) coefficients.erase({3,7,t,0,0});
+    budgeted(8,plentiful,false);
+    budgeted(4,plentiful,false);
+    automatic(8,{64,1,1},n,n,false); // Existing unbudgeted placement stays guarded.
     auxiliary.at(3)=512;
     automatic(16,{64,1,1},n,n,false); // A single row exceeds the paired budget.
     for (auto& item : auxiliary) item.second=8;
@@ -810,6 +969,33 @@ void reduced_close22_schedule() {
             }
         }
     }
+    Directory rows;
+    for (const auto& [k,r]:w) rows.emplace(k,k[0]);
+    if (!gw_reverse_rows(rows,rows,c,w,2,period,2) ||
+        gw_reverse_rows(sector,sector,c,w,2,period,2) ||
+        gw_reverse_rows(rows,rows,Directory{},w,2,period,2))
+        throw std::runtime_error("Incorrect reversed Close12 selection");
+    if (!interleave_close22(rows).empty())
+        throw std::runtime_error("Single-rank rows need no extra Close22 return");
+    Directory split;
+    for (const auto& [k,r]:rows) split.emplace(k,3*r+(k[1]*32+k[2]+16)/22);
+    const auto rotated=interleave_close22(split);
+    if (rotated.size()!=split.size())
+        throw std::runtime_error("Interleaving lost a Close22 output");
+    int column[2][2][3]{};
+    for (const auto& [k,r]:rotated) {
+        if (!split.count(k) || r/3!=k[0])
+            throw std::runtime_error("Interleaving crossed an X row");
+        ++column[k[0]][k[1]][r%3];
+    }
+    for (const auto& row:column) for (const auto& col:row)
+        for (int n:col) if (n<10 || n>11)
+            throw std::runtime_error("Unbalanced translations in a Close22 column");
+    auto mixed=rows;
+    mixed.begin()->second=1;
+    if (gw_reverse_rows(rows,mixed,c,w,2,period,2) ||
+        gw_reverse_rows(mixed,mixed,c,w,2,period,2))
+        throw std::runtime_error("Reversed Close12 needs matching disjoint rows");
     auto check=[&](const periodic_detail::Basis& ao,int expected) {
         const auto plan=close22_layout(sector,c,w,x,ao,sizes,period,2,true);
         int count[2]{};
@@ -980,6 +1166,163 @@ void gw_stars(int rank,int ranks,bool gpu) {
     }
 }
 
+#if DDLA_HAS_GPU
+// Non-symmetric complex W forces both orientations to be computed.
+// Exercise unequal auxiliary widths and both a short panel and a queue
+// rollover. The complex input on one rank must veto the entire fast path.
+void checked_real_products(int rank,int ranks) {
+    using Z=std::complex<double>;
+    const Cell period{5,4,1};
+    const Basis sizes{{3,3},{8,2}};
+    PeriodicGW<Z> reference(sizes,aux,3),candidate(sizes,aux,3);
+    candidate.check_spinor_pairs();
+    const std::array<std::string,2> signs{"p","m"};
+    for (auto* s:{&reference,&candidate}) {
+        s->use_gpu();
+        s->set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        s->set_Ws(fixture<Z>(1,rank,ranks,period,false,true,sizes),0);
+        s->set_Gs_pair(fixture<Z>(2,rank,ranks,period,false,true,sizes),
+                       fixture<Z>(3,rank,ranks,period,false,true,sizes),0,signs);
+    }
+    for (int pass=0;pass<3;++pass) {
+        auto c=fixture<Z>(0,rank,ranks,period,false,true,sizes,true);
+        for (auto& [a,row]:c)
+            for (auto& [br,t]:row)
+                for (auto& z:*t.data) z=Z(z.real()/8.,0.);
+        if (pass==1 && rank==0) c.begin()->second.begin()->second.ptr()[0]+=Z(0.,.015625);
+        std::array<Input<Z>,2> direct,actual;
+        const auto order=pass==2 ? std::array<std::string,2>{"m","p"} : signs;
+        for (auto* s:{&reference,&candidate}) {
+            s->set_Cs(c,0);
+            if (!s->try_cal_Sigmas_pair("","",order,s==&reference ? direct : actual))
+                throw std::runtime_error("Expected two-signed periodic GW products");
+        }
+        const auto p=candidate.compact_profile();
+        const auto ref=reference.compact_profile();
+        int bad=p.mirrored || ref.real_pair_terms || ref.real_close_terms;
+        unsigned long long terms[2]={p.real_pair_terms,p.real_close_terms};
+        MPI_Allreduce(MPI_IN_PLACE,terms,2,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+        for (auto n:terms)
+            if (bool(n)!=(pass!=1 && GDLA_HAS_CHI0_KERNELS)) bad=1;
+        double error=0;
+        for (int i:{0,1}) {
+            if (direct[i].size()!=actual[i].size()) bad=1;
+            for (const auto& [a,row]:direct[i]) {
+                if (row.size()!=actual[i].at(a).size()) bad=1;
+                for (const auto& [br,t]:row) {
+                    const auto& other=actual[i].at(a).at(br);
+                    if (other.data->size()!=t.data->size())
+                        throw std::runtime_error("Mismatched paired output size");
+                    for (std::size_t j=0;j<t.data->size();++j) {
+                        const auto diff=std::abs(other.ptr()[j]-t.ptr()[j]);
+                        if (!(diff<=1.e-10)) bad=1;
+                        error=std::max(error,diff);
+                    }
+                }
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+        if (!rank) std::cout<<"Real C pass="<<pass<<" pair="<<terms[0]<<" close="<<terms[1]
+                            <<" max_abs="<<error<<" bad="<<bad<<std::endl;
+        if (bad) throw std::runtime_error("Invalid paired real-coefficient dispatch or result");
+    }
+}
+
+// Alternate the adjoint and direct schedules on one W. Compare every
+// owner-local block with a full paired contraction using the same inputs.
+void checked_spinor_pair(int rank,int ranks) {
+    using Z=std::complex<double>;
+    using Blocks=Input<Z>;
+    const Cell period{4,2,1};
+    Basis sizes;
+    std::map<int,Point> pos;
+    for (int a=0;a<ranks;++a) {
+        sizes[a]=2;
+        pos[a]={double(a)/ranks,0,0};
+    }
+    PeriodicGW<Z> direct(sizes,sizes),checked(sizes,sizes);
+    checked.check_spinor_pairs();
+    for (auto* s:{&direct,&checked}) {
+        s->use_gpu();
+        s->set_parallel(MPI_COMM_WORLD,pos,lattice,period);
+    }
+    auto coefficients=[&](bool complex) {
+        Blocks c;
+        for (int b=0;b<ranks;++b) {
+            RI::Tensor<Z> t({2,2,2});
+            for (int i=0;i<8;++i) t.ptr()[i]=double(i+rank+2*b+1)/64.;
+            if (complex && rank==0 && b==1) t.ptr()[1]+=Z(0,.125);
+            c[rank][{b,{0,0,0}}]=std::move(t);
+        }
+        return c;
+    };
+    auto field=[&](double factor,bool broken,bool hole=false) {
+        Blocks values;
+        for (int b=0;b<ranks;++b) for (int x=-2;x<2;++x) for (int y=-1;y<=0;++y) {
+            if (hole && rank==0 && b==1 && !x && !y) continue;
+            RI::Tensor<Z> t({2,2});
+            for (int i=0;i<2;++i) for (int j=0;j<2;++j)
+                t.ptr()[2*i+j]=factor*Z(5+rank+b+i+j+x*x+y,rank-b+i-j+(x==-2 ? 0 : x));
+            if (broken && rank==0 && !b && !x && !y) t.ptr()[0]+=Z(0,1.e-6);
+            values[rank][{b,{x,y,0}}]=std::move(t);
+        }
+        return values;
+    };
+    const std::array<std::string,2> names{"p","m"};
+    for (int pass=0;pass<9;++pass) {
+        std::array<Blocks,2> ref,actual;
+        for (auto* s:{&direct,&checked}) {
+            if (pass==0 || pass==6 || pass==7) s->set_Cs(coefficients(pass==6),0);
+            if (pass==4) s->free_Ws();
+            if (pass!=1 && pass!=3)
+                s->set_Ws(field(pass<2 ? 1./128. : -1./128.,pass==5,pass==8),0);
+            s->set_Gs_pair(field(.03125,pass==3),field(-.015625,pass==1),0,names);
+            auto& out=s==&checked ? actual : ref;
+            if (!s->try_cal_Sigmas_pair("","",names,out))
+                throw std::runtime_error("Expected signed GW call");
+        }
+        auto p=checked.compact_profile();
+        const bool active=pass==0 || pass==2 || pass==4 || pass==7;
+        const auto expected=std::size_t((8*ranks*ranks-4*ranks)/2);
+        // Unlike Sigma mirroring, folding W only needs the exact W
+        // relation. Recheck it after replacing W on the same support.
+        unsigned long long folded=p.folded_w;
+        MPI_Allreduce(MPI_IN_PLACE,&folded,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+        int bad=(direct.compact_profile().folded_w || ((pass==5 || pass==8) && folded) ||
+                 (p.reversed_close12 && pass!=5 && pass!=8 && !folded) ||
+                 p.mirrored!=(active ? expected : 0) || direct.compact_profile().mirrored ||
+                 p.reused_w!=(pass==1 || pass==3) || (pass<8 && p.reused!=(pass!=0)));
+        double error=0;
+        auto compare=[&](const Blocks& candidate,const Blocks& reference) {
+            if (candidate.size()!=reference.size()) bad=1;
+            for (const auto& [a,row]:reference) {
+                const auto& other=candidate.at(a);
+                if (other.size()!=row.size()) bad=1;
+                for (const auto& [br,t]:row) {
+                    const auto& u=other.at(br);
+                    if (u.data->size()!=t.data->size()) throw std::runtime_error("Bad spinor block");
+                    for (std::size_t i=0;i<t.data->size();++i) {
+                        const double delta=std::abs(t.ptr()[i]-u.ptr()[i]);
+                        if (!(delta<=1.e-10)) bad=1;
+                        error=std::max(error,delta);
+                    }
+                }
+            }
+        };
+        for (int i:{0,1}) compare(actual[i],ref[i]);
+        checked.download_Sigmas();
+        compare(checked.Sigmas,actual[0]);
+        MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        if (!rank) std::cout<<"Checked GW pass="<<pass<<" mirrored="<<p.mirrored<<" folded_w="<<folded
+                            <<" cache="<<p.reused<<" W="<<p.reused_w
+                            <<" max_abs="<<error<<" bad="<<bad<<std::endl;
+        if (bad) throw std::runtime_error("Incorrect checked spinor GW result or reuse");
+    }
+}
+#endif
+
 // On one rank, 1025^2 terms exceed the compact planner's 2^20 term cap.
 void streaming_panel(int rank,int ranks) {
     const char* mode=std::getenv("LIBGDLA_PERIODIC_GW_COMPACT");
@@ -1059,6 +1402,7 @@ int main(int argc,char** argv) {
         reduced_close22_schedule();
 #endif
         check_screening_order(rank,ranks);
+        check_w_distribution(rank,ranks);
         if (!rank) { check_gw_cost(); row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }
         const bool gpu=argc>1 && std::string(argv[1])=="--gpu";
         verify<double>(rank,ranks,{2,3,1},gpu); verify<std::complex<double>>(rank,ranks,{2,3,1},gpu);
@@ -1075,9 +1419,24 @@ int main(int argc,char** argv) {
             }
         }
         if (gpu && ranks==1) streaming_panel(rank,ranks);
+#if DDLA_HAS_GPU
+        if (gpu && (ranks==2 || ranks==4) && std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT") &&
+            std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT"))=="row" &&
+            std::getenv("LIBGDLA_PERIODIC_GW_COMPACT") &&
+            std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_COMPACT"))=="1" &&
+            std::getenv("LIBGDLA_PERIODIC_GW_PAIR") &&
+            std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_PAIR"))=="1")
+        {
+            checked_spinor_pair(rank,ranks);
+            checked_real_products(rank,ranks);
+        }
+#endif
         // Unequal AO/aux dimensions and 21 translations exercise both panel
         // tails, transposed complex G and the four-rank Close22 return route.
         if (gpu && std::getenv("LIBGDLA_PERIODIC_GW_COMPACT")) {
+            // Both contracted atoms have direct terms. Mix one and two C
+            // images per output, unequal AO widths and a short last panel.
+            verify<std::complex<double>>(rank,ranks,{4,2,1},gpu,5,{-1,-1},true,ao,true);
             // Different atoms with equal AO widths can share a fixed-W
             // Pair11 panel, even when their auxiliary bases differ.
             verify<double>(rank,ranks,{3,2,1},gpu,7,{-1,-1},true,{{3,2},{8,2}});
@@ -1085,6 +1444,10 @@ int main(int argc,char** argv) {
             // Cross the eight-slot queue boundary and drain a short final
             // group, then replay with the signs reversed and compare both.
             verify<double>(rank,ranks,{3,3,1},gpu,2,{-1,-1},true,{{3,2},{8,2}});
+            // A fixed W can close against different atoms with equal AO
+            // widths. A five-job limit crosses a nine-image boundary
+            // when the direct path skips images. Also exercise a short tail.
+            verify<std::complex<double>>(rank,ranks,{3,3,1},gpu,5,{-1,-1},true,{{3,2},{8,2}},true);
             // Exercise slot reuse and a short final panel with complex data.
             verify<std::complex<double>>(rank,ranks,{3,3,1},gpu,3,{-1,-1},true,{{3,2},{8,2}});
             verify<double>(rank,ranks,{7,3,1},gpu,256,{-1,-1},true);

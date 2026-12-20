@@ -10,6 +10,32 @@
 
 namespace gdla::contractions::periodic_detail {
 
+// With few atoms and many translations, splitting the same partner
+// across producer batches repeats closure work. Keep one complete atom
+// per exchange if each has enough panels and more than one eligible rank.
+// Panel keys, C owners and the arena budget are identical on all peers.
+template<class T>
+bool chi_whole_atom_batches(const std::vector<ChiHalfPanel<T>>& panels,
+                            const std::map<int,std::vector<int>>& producers,
+                            std::size_t ranks,std::size_t budget) {
+    if (producers.empty() || producers.size()>=ranks) return false;
+    std::size_t groups=0;
+    for (std::size_t first=0;first<panels.size();) {
+        const int atom=panels[first].columns.front().key[0];
+        if (producers.at(atom).size()<2) return false;
+        std::size_t end=first,words=0;
+        while (end<panels.size() && panels[end].columns.front().key[0]==atom) {
+            const auto n=chi_panel_words(panels[end++]);
+            if (!fits_words(budget,words,n)) return false;
+            words+=n;
+        }
+        if (end-first<ranks) return false;
+        ++groups;
+        first=end;
+    }
+    return groups==producers.size();
+}
+
 class ChiCopyBatch {
     gpu::Queue queue_;
     std::vector<ChiCopy> host_;
@@ -301,8 +327,10 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         auto panel_words=[&](std::size_t i) {
             return chi_panel_words(panels[i]);
         };
-        if (producers && !plan_held(panels,panel_words,x_budget)) return false;
-        if (!producers) for (int atom:left) {
+        if (producers && (stars || required_x ||
+            !chi_whole_atom_batches(panels,*producers,ranks,x_budget))) {
+            if (!plan_held(panels,panel_words,x_budget)) return false;
+        } else for (int atom:left) {
             const std::size_t first=output;
             while (output<outputs_.size() && (*outputs_[output].key)[0]==atom) ++output;
             const std::size_t begin=panel;
@@ -319,9 +347,13 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                 std::vector<Panels> owned(ranks);
                 std::vector<Key> images;
                 auto assign=[&](Panels& src,std::size_t begin,std::size_t end) {
-                    const auto owners=chi_producers(src,begin,end,ranks,lo);
+                    // Only ranks with this atom's packed C can produce X.
+                    const auto* eligible=producers ? &producers->at(atom) : nullptr;
+                    const int n=eligible ? int(eligible->size()) : ranks;
+                    const auto owners=chi_producers(src,begin,end,n,lo);
                     for (auto i=begin;i<end;++i) {
-                        const int r=owners.empty()?int((lo+i-begin)%ranks):owners[i-begin];
+                        const int slot=owners.empty()?int((lo+i-begin)%n):owners[i-begin];
+                        const int r=eligible ? (*eligible)[slot] : slot;
                         owned[r].push_back(std::move(src[i]));
                     }
                 };
@@ -366,13 +398,30 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
         allocate_half();
     }
 
-    ChiCopyBatch copies(queue_),transposes(queue_);
+    ChiCopyBatch copies(queue_),transposes(queue_),split(queue_);
+    BatchGemm<double> close_real(queue_);
     // The right layout (partner AO, AO, aux) makes each slice contiguous.
     // Transpose the resident left panel only when the closing site changes.
     auto right_of=[&](const ChiSite<T>& b) {
         const std::size_t row=std::size_t(b.ao)*b.width;
-        auto [target,fill]=blas_.right_slot(b.left.data(),std::size_t(b.aux)*row);
+        const auto words=std::size_t(b.aux)*row;
+        // The buffer counts complex words even when the payload is real.
+        auto [target,fill]=blas_.right_slot(b.left.data(),blas_.real_c ? (words+1)/2 : words);
         if (!fill) return target;
+        // The right C of a real site uses one scalar per coefficient.
+        if (blas_.real_c) {
+            const auto aux=std::size_t(b.aux);
+            const double* r=blas_.real_left(b.left.data(),aux*row);
+            pending_=true;
+            auto* packed=reinterpret_cast<double*>(target);
+            transposes.clear();
+            for (std::size_t u=0;u<aux;++u)
+                transposes.add({r+u*row,packed+u,{std::size_t(b.width),1,1},
+                                {aux,std::size_t(b.ao)*aux,1},{b.ao,b.width,1}});
+            transposes.launch(sizeof(double));
+            sync();
+            return target;
+        }
         const T* left=blas_.resident_left(b.left.data(),std::size_t(b.aux)*row);
         pending_=true;
         transposes.clear();
@@ -533,6 +582,34 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                     }
             }
             T* const coefficients=cols_lo<cols_hi ? right_of(b) : nullptr;
+            // Split each complex row into two real rows only while
+            // accumulating the direct slices of this pair. Outputs in
+            // a run are contiguous. Preserve both components from earlier
+            // signs and X batches, then reinterleave before crossed terms.
+            auto reorder=[&](bool unpack) {
+                if (!blas_.real_c || !coefficients) return;
+                const auto n=std::size_t(b.aux),words=n*a.aux;
+                const auto step=std::clamp((scratch_limit/2)/words,std::size_t(1),batch_limit);
+                for (std::size_t pos=first;pos<last;) {
+                    const auto len=std::min(step,last-pos);
+                    tmp_.resize(len*words);
+                    scratch_charge_.set(ChiBuffer::DeviceScratch,(left_.capacity()+tmp_.capacity())*sizeof(T));
+                    split.clear();
+                    for (std::size_t i=0;i<len;++i) {
+                        auto* from=output_.data()+outputs_[pos+i].offset;
+                        auto* to=tmp_.data()+i*words;
+                        split.add({from,to,{2*n,unpack?n:1,unpack?1u:2u},
+                                   {2*n,unpack?1:n,unpack?2u:1u},{a.aux,2,b.aux}});
+                    }
+                    pending_=true;
+                    split.launch(sizeof(double));
+                    ddla::DDLA_CHECK(ddla::ddlaMemcpy(queue_,output_.data()+outputs_[pos].offset,
+                                                       tmp_.data(),gpu::bytes<T>(len*words)));
+                    sync();
+                    pos+=len;
+                }
+            };
+            reorder(false);
             auto neighbor=b.neighbors.begin();
             for (int lo=cols_lo;lo<cols_hi;) {
                 const int width=std::min(slice,cols_hi-lo);
@@ -543,11 +620,12 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                 const int rows=count({std::size_t(a.aux),std::size_t(width)});
                 const int k=count({std::size_t(width),std::size_t(b.ao)});
                 const auto left_words=std::size_t(rows)*a.ao,tmp_words=std::size_t(rows)*b.ao;
-                const auto capacity=std::clamp(scratch_limit/(left_words+tmp_words),
+                const auto work_words=blas_.real_c ? std::max(left_words,tmp_words) : left_words;
+                const auto capacity=std::clamp(scratch_limit/(work_words+tmp_words),
                                                std::size_t(1),batch_limit);
                 for (std::size_t begin=first;begin<last;) {
                     const auto n=std::min(capacity,last-begin);
-                    left_.resize(n*left_words);
+                    left_.resize(n*work_words);
                     tmp_.resize(n*tmp_words);
                     scratch_charge_.set(ChiBuffer::DeviceScratch,(left_.capacity()+tmp_.capacity())*sizeof(T));
                     copies.clear();
@@ -578,23 +656,42 @@ bool ChiDeviceClosures<T>::add_resident_group(const Sites& sites,const std::set<
                     if (!active.empty()) {
                         pending_=true;
                         copies.launch(sizeof(T));
-                        first_.prepare(active.size()); second_.prepare(active.size());
-                        auto* coefficient=coefficients+std::size_t(lo)*b.ao*b.aux;
+                        first_.prepare(active.size());
+                        if (blas_.real_c) {
+                            split.clear();
+                            close_real.prepare(active.size());
+                        } else second_.prepare(active.size());
+                        const auto offset=std::size_t(lo)*b.ao*b.aux;
                         for (std::size_t j=0;j<active.size();++j) {
                             const auto i=active[j];
                             auto& out=outputs_[i];
                             auto* tmp=tmp_.data()+j*tmp_words;
                             first_.add(rows,b.ao,a.ao,left_.data()+j*left_words,direct_g.data()+g_offsets[i],tmp);
-                            second_.add(a.aux,b.aux,k,tmp,coefficient,output_.data()+out.offset);
+                            auto* dst=output_.data()+out.offset;
+                            if (blas_.real_c) {
+                                // Reuse the X staging area once the ordered
+                                // stream has finished all reads by first_.
+                                auto* packed=reinterpret_cast<double*>(left_.data()+j*tmp_words);
+                                const auto row=std::size_t(k);
+                                split.add({tmp,packed,{2*row,1,2},{2*row,row,1},{a.aux,2,k}});
+                                auto* c=reinterpret_cast<double*>(coefficients)+offset;
+                                close_real.add(count({2,std::size_t(a.aux)}),b.aux,k,packed,c,
+                                               reinterpret_cast<double*>(dst));
+                            } else second_.add(a.aux,b.aux,k,tmp,coefficients+offset,dst);
                             out.present=true;
                         }
-                        first_.launch(); second_.launch(T(1));
+                        first_.launch();
+                        if (blas_.real_c) {
+                            split.launch(sizeof(double));
+                            close_real.launch(1.);
+                        } else second_.launch(T(1));
                         sync();
                     }
                     begin+=n;
                 }
                 lo=hi;
             }
+            reorder(true);
         }
 
         timer.reset();

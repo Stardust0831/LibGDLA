@@ -74,6 +74,7 @@ class PeriodicLoop3 {
         std::uint64_t id = 0;
         Store store;
         bool padded = false;
+        bool real=false,adjoint=false;  // Checked after folding and screening.
         std::function<RI::Shape_Vector(const Key&)> shape_fn;
 #if DDLA_HAS_GPU
         std::unique_ptr<periodic_detail::Loop3Arena<T>> device;
@@ -520,6 +521,97 @@ private:
         return out;
     }
 
+    bool check_spinor_=false;
+#if DDLA_HAS_GPU
+    // Inspect the screened store, including periodic aliases. No result
+    // depends on a spin label or on the values of a previous input.
+    void check_mirror(Link role, Input& input, periodic_detail::Verdict& verdict) {
+        using namespace periodic_detail;
+        const auto& store=input.store;
+        if (store.owner.empty() || input.padded || ranks_<2 ||
+            gw_layout_==GwLayout::Grid || left_[1].size()<2) return;
+        // Budgeted row waves also benefit from checked W and real C, as
+        // does the sliced grid when a low-memory vote rejects the waves.
+        if (left_[1].size()>std::size_t(ranks_) &&
+            (gw_layout_!=GwLayout::Auto || ranks_<3)) return;
+        if (role==Link::a) {
+            int real=1;
+            for (const auto& [k,t]:store.local)
+                for (auto x:*t.data) if (std::imag(x)!=0 || !std::isfinite(std::real(x))) real=0;
+            MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
+            input.real=real!=0;
+            return;
+        }
+        if (role!=Link::a0b0 && role!=Link::a1b1) return;
+        for (const auto& [k,r]:store.owner)
+            if (!store.owner.count(reversed_key(k,period_))) return;
+        // Compare each reversed pair once, on the owner of its smaller
+        // key. Both peers traverse the same directory in the same order.
+        // Send directly from folded storage rather than folding W again.
+        Local remote;
+        std::vector<MPI_Request> requests;
+        verdict.run([&] {
+            for (const auto& [k,r]:store.owner) {
+                const auto m=reversed_key(k,period_);
+                if (!(k<m)) continue;
+                const int peer=store.owner.at(m);
+                if (r==peer || (rank_!=r && rank_!=peer)) continue;
+                if (rank_==r) remote.try_emplace(m,input.shape_fn(m));
+                count(input.shape_fn(m));  // Validate before posting any transfers.
+                requests.emplace_back();
+            }
+        });
+        verdict.agree();
+        std::size_t next=0;
+        for (const auto& [k,r]:store.owner) {
+            const auto m=reversed_key(k,period_);
+            if (!(k<m)) continue;
+            const int peer=store.owner.at(m);
+            if (r==peer) continue;
+            if (rank_==r) {
+                auto& t=remote.at(m);
+                MPI_Irecv(t.ptr(),count(t.shape),datatype<T>(),peer,0,comm_->value,&requests[next++]);
+            } else if (rank_==peer) {
+                const auto& t=store.local.at(m);
+                MPI_Isend(t.ptr(),count(t.shape),datatype<T>(),r,0,comm_->value,&requests[next++]);
+            }
+        }
+        for (std::size_t i=0;i<next;) {
+            const int n=int(std::min<std::size_t>(INT_MAX,next-i));
+            MPI_Waitall(n,requests.data()+i,MPI_STATUSES_IGNORE);
+            i+=n;
+        }
+        // W must be exactly Hermitian. Bound both the absolute and
+        // relative residual of G independently for each time sign.
+        const bool exact=role==Link::a0b0;
+        std::array<double,2> residual{};
+        verdict.run([&] {
+            for (const auto& [k,t]:store.local) {
+                const auto rev=reversed_key(k,period_);
+                if (rev<k) continue;
+                const auto& u=store.owner.at(rev)==rank_ ? store.local.at(rev) : remote.at(rev);
+                const auto m=t.shape[0],n=t.shape[1];
+                for (std::size_t i=0;i<m;++i) for (std::size_t j=0;j<n;++j) {
+                    const std::complex<double> x=t.ptr()[i*n+j],y=u.ptr()[j*m+i];
+                    if (exact) {
+                        if (x!=std::conj(y) || !std::isfinite(x.real()) || !std::isfinite(x.imag())) {
+                            residual[0]=1;return;
+                        }
+                    } else {
+                        const auto error=std::abs(x-std::conj(y));
+                        const auto scale=std::max(std::abs(x),std::abs(y));
+                        if (!std::isfinite(error) || !std::isfinite(scale)) { residual[0]=1;return; }
+                        residual[0]=std::max(residual[0],error);
+                        residual[1]=std::max(residual[1],scale);
+                    }
+                }
+            }
+        });
+        verdict.agree();
+        MPI_Allreduce(MPI_IN_PLACE,residual.data(),2,MPI_DOUBLE,MPI_MAX,comm_->value);
+        input.adjoint=residual[0]<=(exact ? 0. : std::min(1.e-11,1.e-8*residual[1]));
+    }
+#endif
     std::shared_ptr<Input> make_input(Link role, const Native& values, double threshold,
                                       const periodic_detail::Directory* keep = nullptr) {
         using namespace periodic_detail;
@@ -530,8 +622,12 @@ private:
         auto shape_fn = [this, role](const Key& k) {
             return loop3_tensor_shape(role, k, left_, right_);
         };
-        auto next_store = distribute_shaped(comm_->value, rank_, ranks_, period_, shape_fn, values, threshold,
-                                            nullptr, keep);
+        bool direct_w=false;
+#if DDLA_HAS_GPU
+        direct_w=classify_gw_c_ && role==Link::a0b0;
+#endif
+        auto next_store = distribute_shaped(comm_->value, rank_, ranks_, period_, shape_fn, values,
+                                            threshold, nullptr, keep, direct_w);
         return finish_input(role, std::move(next_store), false);
     }
 
@@ -569,6 +665,8 @@ private:
         verdict.agree();
 #if DDLA_HAS_GPU
         if (device_) {
+            if (classify_gw_c_ && check_spinor_ && !sectors_.active())
+                check_mirror(role,*input,verdict);
             if (classify_gw_c_ && role == Link::a)
                 compact_gw_->classify_coeff(*input->device, input->store, verdict);
             input->store.local.clear();
@@ -735,6 +833,47 @@ private:
     }
 
 #if DDLA_HAS_GPU
+    // Complete the downloaded output on its original owners. The first
+    // sign also remains available through the device-result interface.
+    void restore_spinor(Native& result,const Directory& owners,
+                        const OutShape& dims,periodic_detail::Verdict& verdict,
+                        periodic_detail::Loop3Arena<T>* device_result) {
+        using namespace periodic_detail;
+        Native missing;
+        verdict.run([&] {
+            for (const auto& [a,row]:result) for (const auto& [br,t]:row) {
+                const auto k=key(a,br.first,br.second),r=reversed_key(k,period_);
+                if (!compact_gw_->skipped(r)) continue;
+                Tile m(dims(r));
+                const auto rows=t.shape[0],cols=t.shape[1];
+                for (std::size_t i=0;i<rows;++i) for (std::size_t j=0;j<cols;++j) {
+                    const auto x=t.ptr()[i*cols+j];
+                    if constexpr (std::is_same_v<T,std::complex<double>>)
+                        m.ptr()[j*rows+i]=std::conj(x);
+                    else m.ptr()[j*rows+i]=x;
+                }
+                missing[r[0]].emplace(std::make_pair(r[1],cell(r)),std::move(m));
+            }
+        });
+        verdict.agree();
+        auto incoming=distribute_shaped(comm_->value,rank_,ranks_,period_,dims,missing,-1.,&owners);
+        verdict.run([&] {
+            if (incoming.owner.size()!=compact_gw_->profile().mirrored)
+                throw std::logic_error("Incomplete periodic spinor output");
+            for (auto& [k,t]:incoming.local) {
+                if (!compact_gw_->skipped(k))
+                    throw std::logic_error("Unexpected periodic spinor output");
+                result.at(k[0]).at({k[1],cell(k)})=std::move(t);
+            }
+            if (!device_result) return;
+            std::vector<T> host(device_result->length);
+            for (const auto& [k,b]:device_result->blocks)
+                std::copy_n(result.at(k[0]).at({k[1],cell(k)}).ptr(),b.size,host.data()+b.offset);
+            device_->upload(host,device_result->values);
+            gpu::sync(device_->queue());
+        });
+        verdict.agree();
+    }
     Native download_arena(const periodic_detail::Loop3Arena<T>& arena) const {
         Native out;
         auto data = arena.download();
@@ -935,6 +1074,9 @@ private:
         // the same Loop3 directories and the same GPU input allocations.
         const auto& gw = patterns.front();
         const std::array<const Store*, 5> stores{&gw.a->store, &gw.w->store, &gw.g->store};
+        const bool mirrors=compact_gw_ && check_spinor_ && partner && download && other_out &&
+            !sectors_.active() && gw.a==gw.b && gw.a->real && gw.w->adjoint &&
+            gw.g->adjoint && partner->adjoint;
         auto run_compact = [&] {
             planned(compact_gw_->output_owners()->size());
             plan_stats_.reused = compact_gw_->profile().reused;
@@ -946,7 +1088,9 @@ private:
             compact_gw_->profile().padded = padded;
             auto other = compact_gw_->run({gw.a->device.get(), gw.w->device.get(), gw.g->device.get()},
                                           verdict, gw_stars_, restored_x_,
-                                          partner ? partner->device.get() : nullptr);
+                                          partner ? partner->device.get() : nullptr,mirrors,
+                                          partner && gw.a==gw.b && gw.a->real,
+                                          partner && check_spinor_ && gw.w->adjoint);
             auto first = compact_gw_->take_result();
             if (download) {
                 Native result;
@@ -955,6 +1099,11 @@ private:
                     if (other_out) *other_out = download_arena(*other);
                 });
                 verdict.agree();
+                if (compact_gw_->profile().mirrored) {
+                    const auto& owners=*compact_gw_->output_owners();
+                    restore_spinor(result,owners,out_shape,verdict,first.get());
+                    restore_spinor(*other_out,owners,out_shape,verdict,nullptr);
+                }
                 out_host->swap(result);
             }
             device_result_.out_row = last_out_row_ = out_row;
@@ -1000,6 +1149,24 @@ private:
         std::set<Key> outputs;
 
         auto policy = gpu_requested_ ? Placement::AtomGrid : Placement::ByBytes;
+#if DDLA_HAS_GPU
+        // Query once on a compact plan miss. Never enter a collective
+        // inside the allocation/graph traversal guarded by verdict.run.
+        bool shared_row = false;
+        const bool budget_rows = compact_gw_ && partner && check_spinor_ &&
+            !sectors_.active() && !accumulate_into_result && !gw_weights_ &&
+            gw_layout_ == GwLayout::Auto && left_[1].size() >= 2 &&
+            stores[G]->owner.size()/ranks_ >= 16;
+        unsigned long long free_min = 0;
+        if (budget_rows) {
+            std::size_t available = 0, total = 0;
+            auto queue = device_->queue();
+            if (ddla::ddlaSetDevice(queue) == ddla::ddlaStatus_t::DDLA_STATUS_SUCCESS &&
+                ddla::ddlaMemGetInfo(queue,&available,&total) == ddla::ddlaStatus_t::DDLA_STATUS_SUCCESS)
+                free_min = gw_row_capacity(available,total,gw.w->device->values.size()*sizeof(T));
+            MPI_Allreduce(MPI_IN_PLACE,&free_min,1,MPI_UNSIGNED_LONG_LONG,MPI_MIN,comm_->value);
+        }
+#endif
         // Plan deduplicated intermediates and reachable outputs.
         verdict.run([&] {
             const auto& first = patterns.front();
@@ -1173,23 +1340,44 @@ private:
                 return sizeof(T) * std::size_t(count(out_shape(k)));
             };
 #if DDLA_HAS_GPU
+            bool common_rows = false;
             if (compact_gw_ && !sectors_.active()) {
                 if (gw_layout_ == GwLayout::Row) policy = Placement::GwRows;
                 if (gw_layout_ == GwLayout::Auto && !accumulate_into_result) {
                     out_owner = place_3d(outputs, ranks_, output_bytes);
+                    const GwRowBudget budget{std::size_t(free_min),panel_terms_,stores[C]->owner};
+                    const bool full = budget_rows && std::all_of(interms.begin(),interms.end(),
+                        [&](const auto& field) {
+                            return field.dir.size()==outputs.size() &&
+                                std::all_of(field.dir.begin(),field.dir.end(),[&](const auto& entry) {
+                                    return entry.second==0 && outputs.count(entry.first);
+                                });
+                        });
                     if (select_gw_rows<T>(outputs, out_owner, ranks_, period_, left_[1], left_[0],
-                                          stores[G]->owner.size(), stores[W]->owner.size()))
+                                          stores[G]->owner.size(), stores[W]->owner.size(),
+                                          full ? &budget : nullptr)) {
                         policy = Placement::GwRows;
+                        common_rows = full;
+                        shared_row = full && gw_wave_count(out_owner)>1;
+                    }
                 }
             }
 #endif
             for (auto& spec : interms) {
-                std::vector<Key> needed;
-                for (const auto& [k, used] : spec.dir)
-                    if (used == 0) needed.push_back(k);
-                spec.dir = place_periodic(needed, ranks_, policy, [&](const Key& k) {
-                    return sizeof(T) * std::size_t(count(spec.shape_fn(k)));
-                });
+#if DDLA_HAS_GPU
+                // Keep every dense field on the owners priced above. A
+                // second, independent 1.25 check could split just X or H.
+                if (common_rows) spec.dir = out_owner;
+                else
+#endif
+                {
+                    std::vector<Key> needed;
+                    for (const auto& [k, used] : spec.dir)
+                        if (used == 0) needed.push_back(k);
+                    spec.dir = place_periodic(needed, ranks_, policy, [&](const Key& k) {
+                        return sizeof(T) * std::size_t(count(spec.shape_fn(k)));
+                    });
+                }
                 if (spec.stage == Stage::Pair11) {
                     visit_loop3(Stage::Pair11, spec.c_in->store.owner, empty, spec.m_in->store.owner,
                                 spec.g_in->store.owner, empty, empty, period_, [&](const Term& t) {
@@ -1272,7 +1460,7 @@ private:
                 if (spec.stage == Stage::Pair11) h = std::move(spec.dir);
             }
             compact_gw_->plan(stores, std::move(left), std::move(right), std::move(h),
-                              std::move(out_owner), partner != nullptr, policy == Placement::GwRows, verdict);
+                              std::move(out_owner), partner != nullptr, policy == Placement::GwRows, verdict,check_spinor_,shared_row);
             run_compact();
             return;
         }

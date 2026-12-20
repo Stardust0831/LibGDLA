@@ -51,10 +51,12 @@ struct Loop3Arena {
     struct View {
         T* ptr;
         const RI::Shape_Vector& shape;
+        double* real=nullptr;
     };
 
     ddla::vector<T> values;
     // Compact CWCG permutes C in place. Only C inputs use these fields.
+    std::unique_ptr<ddla::vector<double>> real_values;
     int compact_layout = 0;
     std::set<Key> direct;
     std::array<ddla::vector<T>, 3> extra_layouts;
@@ -163,6 +165,7 @@ struct Loop3Arena {
 
     View view(const Key& k, int axis = 0, int layout_id = 0) const {
         const auto& b = *index.at(k);
+        if (real_values) return {nullptr,b.dims,real_values->data()+b.offset};
         T* base = layout_id == 0
             ? const_cast<T*>(values.data())
             : const_cast<T*>(extra_layouts[layout_id - 1].data());
