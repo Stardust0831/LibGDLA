@@ -43,6 +43,15 @@ public:
 #endif
     bool can_try_Sigmas_pair() const { return paired_; }
 
+    // Collective setup option. Check the folded inputs before releasing
+    // their host storage. Only paired GPU calls on complete rows can
+    // restore adjoint mirrors. Other calls retain direct evaluation.
+    void check_spinor_pairs() {
+        if (engine_.comm_handle()!=MPI_COMM_NULL)
+            throw std::logic_error("Select spinor checks before set_parallel");
+        engine_.check_spinor_=true;
+    }
+
     // Kept as an alias for callers that explicitly selected device residency.
     void use_device_residency(bool enabled = true) { engine_.use_device_residency(enabled); }
 
@@ -69,7 +78,7 @@ public:
         const bool paired = can_pair && (!pair || std::string_view(pair) == "1");
         require(comm, !pair || paired || std::string_view(pair) == "0",
                 "LIBGDLA_PERIODIC_GW_PAIR must be 0 or 1");
-        int flags = int(compact) + 2 * int(paired), root = flags;
+        int flags = int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_), root = flags;
         MPI_Bcast(&root, 1, MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic GW setup across ranks");
         engine_.setup(comm, positions, period, compact, paired);

@@ -31,6 +31,19 @@ if(BUILD_TESTING)
                     ${MPIEXEC_POSTFLAGS} --gpu --mpi-dense-pair)
         set_tests_properties(mpi_dense_pair_gpu_4 PROPERTIES PROCESSORS 4 TIMEOUT 300
             ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_MPI_DENSE_PAIR=1")
+        foreach(mode IN ITEMS auto disabled)
+            set(pair_setting)
+            if(mode STREQUAL "disabled")
+                set(pair_setting GDLA_MPI_DENSE_PAIR=0)
+            endif()
+            add_test(NAME mpi_dense_${mode}_gpu_4
+                COMMAND ${CMAKE_COMMAND} -E env --unset=GDLA_MPI_DENSE_PAIR ${pair_setting}
+                        "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 4
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_public_dense_fixed_test>
+                        ${MPIEXEC_POSTFLAGS} --gpu --mpi-dense-${mode})
+            set_tests_properties(mpi_dense_${mode}_gpu_4 PROPERTIES PROCESSORS 4 TIMEOUT 300
+                ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        endforeach()
     elseif(gdla_test_gamma_gpu)
         add_test(NAME gamma_device_transport_required_gpu_2
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2

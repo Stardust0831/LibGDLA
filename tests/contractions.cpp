@@ -219,6 +219,77 @@ void run(bool gpu, int rank, int ranks) {
 }
 
 #if GDLA_HAS_ATOM_PAIR_KERNELS
+// Two species, equal AO counts and unequal auxiliary widths. Every rank
+// owns all four combinations on a 2x2 grid; both signs are asymmetric.
+void check_mixed_gamma(int rank) {
+    namespace pair = gdla::contractions::detail::Pair2D;
+    namespace loop = gdla::contractions::detail::Loop3;
+    const pair::Atoms ids{0, 1, 2, 3, 4, 5, 6, 7};
+    const pair::Grid grid(MPI_COMM_WORLD, ids);
+    pair::Sizes orbitals, auxiliaries;
+    for (int i : ids) {
+        orbitals[i] = 22;
+        auxiliaries[i] = i < 4 ? 220 : 199;
+    }
+    auto field = [&](int kind) {
+        pair::Map blocks;
+        for (int a : grid.row_atoms()) for (int b : grid.col_atoms()) {
+            RI::Shape_Vector shape{22, 22};
+            if (kind == 0) shape = {auxiliaries.at(a), 22, 22};
+            if (kind == 1) shape = {auxiliaries.at(a), auxiliaries.at(b)};
+            pair::Tile t(shape);
+            for (size_t k = 0; k < shape.get_shape_all(); ++k)
+                t.ptr()[k] = (int((k * 17 + a * 11 + b * 31 + kind * 5) % 97) - 48) * 0.001;
+            blocks.emplace(std::make_pair(a, b), std::move(t));
+        }
+        return blocks;
+    };
+    const auto c = field(0), w = field(1), gp = field(2), gn = field(3);
+    const loop::Dims dims{auxiliaries, orbitals, orbitals};
+    loop::Contractions cpu(grid, dims, dims, 0, false), gpu(grid, dims, dims, 0, true);
+    auto compare_blocks = [&](const pair::Map &ref, const pair::Map &got) {
+        if (ref.size() != got.size() || ref.empty()) throw std::runtime_error("Mixed Gamma ownership");
+        double error = 0;
+        for (const auto &[key, t] : ref) {
+            const auto &other = got.at(key);
+            if (t.shape.size() != 2 || other.shape.size() != 2 ||
+                t.shape[0] != other.shape[0] || t.shape[1] != other.shape[1]) throw std::runtime_error("Mixed Gamma output shape");
+            for (size_t i = 0; i < t.shape.get_shape_all(); ++i) {
+                const double d = std::abs(t.ptr()[i] - other.ptr()[i]);
+                if (!std::isfinite(d)) throw std::runtime_error("Nonfinite mixed Gamma result");
+                error = std::max(error, d);
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX, grid.comm());
+        if (!rank) std::cout << "Mixed Gamma max_abs=" << error << std::endl;
+        if (error > 1.e-10) throw std::runtime_error("Mixed Gamma reference mismatch");
+    };
+    const auto chi = cpu.chi0(c, gp, gn);
+    compare_blocks(chi, gpu.chi0(c, gp, gn));
+    for (const auto *g : {&gp, &gn}) {
+        pair::Map ref, got;
+        pair::contract(grid, orbitals, auxiliaries, c, w, *g, ref);
+        pair::contract_device(grid, orbitals, auxiliaries, c, w, *g, got);
+        compare_blocks(ref, got);
+    }
+    if (grid.size() > 1) {
+        std::array<pair::Map,2> both;
+        if (!pair::try_contract_mixed_pair_device(grid, orbitals, auxiliaries, c, w, gp, gn, both))
+            throw std::runtime_error("Mixed Gamma pair declined");
+        for (int sign = 0; sign < 2; ++sign) {
+            pair::Map ref;
+            pair::contract(grid, orbitals, auxiliaries, c, w, sign ? gn : gp, ref);
+            compare_blocks(ref, both[sign]);
+        }
+        auto screened = gn;
+        if (!rank) screened.erase(screened.begin());
+        auto saved = both;
+        if (pair::try_contract_mixed_pair_device(grid, orbitals, auxiliaries, c, w, gp, screened, both))
+            throw std::runtime_error("Mixed Gamma accepted inconsistent screening");
+        for (int sign = 0; sign < 2; ++sign) compare_blocks(saved[sign], both[sign]);
+    }
+}
+
 void check_gamma_chi0(int rank, bool tiled, bool permuted = false) {
     namespace pair = gdla::contractions::detail::Pair2D;
     namespace loop = gdla::contractions::detail::Loop3;
@@ -397,6 +468,7 @@ int main(int argc, char** argv) {
         const bool gpu = argc == 2 && std::string_view(argv[1]) == "--gpu";
         if (!only_chi) run(gpu, rank, ranks);
 #if GDLA_HAS_ATOM_PAIR_KERNELS
+        if (gpu) check_mixed_gamma(rank);
         if (gpu || only_chi) {
             check_gamma_chi0(rank, false);
             check_gamma_chi0(rank, false, true);

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <exception>
 #include <numeric>
+#include <limits>
 #include <string>
 #ifdef _OPENMP
 #include <omp.h>
@@ -36,6 +37,7 @@ template<class T> class ChiProducts {
         // Packed C on the device: the left panel of every site, keyed by its
         // host panel, and the right layout of one site at a time.
         std::map<const T*,ddla::vector<T>> coefficients;
+        std::map<const T*,ddla::vector<double>> real_coefficients;
         ddla::vector<T> site_right;
         const T* site_right_key=nullptr;
         ChiCharge scratch_charge,coefficient_charge,right_charge;
@@ -63,6 +65,7 @@ public:
 #if DDLA_HAS_GPU
         if (device_) {
             device_->coefficients.clear();
+            device_->real_coefficients.clear();
             device_->coefficient_bytes=0;
             device_->coefficient_charge.release();
             device_->site_right.reset();
@@ -71,6 +74,8 @@ public:
         }
 #endif
     }
+    // Agreed across the communicator after folding C. Separate from the G mirror test.
+    bool real_c=false;
     bool uses_gpu() const {
 #if DDLA_HAS_GPU
         return device_!=nullptr;
@@ -80,12 +85,43 @@ public:
     }
 #if DDLA_HAS_GPU
     gpu::Queue queue() const { return device_->queue; }
+    // Build the real cache entry once. Publish it only after the upload
+    // succeeds. Bound the host packing buffer independently of site size.
+    const double* real_left(const T* src,std::size_t n) {
+        auto& d=*device_;
+        auto it=d.real_coefficients.find(src);
+        if (it!=d.real_coefficients.end()) return it->second.data();
+        ddla::vector<double> values(d.queue);
+        values.resize(n);
+        std::vector<double> h(std::min<std::size_t>(n,1u<<20));
+        ChiCharge pack(ChiBuffer::Scratch,h.capacity()*sizeof(double));
+        for (std::size_t base=0;base<n;) {
+            const auto size=std::min(n-base,h.size());
+            for (std::size_t i=0;i<size;++i) h[i]=std::real(src[base+i]);
+            gpu::upload(size,h.data(),values.data()+base,d.queue);
+            gpu::sync(d.queue);
+            base+=size;
+        }
+        it=d.real_coefficients.emplace(src,std::move(values)).first;
+        d.coefficient_bytes+=n*sizeof(double);
+        d.coefficient_charge.set(ChiBuffer::DeviceC,d.coefficient_bytes);
+        return it->second.data();
+    }
     T* half_to_device(int m,int n,int k,const T* coefficient,const T* panel) {
         auto& d=*device_;
         const auto q=d.queue;
         const auto nb=std::size_t(k)*n,nc=std::size_t(m)*n;
         d.right.resize(nb); d.result.resize(nc);
         d.scratch_charge.set(ChiBuffer::DeviceScratch,(d.right.capacity()+d.result.capacity())*sizeof(T));
+        // In column-major storage the interleaved real and imaginary
+        // parts of the G panel form 2*n rows with the same real C.
+        if (real_c && n<=std::numeric_limits<int>::max()/2) {
+            const auto* lc=real_left(coefficient,std::size_t(m)*k);
+            gpu::upload(nb,panel,d.right.data(),q);
+            ddla::gemm(q,'N','N',2*n,m,k,1.,reinterpret_cast<const double*>(d.right.data()),
+                       2*n,lc,k,0.,reinterpret_cast<double*>(d.result.data()),2*n);
+            return d.result.data();
+        }
         const T* left=resident_left(coefficient,std::size_t(m)*k);
         gpu::upload(nb,panel,d.right.data(),q);
         ddla::gemm(q,'N','N',n,m,k,T(1),d.right.data(),n,left,k,T(0),d.result.data(),n);

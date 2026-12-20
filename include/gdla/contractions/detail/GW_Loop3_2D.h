@@ -8,6 +8,7 @@
 #include "Loop3_2D.h"
 #include "SuperAtom_Clusters.h"
 #include <gdla/gdla_config.h>
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <memory>
@@ -135,14 +136,20 @@ public:
                 if (grid_->rank() == 0) {
                     const char* opt = std::getenv("GDLA_MPI_DENSE_PAIR");
                     const bool supported = Pair2D::supports_mpi_dense_pair(*grid_, ao_, aux_);
-                    if (supported && !opt)
+                    // Decide once on the setup rank. An explicit 0 disables both MPI routes.
+                    if ((!opt || std::string_view(opt) == "1") && !aux_.empty() &&
+                        std::any_of(aux_.begin(), aux_.end(), [&](const auto& e) {
+                            return e.second != aux_.begin()->second;
+                        }))
+                        enabled = static_cast<int>(PairMode::Mixed);
+                    else if (supported && !opt)
                         enabled = static_cast<int>(PairMode::Automatic);
                     if (supported && opt && std::string_view(opt) == "1")
                         enabled = static_cast<int>(PairMode::Enabled);
                 }
                 MPI_Bcast(&enabled, 1, MPI_INT, 0, grid_->comm());
                 mpi_dense_pair_ = static_cast<PairMode>(enabled);
-                if (mpi_dense_pair_ != PairMode::Disabled) {
+                if (mpi_dense_pair_ == PairMode::Automatic || mpi_dense_pair_ == PairMode::Enabled) {
                     int cache = 0;
                     if (grid_->rank() == 0) {
                         const char* value = std::getenv("GDLA_MPI_DENSE_CACHE_C");
@@ -271,8 +278,13 @@ public:
         } else if (mpi_dense_cache_enabled_) {
             ran = Pair2D::try_contract_mpi_dense_cached_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
                                                                     mpi_dense_coefficients_);
-        } else if (mpi_dense_pair_ != PairMode::Disabled) {
+        } else if (mpi_dense_pair_ == PairMode::Enabled) {
             ran = Pair2D::try_contract_mpi_dense_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles);
+        } else if (mpi_dense_pair_ == PairMode::Mixed) {
+            // Keep native atom-pair ownership, including explicitly zero tiles.
+            if (!Pair2D::try_contract_mixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles)) return false;
+            result = {gw_output(std::move(tiles[0])), gw_output(std::move(tiles[1]))};
+            return true;
         } else {
             ran = Pair2D::try_contract_dense_fixed_pair_device(*grid_, ao_, aux_, c, w, g0, g1, tiles,
                                                                 block_gpu_->context.queue(),
@@ -328,7 +340,7 @@ private:
     std::unique_ptr<PeriodicGW<double>> periodic_;
     bool selected_ = false, force_periodic_ = false;
     bool gpu_requested_ = false, resident_requested_ = false, prefer_compact_ = false;
-    enum class PairMode : unsigned char { Disabled, Enabled, Automatic };
+    enum class PairMode : unsigned char { Disabled, Enabled, Automatic, Mixed };
     PairMode mpi_dense_pair_ = PairMode::Disabled;
     int edge_ = 64;
     int tiles_per_panel_ = 1;

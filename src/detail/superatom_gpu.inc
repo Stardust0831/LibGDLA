@@ -1153,11 +1153,11 @@ struct SuperAtomCoefficients {
 
     double *reserve_pinned_d2h(size_t words) const {
         if (words > pinned_d2h_cap) {
-            if (pinned_d2h) (void)GPU_RUNTIME(HostFree)(pinned_d2h);
+            superatom_gpu::gpu_host_free(pinned_d2h);
             pinned_d2h = nullptr;
             pinned_d2h_cap = 0;
             if (words > 0) {
-                check(GPU_RUNTIME(HostMalloc)(&pinned_d2h, words * sizeof(double)));
+                superatom_gpu::gpu_host_alloc(reinterpret_cast<void **>(&pinned_d2h), words * sizeof(double));
                 pinned_d2h_cap = words;
             }
         }
@@ -1165,7 +1165,7 @@ struct SuperAtomCoefficients {
     }
 
     ~SuperAtomCoefficients() {
-        if (pinned_d2h) (void)GPU_RUNTIME(HostFree)(pinned_d2h);
+        superatom_gpu::gpu_host_free(pinned_d2h);
     }
     SuperAtomCoefficients(const SuperAtomCoefficients &) = delete;
     SuperAtomCoefficients &operator=(const SuperAtomCoefficients &) = delete;

@@ -468,21 +468,47 @@ __global__ void variable_gemm(const VariableOp *ops, int count, std::uint64_t ti
         }
     }
 }
-// Reuse one packed table for the three pointer arrays of each batched GEMM.
+// A few recurring shapes (e.g. two atomic species) can use vendor kernels
+// without padding the tensors. Keep the variable kernel for fragmented work.
+bool use_blas_batches(const Batch &batch) {
+    if (batch.groups.size() <= 1) return true;
+#if defined(__HIPCC__)
+    constexpr size_t max_groups = 4;
+    constexpr double min_fmas_per_launch = 8 * 1024 * 1024;
+    if (batch.groups.size() > max_groups) return false;
+    double work = 0;
+    for (const auto &[shape, ops] : batch.groups)
+        work += double(shape[2]) * shape[3] * shape[4] * ops.size();
+    return work >= min_fmas_per_launch * batch.groups.size();
+#else
+    return false;
+#endif
+}
+
+// One upload per sweep step, including mixed shapes. Each group has
+// adjacent A, B and C pointer arrays. The tensor payloads stay in place.
 class PointerTables {
     std::vector<const double *> host_;
     Buffer<const double *> device_;
 
   public:
-    const double **upload(const std::vector<Operands> &operands) {
-        const size_t count = operands.size();
-        if (count > INT_MAX || count > host_.max_size() / 3)
-            throw std::length_error("GPU contraction batch exceeds pointer-array limit");
+    const double **upload(const Batch &batch) {
+        size_t count = 0;
+        for (const auto &[shape, ops] : batch.groups) {
+            if (ops.size() > INT_MAX || ops.size() > host_.max_size() / 3 - count)
+                throw std::length_error("GPU contraction batch exceeds pointer-array limit");
+            count += ops.size();
+        }
         host_.resize(3 * count);
-        for (size_t i = 0; i < count; ++i) {
-            host_[i] = operands[i].a;
-            host_[count + i] = operands[i].b;
-            host_[2 * count + i] = operands[i].c;
+        auto next = host_.data();
+        for (const auto &[shape, ops] : batch.groups) {
+            const size_t n = ops.size();
+            for (size_t i = 0; i < n; ++i) {
+                next[i] = ops[i].a;
+                next[n + i] = ops[i].b;
+                next[2 * n + i] = ops[i].c;
+            }
+            next += 3 * n;
         }
         device_.upload(host_);
         return device_.ptr();
@@ -533,11 +559,13 @@ struct Engine {
         batch.groups.clear();
     }
     void run(Batch &batch, double beta) {
-        if (batch.groups.size() > 1) {
+        if (batch.groups.empty()) return;
+        if (!use_blas_batches(batch)) {
             variable(batch, beta);
             return;
         }
         const double one = 1;
+        auto ap = pointer_arrays.upload(batch);
         for (const auto &group : batch.groups) {
             const auto &s = group.first;
             const auto &ops = group.second;
@@ -545,10 +573,11 @@ struct Engine {
             const auto ta = s[0] ? gpu::transpose : gpu::no_transpose,
                        tb = s[1] ? gpu::transpose : gpu::no_transpose;
             const size_t count = ops.size();
-            auto ap = pointer_arrays.upload(ops), bp = ap + count;
+            auto bp = ap + count;
             auto cp = const_cast<double **>(bp + count);
             blas(GPU_BLAS(DgemmBatched)(handle, tb, ta, n, m, k, &one, bp, s[1] ? k : n, ap, s[0] ? m : k,
                                         &beta, cp, n, static_cast<int>(count)));
+            ap += 3 * count;
         }
         batch.groups.clear();
     }
@@ -1663,6 +1692,79 @@ void contract_device(const Grid &grid, const Sizes &ao, const Sizes &aux, const 
     run_sweep(grid, "atom-pair contraction", [&] {
         contract_impl(grid, ao, aux, c, w, g, sigma, width, use_dense_x, nullptr);
     });
+}
+
+// Two signs on an MPI atom-pair grid. Keep only one X (or Y) at a time.
+// Both H fields must be live when we reuse each C^T W panel in H11.
+bool try_contract_mixed_pair_device(const Grid &grid, const Sizes &ao, const Sizes &aux,
+                                    const Map &c, const Map &w, const Map &g0, const Map &g1,
+                                    std::array<Map,2> &sigma) {
+    if (grid.size() < 2) return false;
+    detail::check_basis(grid, ao, aux);
+    detail::check_field(grid, c, ao, aux, 'C');
+    detail::check_field(grid, w, ao, aux, 'W');
+    detail::check_field(grid, g0, ao, aux, 'G');
+    detail::check_field(grid, g1, ao, aux, 'G');
+    // Screening can give different G sparsity at positive and negative times.
+    // The shared H11 traversal is valid only for matching partner keys.
+    int ready = g0.size() == g1.size() &&
+        std::equal(g0.begin(), g0.end(), g1.begin(), [](const auto &a, const auto &b) {
+            return a.first == b.first;
+        });
+    size_t free_bytes = 0, total_bytes = 0;
+    check(GPU_RUNTIME(MemGetInfo)(&free_bytes, &total_bytes));
+    long double working = 0;
+    for (int a : grid.row_atoms()) for (int b : grid.col_atoms()) {
+        const long double pq = static_cast<long double>(ao.at(a)) * ao.at(b);
+        const long double u = aux.at(a), v = aux.at(b);
+        working += sizeof(double) * (pq * (2 + 2*v + std::max(u,v)) + u*v);
+    }
+    // Leave headroom for panels, BLAS and the engine's scratch buffers.
+    if (2 * working + (size_t(1) << 30) > free_bytes) ready = 0;
+    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, grid.comm());
+    if (!ready) return false;
+
+    DevicePanelScope collectives(grid);
+    run_sweep(grid, "mixed-width paired contraction", [&] {
+        Engine engine;
+        const auto reversed_c = reversed_coefficients(grid, c);
+        const CoefficientPanels forward{c, nullptr, false, nullptr}, reversed{reversed_c, nullptr, true, nullptr};
+        Panel weight;
+        weight.set(local_weights(grid, w));
+        std::vector<double>().swap(weight.host);
+        const Map *greens[] = {&g0, &g1};
+        std::array<std::optional<Field>, 2> h, out;
+        auto orbital = [&](int a, int b) { return Shape_Vector{ao.at(a), ao.at(b)}; };
+        auto x_shape = [&](int a, int b) { return Shape_Vector{aux.at(a), ao.at(a), ao.at(b)}; };
+        auto h_shape = [&](int a, int b) { return Shape_Vector{ao.at(a), aux.at(b), ao.at(b)}; };
+        for (size_t i = 0; i < 2; ++i) {
+            out[i].emplace(grid, orbital);
+            Field x(grid, x_shape);
+            multiply(grid, ao, aux, c, *greens[i], Product::X, x, engine);
+            both_centers(grid, ao, aux, reversed_c, weight, x, *out[i], engine);
+            h[i].emplace(grid, h_shape);
+            weighted_right(grid, ao, aux, weight, x, *h[i], engine);
+        }
+        add_h11(grid, ao, aux, reversed, w, g0, weight, *h[0], engine, &g1, &*h[1]);
+        for (size_t i = 0; i < 2; ++i) {
+            multiply(grid, ao, aux, *h[i], forward, Product::HC, *out[i], engine);
+            h[i].reset();
+        }
+        std::array<Map, 2> result;
+        for (size_t i = 0; i < 2; ++i) {
+            Field t(grid, x_shape);
+            {
+                Field y(grid, [&](int a, int b) { return Shape_Vector{aux.at(b), ao.at(b), ao.at(a)}; });
+                multiply(grid, ao, aux, *greens[i], reversed, Product::Y, y, engine);
+                weighted_y(grid, ao, aux, weight, y, t, engine);
+            }
+            multiply(grid, ao, aux, reversed, t, Product::CT, *out[i], engine);
+            auto tiles = out[i]->download();
+            result[i] = detail::release(grid, tiles);
+        }
+        sigma = std::move(result);
+    });
+    return true;
 }
 
 struct MpiDenseCoefficients {

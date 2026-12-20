@@ -199,7 +199,7 @@ void check_case(const std::string& name, bool gpu, int rank, int ranks,
     if (!mpi_pair) c.begin()->second.begin()->second.ptr()[0] += 1;
     if (!rank) std::fprintf(stderr,"PUBLIC_FIXED_CASE %s\n",name.c_str());
 #if GDLA_HAS_ATOM_PAIR_KERNELS
-    const bool expected = gpu && !mixed && pair_mode != DistributedPair::Disabled &&
+    const bool expected = gpu && (!mixed || mpi_pair) && pair_mode != DistributedPair::Disabled &&
         (mpi_pair ? !(automatic_pair && sparse) : (ranks == 1 && !sparse));
 #else
     const bool expected = false;
@@ -299,7 +299,10 @@ int main(int argc,char** argv) {
             if (!rank) std::fprintf(stderr,"GAMMA_DEVICE_TRANSPORT_REQUIRED_OK\n");
         }
         else if (lifecycle) check_case("lifecycle", gpu, rank, ranks);
-        else if (pair_mode == DistributedPair::Disabled) check_case("full",gpu,rank,ranks,pair_mode);
+        else if (pair_mode == DistributedPair::Disabled) {
+            check_case("full",gpu,rank,ranks,pair_mode);
+            check_case("mixed",gpu,rank,ranks,pair_mode);
+        }
         else {
             for (auto name : {"full","sparse","mixed","zero_result"})
                 check_case(name,gpu,rank,ranks,pair_mode);

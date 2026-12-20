@@ -13,7 +13,7 @@ template<class T,class Blocks,class Input,class Output>
 bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory& gs,
                const Blocks& blocks,T* base,const Basis& ao,const Basis& aux,Cell period,
                std::size_t limit,Input input,Output output,
-               const ChiXStars& stars,std::size_t& restored) {
+               const ChiXStars& stars,std::size_t& restored,bool real_c=false) {
     if (stage!=Stage::LeftCG && stage!=Stage::RightCG) return false;
     if (blocks.empty()) return true;
     if (limit<256 || blocks.size()<16) return false;
@@ -43,10 +43,12 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
     const bool right=stage==Stage::RightCG;
     ddla::vector<T> a(queue),b(queue),x(queue);
     ddla::vector<ChiCopy> device(queue);
-    std::vector<ChiCopy> copies;
+    std::vector<ChiCopy> copies,coefficients;
     const auto batch=std::min<std::size_t>(16,width/max_ao);
     a.resize(rows*width); b.resize(width*width); x.resize(rows*width);
     ddla::vector<T> zero(queue);
+    // Only the real lanes of A are written when C is stored as FP64.
+    if (real_c) ddla::DDLA_CHECK(ddla::ddlaMemset(queue,a.data(),0,gpu::bytes<T>(a.size())));
     if (sparse) {
         zero.resize(std::max(rows,max_ao)*max_ao);
         ddla::DDLA_CHECK(ddla::ddlaMemset(queue,zero.data(),0,gpu::bytes<T>(zero.size())));
@@ -110,12 +112,21 @@ bool packed_cg(gpu::Queue queue,Stage stage,const Directory& cs,const Directory&
                     pack(have ? input(G,g).ptr : zero.data(),b.data()+row*n+col,nl,nj,right?nl:nj,n,right);
                 }
                 // The halo plan need not have routed C if every G is absent.
-                pack(needed ? input(C,ck).ptr : zero.data(),a.data()+row,m,nl,nl,k);
+                if (real_c) {
+                    coefficients.push_back({needed ? input(C,ck).real : nullptr,a.data()+row,
+                        {std::size_t(nl),0,1},{2*std::size_t(k),0,2},{m,1,nl}});
+                } else pack(needed ? input(C,ck).ptr : zero.data(),a.data()+row,m,nl,nl,k);
                 row+=nl;
             }
             launch();
+            if (real_c) {
+                gpu::upload(coefficients.size(),coefficients.data(),device.data(),queue);
+                copy_chi_tiles(ddla::ddlaGetStream(queue),device.data(),coefficients.size(),
+                               rows*max_ao,sizeof(double));
+            }
             ddla::gemm(queue,'N','N',n,m,k,T(1),b.data(),n,a.data(),k,T(add),x.data(),n);
             gpu::sync(queue);
+            coefficients.clear();
             add=true;
             begin=end;
         }
