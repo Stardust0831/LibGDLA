@@ -11,6 +11,41 @@ using Point = std::array<double, 3>;
 const std::array<Point, 3> lattice{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
 const std::map<int, Point> positions{{3, {0, 0, 0}}, {8, {0.5, 0.5, 0.5}}};
 
+// Compare support with the numerical term walk for every mask on a
+// mixed even/odd grid, including the |C|+|G| == volume boundary.
+void verify_support() {
+    using namespace periodic_detail;
+    const Cell period{2,3,1};
+    for (int a=0;a<64;++a) for (int b=0;b<64;++b) {
+        Directory cs,gs;
+        for (int i=0;i<6;++i) {
+            const Cell r{i/3-1,i%3-1,0};
+            if (a&(1<<i)) cs.emplace(key(3,8,r),0);
+            if (b&(1<<i)) {
+                gs.emplace(key(8,4,r),0);
+                gs.emplace(key(4,8,r),1);
+            }
+        }
+        cs.emplace(key(9,8,{}),0);
+        cs.emplace(key(3,7,{}),0);
+        gs.emplace(key(7,4,{}),1);
+        for (bool reverse:{false,true}) {
+            std::set<Key> expected,actual;
+            visit_loop3(reverse?Loop3Stage::RightCG:Loop3Stage::LeftCG,cs,cs,{},gs,{},{},period,
+                        [&](const Term& t){expected.insert(t.out);});
+            visit_cg_support(cs,gs,period,reverse,[&](const Key& k){actual.insert(k);});
+            if (actual!=expected) throw std::runtime_error("Incorrect C-G support");
+        }
+    }
+    Directory sparse{{key(3,3,{}),0}};
+    std::set<Key> actual;
+    visit_cg_support(sparse,sparse,{INT_MAX,INT_MAX,INT_MAX},false,
+                     [&](const Key& k){actual.insert(k);});
+    if (actual!=std::set<Key>{key(3,3,{})}) throw std::runtime_error("Sparse volume overflow");
+    if (fits_words(SIZE_MAX,SIZE_MAX,1) || !fits_words(10,4,6) || fits_words(2,3,0))
+        throw std::runtime_error("Periodic workspace bound");
+}
+
 // Six distinct basis maps so any axis permutation or dimension mismatch fails immediately.
 const periodic_detail::Dims3 left_dims{{
     {{3, 2}, {8, 1}}, // l0
@@ -277,6 +312,7 @@ int main(int argc, char** argv) {
         if (level < MPI_THREAD_MULTIPLE)
             throw std::runtime_error("LibRI reference needs MPI_THREAD_MULTIPLE");
         const bool gpu = argc > 1 && std::string(argv[1]) == "--gpu";
+        verify_support();
         verify_all_18<double>(rank, ranks, {2, 3, 1}, gpu);
         verify_all_18<std::complex<double>>(rank, ranks, {2, 3, 1}, gpu);
         verify_gw_and_rpa_batches<double>(rank, ranks, {2, 3, 1}, gpu);

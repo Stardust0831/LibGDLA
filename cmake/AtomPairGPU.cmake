@@ -115,7 +115,7 @@ if(gdla_device_language)
     if(POLICY CMP0119)
         cmake_policy(SET CMP0119 NEW)
     endif()
-    set(gdla_device_sources src/atom_pair_gpu.cpp src/periodic_chi_gpu.cpp)
+    set(gdla_device_sources src/atom_pair_gpu.cpp src/periodic_chi_gpu.cpp src/periodic_gw_gpu.cpp)
     set_source_files_properties(${gdla_device_sources} src/periodic_ccl.cpp PROPERTIES LANGUAGE ${gdla_device_language})
     target_sources(gdla PRIVATE ${gdla_device_sources})
     set_target_properties(gdla PROPERTIES

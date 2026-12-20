@@ -78,6 +78,14 @@ std::vector<double> flatten(const Input& sigma) {
     return out;
 }
 
+std::size_t max_tile_bytes(const Input& m) {
+    std::size_t best = 0;
+    for (const auto& [a, row] : m)
+        for (const auto& [br, tile] : row)
+            best = std::max(best, tile.shape.get_shape_all() * sizeof(double));
+    return best;
+}
+
 Input deep_copy(const Input& src) {
     Input dst;
     for (const auto& [a, row] : src) {
@@ -302,34 +310,70 @@ int main(int argc, char** argv) {
                 if (!rank)
                     std::printf("Periodic GW allocation sweep passed (CPU, %llu of %llu allocations)\n",
                                 swept, total);
+
+                // Sweep the paired call as well, including the two result
+                // assemblies and lookups of names too long for small strings.
+                if (gw.can_try_Sigmas_pair()) {
+                    const std::string c_tag(48, 'c');
+                    const std::array<std::string, 2> signs{"g", std::string(48, 'g')};
+                    gw.set_Cs(fixture(0, rank, ranks), 0, c_tag);
+                    gw.set_Gs(fixture(3, rank, ranks), 0, signs[1]);
+                    gw.cal_Sigmas({c_tag, names[1], signs[1]});
+                    const auto other = flatten(gw.Sigmas);
+                    gw.cal_Sigmas(negated_names);
+                    std::array<Input, 2> output;
+                    auto run_pair = [&] {
+                        return gw.try_cal_Sigmas_pair(c_tag, names[1], signs, output);
+                    };
+                    swept = total = 0;
+                    for (int victim = 0; victim < ranks; ++victim) {
+                        counted = 0;
+                        counting = rank == victim;
+                        const bool ran = run_pair();
+                        counting = false;
+                        unsigned long long allocations = counted;
+                        MPI_Bcast(&allocations, 1, MPI_UNSIGNED_LONG_LONG, victim, MPI_COMM_WORLD);
+                        require_all(ran && allocations && flatten(output[0]) == expected &&
+                                    flatten(output[1]) == other, "Invalid signed reference");
+                        total += allocations;
+                        output = {gw.Sigmas, gw.Sigmas};
+                        for (unsigned long long k = 1; k <= allocations; ++k) {
+                            failed = false;
+                            if (rank == victim) fail_at = k;
+                            bool caught = false;
+                            try { run_pair(); }
+                            catch (const std::exception&) { caught = true; }
+                            fail_at = 0;
+                            require_all(caught && failed == (rank == victim) &&
+                                        flatten(output[0]) == changed && flatten(output[1]) == changed &&
+                                        flatten(gw.Sigmas) == changed,
+                                        "A paired allocation failure split ranks or published a partial Sigma");
+                            ++swept;
+                        }
+                    }
+                    require_all(run_pair() && flatten(output[0]) == expected && flatten(output[1]) == other &&
+                                flatten(gw.Sigmas) == changed, "Paired retry changed the wrong Sigma");
+                    if (!rank) std::printf("Periodic GW pair retry passed (CPU, %llu of %llu allocations)\n",
+                                           swept, total);
+                }
             } else {
-                // The GPU route clears Sigma before it runs. Target the middle
-                // of the Sigma download allocations so minor host allocation
-                // jitter inside async GPU event/driver runtimes cannot overshoot
-                // the download phase. A failure there on one rank must throw on
-                // every rank and leave every rank without a Sigma, and a later
-                // call must succeed.
-                require_all(!expected.empty(), "Every rank must own Sigma blocks");
+                // Runtime allocations can vary across GPU calls. Arm on the
+                // host download buffer and fail a tile allocation during
+                // assembly, just as in the Loop3 replace test below.
+                const auto sigma_tile_bytes = max_tile_bytes(gw.Sigmas);
+                require_all(!expected.empty() && sigma_tile_bytes, "Every rank must own Sigma blocks");
                 for (int victim = 0; victim < ranks; ++victim) {
-                    gw.cal_Sigmas_device(names);
-                    counted = 0;
-                    counting = rank == victim;
-                    gw.download_Sigmas();
-                    counting = false;
-                    const std::size_t dl_allocs = counted;
-                    require_all(rank != victim || dl_allocs > 0, "Sigma download performed no host allocations");
-                    counted = 0;
-                    counting = rank == victim;
-                    gw.cal_Sigmas(names);
-                    counting = false;
-                    const std::size_t last = counted;
-                    const std::size_t target = last > dl_allocs / 2 ? last - dl_allocs / 2 : last;
                     failed = false;
-                    if (rank == victim) fail_at = target;
+                    if (rank == victim) {
+                        arm_bytes = expected.size() * sizeof(double);
+                        arm_fail_bytes = sigma_tile_bytes;
+                    }
                     bool caught = false;
                     try { gw.cal_Sigmas(names); }
                     catch (const std::exception&) { caught = true; }
-                    fail_at = 0;
+                    arm_bytes = 0;
+                    arm_fail_bytes = 0;
+                    fail_bytes = 0;
                     require_all(caught && failed == (rank == victim) && gw.Sigmas.empty(),
                                 "A Sigma download failure did not reach every rank or left a Sigma");
                     gw.cal_Sigmas(names);
@@ -664,13 +708,6 @@ int main(int argc, char** argv) {
                 // P1-6 & P1-2: GPU accumulating cal_loop3 tail download/commit failure + alias protection.
                 // Trigger arm_bytes on output_arena->download()'s host buffer allocation, then fail
                 // on the largest local tile allocation inside commit_host_output (strictly after GPU sync).
-                auto max_tile_bytes = [](const Input& m) {
-                    std::size_t best = 0;
-                    for (const auto& [a, row] : m)
-                        for (const auto& [br, tile] : row)
-                            best = std::max(best, tile.shape.get_shape_all() * sizeof(double));
-                    return best;
-                };
                 const std::map<Link, std::string> empty_names{};
                 const PeriodicLoop3<double>::RoleNames empty_role_names{};
                 const std::size_t acc_tile_bytes = max_tile_bytes(base);

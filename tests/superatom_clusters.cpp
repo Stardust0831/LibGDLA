@@ -1,0 +1,456 @@
+#include <gdla/contractions.hpp>
+#include <mpi.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using gdla::contractions::Basis;
+using gdla::contractions::Cell;
+using gdla::contractions::GW;
+using gdla::contractions::Native;
+using gdla::contractions::Polarizability;
+using RI::Tensor;
+
+namespace {
+
+using Position = std::array<double, 3>;
+
+double deterministic_val(int tag, int a, int b, size_t idx) {
+    const double x = 0.37 * tag + 1.13 * (a + 1) + 0.71 * (b + 1) + 0.019 * static_cast<double>(idx + 1);
+    return std::sin(x) * 0.4 + std::cos(x * 1.7) * 0.25;
+}
+
+std::map<int, Position> make_positions(int n, bool dummy) {
+    std::map<int, Position> pos;
+    for (int i = 0; i < n; ++i) {
+        if (dummy) {
+            pos[i] = {0.0, 0.0, 0.0};
+        } else {
+            const int ix = i % 3;
+            const int iy = (i / 3) % 3;
+            const int iz = i / 9;
+            pos[i] = {ix * 2.1 + 0.1 * iz, iy * 2.2, iz * 2.3 + 0.05 * ix};
+        }
+    }
+    return pos;
+}
+
+double dist2(const Position &a, const Position &b) {
+    const double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// Populate fields on rank 0 only (LibGDLA distributes additively from all ranks).
+void make_fields(int rank, int n, const Basis &ao, const Basis &aux,
+                 const std::map<int, Position> &true_pos, double rcut2, int seed_offset,
+                 Native &C, Native &W, Native &G0, Native &G1) {
+    C.clear(); W.clear(); G0.clear(); G1.clear();
+    if (rank != 0) return;
+    const Cell zero{0, 0, 0};
+    for (int a = 0; a < n; ++a) {
+        for (int b = 0; b < n; ++b) {
+            // Sparse C with slight intentional asymmetry when a != b
+            const double d2 = dist2(true_pos.at(a), true_pos.at(b));
+            if (d2 <= rcut2 || (a == b)) {
+                Tensor<double> t({aux.at(a), ao.at(a), ao.at(b)});
+                const size_t sz = t.shape.get_shape_all();
+                for (size_t k = 0; k < sz; ++k) t.ptr()[k] = deterministic_val(1 + seed_offset, a, b, k);
+                C[a].emplace(std::make_pair(b, zero), std::move(t));
+            }
+            // Dense or mildly sparse W and G0, G1 (non-symmetric to catch any transpose bug!)
+            if (((a * 7 + b * 11 + seed_offset) % 10) != 0 || a == b) {
+                Tensor<double> tw({aux.at(a), aux.at(b)});
+                const size_t sz = tw.shape.get_shape_all();
+                for (size_t k = 0; k < sz; ++k) tw.ptr()[k] = deterministic_val(2 + seed_offset, a, b, k);
+                W[a].emplace(std::make_pair(b, zero), std::move(tw));
+            }
+            {
+                Tensor<double> tg0({ao.at(a), ao.at(b)});
+                Tensor<double> tg1({ao.at(a), ao.at(b)});
+                const size_t sz = tg0.shape.get_shape_all();
+                for (size_t k = 0; k < sz; ++k) {
+                    tg0.ptr()[k] = deterministic_val(3 + seed_offset, a, b, k);
+                    tg1.ptr()[k] = deterministic_val(4 + seed_offset, a, b, k);
+                }
+                G0[a].emplace(std::make_pair(b, zero), std::move(tg0));
+                G1[a].emplace(std::make_pair(b, zero), std::move(tg1));
+            }
+        }
+    }
+}
+
+double max_diff_native(MPI_Comm comm, const Native &a, const Native &b) {
+    auto flatten = [](const Native &m) {
+        std::map<std::pair<int, int>, const Tensor<double> *> flat;
+        for (const auto &row : m) {
+            for (const auto &col : row.second) {
+                if (!col.second.empty()) flat[{row.first, col.first.first}] = &col.second;
+            }
+        }
+        return flat;
+    };
+    const auto fa = flatten(a), fb = flatten(b);
+    double local_err = 0.0;
+    for (const auto &kv : fa) {
+        auto it = fb.find(kv.first);
+        const auto &ta = *kv.second;
+        const size_t sz = ta.shape.get_shape_all();
+        if (it == fb.end()) {
+            for (size_t k = 0; k < sz; ++k) local_err = std::max(local_err, std::abs(ta.ptr()[k]));
+        } else {
+            const auto &tb = *it->second;
+            if (ta.shape.size() != tb.shape.size() || !std::equal(ta.shape.begin(), ta.shape.end(), tb.shape.begin())) return 1e9;
+            for (size_t k = 0; k < sz; ++k) local_err = std::max(local_err, std::abs(ta.ptr()[k] - tb.ptr()[k]));
+        }
+    }
+    for (const auto &kv : fb) {
+        if (fa.count(kv.first)) continue;
+        const auto &tb = *kv.second;
+        const size_t sz = tb.shape.get_shape_all();
+        for (size_t k = 0; k < sz; ++k) local_err = std::max(local_err, std::abs(tb.ptr()[k]));
+    }
+    double global_err = 0.0;
+    MPI_Allreduce(&local_err, &global_err, 1, MPI_DOUBLE, MPI_MAX, comm);
+    return global_err;
+}
+
+void require_true(MPI_Comm comm, bool cond, const std::string &msg) {
+    int ok = cond ? 1 : 0, all_ok = 0;
+    MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
+    if (!all_ok) {
+        int rank = 0;
+        MPI_Comm_rank(comm, &rank);
+        if (rank == 0) std::cerr << "FAIL: " << msg << "\n";
+        MPI_Abort(comm, 1);
+    }
+}
+
+void run_case(MPI_Comm comm, bool use_gpu, const std::string &name,
+              int n, const Basis &ao, const Basis &aux, double rcut2, int cluster_size) {
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    const auto real_pos = make_positions(n, false);
+    const auto dummy_pos = make_positions(n, true);
+    const std::array<Position, 3> lattice{{{10.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {0.0, 0.0, 10.0}}};
+    const Cell period{1, 1, 1};
+
+    Native C, W, G0, G1;
+    make_fields(rank, n, ao, aux, real_pos, rcut2, 0, C, W, G0, G1);
+
+    // Reference chi0 (cluster=0)
+    Polarizability rpa_ref;
+    rpa_ref.use_atom_pairs(ao, aux);
+    rpa_ref.use_gpu(use_gpu);
+    rpa_ref.use_superatom_clusters(0);
+    rpa_ref.set_parallel(comm, real_pos, lattice, period);
+    rpa_ref.set_Cs(C, 0.0);
+    rpa_ref.set_Gs_pos(G0, 0.0);
+    rpa_ref.set_Gs_neg(G1, 0.0);
+    rpa_ref.cal_chi0s();
+    const Native chi0_ref = rpa_ref.chi0s;
+
+    // Reference GW single (cluster=0) for G0 and G1
+    GW gw_ref;
+    gw_ref.use_atom_pairs(ao, aux);
+    gw_ref.use_gpu(use_gpu);
+    gw_ref.use_superatom_clusters(0);
+    gw_ref.set_parallel(comm, real_pos, lattice, period);
+    gw_ref.set_Cs(C, 0.0);
+    gw_ref.set_Ws(W, 0.0);
+    gw_ref.set_Gs(G0, 0.0, "pos");
+    gw_ref.set_Gs(G1, 0.0, "neg");
+    gw_ref.cal_Sigmas({"", "", "pos"});
+    Native sig0_ref = gw_ref.Sigmas;
+    gw_ref.cal_Sigmas({"", "", "neg"});
+    Native sig1_ref = gw_ref.Sigmas;
+
+    // Test both real 3D coordinates (spatial RCB) and dummy {0,0,0} coordinates (C-sparsity graph)
+    for (int coord_mode = 0; coord_mode < 2; ++coord_mode) {
+        const auto &pos = (coord_mode == 0) ? real_pos : dummy_pos;
+        const std::string tag = name + (coord_mode == 0 ? "_spatial" : "_dummy_graph");
+
+        // 1. Polarizability chi0
+        Polarizability rpa_sa;
+        rpa_sa.use_atom_pairs(ao, aux);
+        rpa_sa.use_gpu(use_gpu);
+        rpa_sa.use_superatom_clusters(cluster_size);
+        rpa_sa.set_parallel(comm, pos, lattice, period);
+        rpa_sa.set_Cs(C, 0.0);
+        rpa_sa.set_Gs_pos(G0, 0.0);
+        rpa_sa.set_Gs_neg(G1, 0.0);
+        rpa_sa.cal_chi0s();
+        const double chi0_err = max_diff_native(comm, chi0_ref, rpa_sa.chi0s);
+        require_true(comm, chi0_err < 1e-10, tag + " chi0 err=" + std::to_string(chi0_err));
+
+        // Second call reuses cache
+        rpa_sa.cal_chi0s();
+        const double chi0_err2 = max_diff_native(comm, chi0_ref, rpa_sa.chi0s);
+        require_true(comm, chi0_err2 < 1e-10, tag + " chi0 cached err=" + std::to_string(chi0_err2));
+
+        // 2. GW single + paired
+        GW gw_sa;
+        gw_sa.use_atom_pairs(ao, aux);
+        gw_sa.use_gpu(use_gpu);
+        gw_sa.use_superatom_clusters(cluster_size);
+        gw_sa.set_parallel(comm, pos, lattice, period);
+        gw_sa.set_Cs(C, 0.0);
+        gw_sa.set_Ws(W, 0.0);
+        gw_sa.set_Gs(G0, 0.0, "pos");
+        gw_sa.set_Gs(G1, 0.0, "neg");
+
+        gw_sa.cal_Sigmas({"", "", "pos"});
+        const double gw0_err = max_diff_native(comm, sig0_ref, gw_sa.Sigmas);
+        require_true(comm, gw0_err < 1e-10, tag + " GW single pos err=" + std::to_string(gw0_err));
+
+        gw_sa.cal_Sigmas({"", "", "neg"});
+        const double gw1_err = max_diff_native(comm, sig1_ref, gw_sa.Sigmas);
+        require_true(comm, gw1_err < 1e-10, tag + " GW single neg err=" + std::to_string(gw1_err));
+
+        if (gw_sa.can_try_Sigmas_pair()) {
+            std::array<Native, 2> pair_out;
+            const bool ran = gw_sa.try_cal_Sigmas_pair("", "", {"pos", "neg"}, pair_out);
+            require_true(comm, ran, tag + " try_cal_Sigmas_pair unexpectedly returned false");
+            const double p0_err = max_diff_native(comm, sig0_ref, pair_out[0]);
+            const double p1_err = max_diff_native(comm, sig1_ref, pair_out[1]);
+            require_true(comm, p0_err < 1e-10 && p1_err < 1e-10,
+                         tag + " GW pair err=(" + std::to_string(p0_err) + "," + std::to_string(p1_err) + ")");
+        }
+
+        // 3. Cache invalidation on set_Cs / free_Cs
+        if (coord_mode == 0) {
+            Native C2, W2, G20, G21;
+            make_fields(rank, n, ao, aux, real_pos, rcut2 * 0.85, 17, C2, W2, G20, G21);
+            rpa_ref.set_Cs(C2, 0.0);
+            rpa_ref.cal_chi0s();
+            rpa_sa.set_Cs(C2, 0.0);
+            rpa_sa.cal_chi0s();
+            const double inv_chi_err = max_diff_native(comm, rpa_ref.chi0s, rpa_sa.chi0s);
+            require_true(comm, inv_chi_err < 1e-10, tag + " chi0 cache invalidation err=" + std::to_string(inv_chi_err));
+
+            gw_ref.set_Cs(C2, 0.0);
+            gw_ref.cal_Sigmas({"", "", "pos"});
+            gw_sa.free_Cs();
+            gw_sa.set_Cs(C2, 0.0);
+            gw_sa.cal_Sigmas({"", "", "pos"});
+            const double inv_gw_err = max_diff_native(comm, gw_ref.Sigmas, gw_sa.Sigmas);
+            require_true(comm, inv_gw_err < 1e-10, tag + " GW cache invalidation err=" + std::to_string(inv_gw_err));
+        }
+    }
+    if (rank == 0) {
+        std::printf("PASS case=%s gpu=%d n=%d cluster=%d\n", name.c_str(), int(use_gpu), n, cluster_size);
+    }
+}
+
+void test_api_and_env(MPI_Comm comm, bool use_gpu) {
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    const int n = 6;
+    Basis ao, aux;
+    for (int i = 0; i < n; ++i) { ao[i] = 3; aux[i] = 7; }
+    const auto pos = make_positions(n, false);
+    const std::array<Position, 3> lattice{{{10.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {0.0, 0.0, 10.0}}};
+    const Cell period{1, 1, 1};
+
+    // Negative size throws
+    bool threw_neg = false;
+    try {
+        GW gw;
+        gw.use_superatom_clusters(-2);
+    } catch (const std::invalid_argument &) {
+        threw_neg = true;
+    }
+    require_true(comm, threw_neg, "GW negative cluster size must throw");
+
+    // Env var pickup and explicit override
+    setenv("GDLA_SUPERATOM_CLUSTER", "3", 1);
+    {
+        Polarizability rpa;
+        rpa.use_atom_pairs(ao, aux);
+        rpa.use_gpu(use_gpu);
+        rpa.set_parallel(comm, pos, lattice, period);
+        require_true(comm, rpa.superatom_cluster_size() == 3, "RPA should pick up GDLA_SUPERATOM_CLUSTER=3");
+
+        bool threw_after = false;
+        try { rpa.use_superatom_clusters(4); } catch (const std::logic_error &) { threw_after = true; }
+        require_true(comm, threw_after, "RPA use_superatom_clusters after set_parallel must throw");
+    }
+    {
+        GW gw;
+        gw.use_atom_pairs(ao, aux);
+        gw.use_gpu(use_gpu);
+        gw.use_superatom_clusters(0); // explicit opt-out overrides env
+        gw.set_parallel(comm, pos, lattice, period);
+        require_true(comm, gw.superatom_cluster_size() == 0, "Explicit use_superatom_clusters(0) must override env");
+    }
+    unsetenv("GDLA_SUPERATOM_CLUSTER");
+    if (rank == 0) std::printf("PASS case=api_and_env gpu=%d\n", int(use_gpu));
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    MPI_Init(&argc, &argv);
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    bool use_gpu = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--gpu") use_gpu = true;
+    }
+
+    test_api_and_env(MPI_COMM_WORLD, use_gpu);
+
+    // Case 1: Uniform sparse system (N=14, non-divisible by cluster=4)
+    {
+        Basis ao, aux;
+        for (int i = 0; i < 14; ++i) { ao[i] = 4; aux[i] = 9; }
+        run_case(MPI_COMM_WORLD, use_gpu, "uniform_n14_c4", 14, ao, aux, 10.5, 4);
+    }
+
+    // Case 2: Heterogeneous multi-species system (N=11, varying ao & aux, cluster=3)
+    {
+        Basis ao, aux;
+        const size_t ao_choices[3] = {3, 5, 7};
+        const size_t aux_choices[3] = {7, 11, 15};
+        for (int i = 0; i < 11; ++i) {
+            ao[i] = ao_choices[i % 3];
+            aux[i] = aux_choices[(i + 1) % 3];
+        }
+        run_case(MPI_COMM_WORLD, use_gpu, "hetero_n11_c3", 11, ao, aux, 11.0, 3);
+    }
+
+    // Case 2b: Multi-tau batched chi0 (B=3) matches single cal_chi0s to < 1e-12
+    {
+        Basis ao, aux;
+        for (int i = 0; i < 12; ++i) { ao[i] = 4; aux[i] = 9; }
+        std::map<int, Position> pos;
+        for (int i = 0; i < 12; ++i)
+            pos[i] = {static_cast<double>((i % 3) * 3.0), static_cast<double>(((i / 3) % 2) * 3.0), static_cast<double>((i / 6) * 3.0)};
+        std::array<Position, 3> lattice = {Position{9.0, 0.0, 0.0}, Position{0.0, 6.0, 0.0}, Position{0.0, 0.0, 6.0}};
+        Cell period{1, 1, 1};
+
+        int nprocs = 1;
+        MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+        auto make_local_c = [&](double scale) {
+            Native C;
+            for (int a = rank; a < 12; a += nprocs) {
+                for (int b = 0; b < 12; ++b) {
+                    if ((a + b) % 3 == 0 || a == b) {
+                        Tensor<double> t({aux[a], ao[a], ao[b]});
+                        for (size_t k = 0; k < t.shape.get_shape_all(); ++k)
+                            t.ptr()[k] = scale * std::sin(0.17 * (a * 31 + b * 17 + k + 1));
+                        C[a][{b, {0, 0, 0}}] = std::move(t);
+                    }
+                }
+            }
+            return C;
+        };
+        auto make_local_g = [&](double shift) {
+            Native G;
+            for (int a = rank; a < 12; a += nprocs) {
+                for (int b = 0; b < 12; ++b) {
+                    Tensor<double> t({ao[a], ao[b]});
+                    for (size_t k = 0; k < t.shape.get_shape_all(); ++k)
+                        t.ptr()[k] = std::cos(shift + 0.13 * (a * 19 + b * 23 + k + 1));
+                    G[a][{b, {0, 0, 0}}] = std::move(t);
+                }
+            }
+            return G;
+        };
+
+        Native C_loc = make_local_c(0.5);
+        Polarizability rpa_ref, rpa_bat;
+        rpa_ref.use_atom_pairs(ao, aux); rpa_ref.use_gpu(use_gpu); rpa_ref.use_superatom_clusters(0);
+        rpa_ref.set_parallel(MPI_COMM_WORLD, pos, lattice, period); rpa_ref.set_Cs(C_loc, 0.0);
+        rpa_bat.use_atom_pairs(ao, aux); rpa_bat.use_gpu(use_gpu); rpa_bat.use_superatom_clusters(4);
+        rpa_bat.set_parallel(MPI_COMM_WORLD, pos, lattice, period); rpa_bat.set_Cs(C_loc, 0.0);
+
+        std::vector<std::array<std::string, 3>> sfxs;
+        std::vector<Native> refs;
+        for (int t = 0; t < 3; ++t) {
+            std::string sp = "p" + std::to_string(t);
+            std::string sn = "n" + std::to_string(t);
+            Native Gp = make_local_g(0.3 * t + 0.1);
+            Native Gn = make_local_g(0.7 * t + 0.5);
+            rpa_ref.set_Gs_pos(Gp, 0.0, sp); rpa_ref.set_Gs_neg(Gn, 0.0, sn);
+            rpa_bat.set_Gs_pos(Gp, 0.0, sp); rpa_bat.set_Gs_neg(Gn, 0.0, sn);
+            rpa_ref.cal_chi0s({"", sp, sn});
+            refs.push_back(rpa_ref.chi0s);
+            sfxs.push_back({"", sp, sn});
+        }
+        auto outs = rpa_bat.cal_chi0s_batch(sfxs);
+        require_true(MPI_COMM_WORLD, outs.size() == 3, "cal_chi0s_batch output count mismatch");
+        double max_err = 0.0;
+        for (int t = 0; t < 3; ++t) max_err = std::max(max_err, max_diff_native(MPI_COMM_WORLD, refs[t], outs[t]));
+        if (rank == 0) std::printf("PASS case=chi0_batch_b3_n12_c4 gpu=%d max_err=%.2e\n", int(use_gpu), max_err);
+        require_true(MPI_COMM_WORLD, max_err < 1e-12, "cal_chi0s_batch error exceeded 1e-12");
+    }
+
+    // Case 2c: Symmetric G+ / G- (exercises CHI0 upper_only=true triangle optimization & DCU mirror)
+    {
+        int nprocs = 1; MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+        Basis ao, aux;
+        for (int i = 0; i < 16; ++i) { ao[i] = 3 + (i % 3); aux[i] = 6 + (i % 4); }
+        std::map<int, Position> pos;
+        for (int i = 0; i < 16; ++i) pos[i] = {double(i % 4) * 2.1, double((i / 4) % 4) * 2.1, 0.0};
+        const std::array<Position, 3> lattice = {Position{8.4, 0, 0}, Position{0, 8.4, 0}, Position{0, 0, 8.4}};
+        const std::array<int, 3> period = {1, 1, 1};
+
+        Native C_loc, Gp_loc, Gn_loc;
+        for (int a = rank; a < 16; a += nprocs) {
+            for (int b = 0; b < 16; ++b) {
+                if (a == b || ((a + b) % 2 == 0)) {
+                    Tensor<double> tc_t({aux[a], ao[a], ao[b]});
+                    for (size_t k = 0; k < tc_t.shape.get_shape_all(); ++k)
+                        tc_t.ptr()[k] = 0.2 * std::sin(0.5 + 0.17 * (a * 31 + b * 17 + k + 1));
+                    C_loc[a][{b, {0, 0, 0}}] = std::move(tc_t);
+                }
+                Tensor<double> tp({ao[a], ao[b]}), tn({ao[a], ao[b]});
+                const int lo = std::min(a, b), hi = std::max(a, b);
+                for (size_t r = 0; r < ao[a]; ++r) {
+                    for (size_t c = 0; c < ao[b]; ++c) {
+                        const size_t r_can = (a < b || (a == b && r <= c)) ? r : c;
+                        const size_t c_can = (a < b || (a == b && r <= c)) ? c : r;
+                        tp.ptr()[r * ao[b] + c] = 0.2 * std::cos(0.3 + 0.11 * (lo * 29 + hi * 13 + r_can * 7 + c_can + 1));
+                        tn.ptr()[r * ao[b] + c] = 0.2 * std::sin(0.7 + 0.09 * (lo * 23 + hi * 19 + r_can * 5 + c_can + 1));
+                    }
+                }
+                Gp_loc[a][{b, {0, 0, 0}}] = std::move(tp);
+                Gn_loc[a][{b, {0, 0, 0}}] = std::move(tn);
+            }
+        }
+        Polarizability rpa_ref, rpa_sa;
+        rpa_ref.use_atom_pairs(ao, aux); rpa_ref.use_gpu(use_gpu); rpa_ref.use_superatom_clusters(0);
+        rpa_ref.set_parallel(MPI_COMM_WORLD, pos, lattice, period); rpa_ref.set_Cs(C_loc, 0.0);
+        rpa_ref.set_Gs_pos(Gp_loc, 0.0); rpa_ref.set_Gs_neg(Gn_loc, 0.0);
+        rpa_ref.cal_chi0s();
+
+        rpa_sa.use_atom_pairs(ao, aux); rpa_sa.use_gpu(use_gpu); rpa_sa.use_superatom_clusters(4);
+        rpa_sa.set_parallel(MPI_COMM_WORLD, pos, lattice, period); rpa_sa.set_Cs(C_loc, 0.0);
+        rpa_sa.set_Gs_pos(Gp_loc, 0.0); rpa_sa.set_Gs_neg(Gn_loc, 0.0);
+        rpa_sa.cal_chi0s();
+
+        const double err = max_diff_native(MPI_COMM_WORLD, rpa_ref.chi0s, rpa_sa.chi0s);
+        if (rank == 0) std::printf("PASS case=chi0_sym_n16_c4 gpu=%d max_err=%.2e\n", int(use_gpu), err);
+        require_true(MPI_COMM_WORLD, err < 1e-12, "chi0_sym_n16_c4 error exceeded 1e-12");
+    }
+
+    // Case 3: Small edge case where cluster_size > N / nr (tests effective clamping)
+    {
+        Basis ao, aux;
+        for (int i = 0; i < 5; ++i) { ao[i] = 3 + (i % 2); aux[i] = 6 + (i % 3); }
+        run_case(MPI_COMM_WORLD, use_gpu, "small_clamp_n5_c16", 5, ao, aux, 12.0, 16);
+    }
+
+    MPI_Barrier(MPI_COMM_WORLD);
+    if (rank == 0) std::printf("ALL SUPERATOM TESTS PASSED (gpu=%d)\n", int(use_gpu));
+    MPI_Finalize();
+    return 0;
+}

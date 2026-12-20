@@ -9,6 +9,7 @@
 #include <complex>
 #include <cstdint>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <queue>
@@ -63,6 +64,58 @@ private:
     MPI_Comm comm_;
     std::exception_ptr error_;
 };
+// The caller supplies representatives of ordered (I,J,R) sectors and
+// restores their stars. Only final outputs are restricted. Inputs and
+// intermediate translations can be outside the irreducible sector.
+class OutputSectors {
+    bool active_=false;
+    std::set<Key> keys_;
+public:
+    using Map=std::map<std::pair<int,int>,std::set<Cell>>;
+    const std::set<Key>& placement_keys(const std::set<Key>& present) const {
+        return active_ ? keys_ : present;
+    }
+    bool active() const { return active_; }
+    bool accepts(const Key& k) const { return !active_ || keys_.count(k); }
+
+    // Compare the exact canonical set before changing any rank's plan.
+    // A hash collision here could cause unmatched sends in a later call.
+    void set(MPI_Comm comm,Cell period,const Basis& basis,bool active,const Map& sectors) {
+        if (comm==MPI_COMM_NULL) {
+            if (active) throw std::logic_error("Set up periodic parallelism before selecting output sectors");
+            return;
+        }
+        Verdict verdict(comm);
+        std::set<Key> next;
+        verdict.run([&] {
+            if (!active) return;
+            for (const auto& [ab,images]:sectors) {
+                if (!basis.count(ab.first) || !basis.count(ab.second))
+                    throw std::invalid_argument("Unknown atom in periodic output sector");
+                for (const Cell& r:images)
+                    next.insert(key(ab.first,ab.second,displacement(r,{},{},period)));
+            }
+        });
+        verdict.agree();
+        std::array<unsigned long long,2> spec{active,next.size()},root=spec;
+        MPI_Bcast(root.data(),2,MPI_UNSIGNED_LONG_LONG,0,comm);
+        require(comm,root==spec,"Inconsistent periodic output sector count or mode");
+        std::array<Key,256> page;
+        auto it=next.begin();
+        bool same=true;
+        for (auto left=next.size();left;) {
+            const auto n=std::min(left,page.size());
+            std::copy_n(it,n,page.begin());
+            MPI_Bcast(page[0].data(),int(5*n),MPI_INT,0,comm);
+            for (std::size_t i=0;i<n;++i,++it) same &= page[i]==*it;
+            left-=n;
+        }
+        require(comm,same,"Inconsistent periodic output sectors");
+        keys_.swap(next);
+        active_=active;
+    }
+};
+
 template<class T> MPI_Datatype datatype() {
     static_assert(std::is_same_v<T,double> || std::is_same_v<T,std::complex<double>>);
     if constexpr (std::is_same_v<T,double>) return MPI_DOUBLE;
@@ -139,12 +192,16 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
     if (ranks <= 1 || keys.empty()) return place(keys, ranks, weight);
     std::map<int, std::size_t> weight_a, weight_b;
     std::set<Cell> all_r_set;
+    struct TileCost { int a,b,r; std::size_t bytes; };
+    std::vector<TileCost> tiles;
+    tiles.reserve(keys.size());
     double total_bytes = 0.0;
     for (const Key& k : keys) {
         const std::size_t w = std::max<std::size_t>(1, weight(k));
         weight_a[k[0]] += w;
         weight_b[k[1]] += w;
         all_r_set.insert(cell(k));
+        tiles.push_back({0,0,0,w});
         total_bytes += double(w);
     }
     const int na = int(weight_a.size());
@@ -175,10 +232,26 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
         bool valid = false;
         int pr = 1, pc = 1, pR = 1;
         double imbalance = 1e30;
-        Directory owners;
     };
     Candidate best_balanced, best_any;
 
+    // Compute the tile cost and axis indices once. Grid trials need only
+    // rank loads, not a full directory of map nodes for every factorization.
+    std::map<int,int> a_index,b_index;
+    for (int i=0;i<na;++i) a_index.emplace(atoms_a[i],i);
+    for (int i=0;i<nb;++i) b_index.emplace(atoms_b[i],i);
+    std::size_t index=0;
+    for (const auto& k:keys) {
+        auto& tile=tiles[index++];
+        tile.a=a_index.at(k[0]);
+        tile.b=b_index.at(k[1]);
+        tile.r=r_index.at(cell(k));
+    }
+    auto stripe=[](int i,int n) { return (i/n)%2 ? n-1-i%n : i%n; };
+    auto owner=[&](const TileCost& t,int pr,int pc,int pR) {
+        return (stripe(t.a,pr)*pc+stripe(t.b,pc))*pR+t.r%pR;
+    };
+    std::vector<double> rank_bytes(ranks);
     for (int pr = 1; pr <= ranks; ++pr) {
         if (ranks % pr != 0 || pr > na) continue;
         const int rem = ranks / pr;
@@ -187,28 +260,8 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
             const int pR = rem / pc;
             if (pR > nr) continue;
 
-            std::map<int, int> row_of, col_of;
-            for (int i = 0; i < na; ++i) {
-                const int stripe = i / pr;
-                const int pos = i % pr;
-                row_of[atoms_a[i]] = (stripe % 2 == 0) ? pos : (pr - 1 - pos);
-            }
-            for (int j = 0; j < nb; ++j) {
-                const int stripe = j / pc;
-                const int pos = j % pc;
-                col_of[atoms_b[j]] = (stripe % 2 == 0) ? pos : (pc - 1 - pos);
-            }
-
-            Directory owners;
-            std::vector<double> rank_bytes(ranks, 0.0);
-            for (const Key& k : keys) {
-                const int rr = row_of[k[0]];
-                const int cc = col_of[k[1]];
-                const int kk = r_index[cell(k)] % pR;
-                const int owner = (rr * pc + cc) * pR + kk;
-                owners.emplace(k, owner);
-                rank_bytes[owner] += double(std::max<std::size_t>(1, weight(k)));
-            }
+            std::fill(rank_bytes.begin(),rank_bytes.end(),0.);
+            for (const auto& t:tiles) rank_bytes[owner(t,pr,pc,pR)]+=double(t.bytes);
             double max_b = 0.0;
             for (double b : rank_bytes) max_b = std::max(max_b, b);
             const double imb = (avg_bytes > 0.0) ? (max_b / avg_bytes) : 1.0;
@@ -221,17 +274,21 @@ Directory place_3d(const Range& keys, int ranks, Weight weight, double max_imbal
                 return imb < cur.imbalance;
             };
             if (imb <= max_imbalance && better_balanced(best_balanced)) {
-                best_balanced = {true, pr, pc, pR, imb, std::move(owners)};
+                best_balanced = {true, pr, pc, pR, imb};
             } else if (!best_any.valid || imb < best_any.imbalance ||
                        (imb == best_any.imbalance && pr * pc > best_any.pr * best_any.pc)) {
-                best_any = {true, pr, pc, pR, imb, std::move(owners)};
+                best_any = {true, pr, pc, pR, imb};
             }
         }
     }
 
-    if (best_balanced.valid) return best_balanced.owners;
-    if (best_any.valid && best_any.imbalance <= 1.5) return best_any.owners;
-    return place(keys, ranks, weight);
+    const auto& best=best_balanced.valid ? best_balanced : best_any;
+    if (!best_balanced.valid && (!best.valid || best.imbalance>1.5)) return place(keys,ranks,weight);
+    Directory owners;
+    auto it=tiles.begin();
+    for (const auto& k:keys)
+        owners.emplace_hint(owners.end(),k,owner(*it++,best.pr,best.pc,best.pR));
+    return owners;
 }
 // Owners of the outputs (A,B,R) on the translation grid. The outputs of a left
 // atom A are split over all ranks (the GPU closes X batches in lockstep, the CPU
@@ -517,9 +574,28 @@ struct Store {
     std::map<Key,RI::Tensor<T>> local;
 };
 
+// Run f(i) for i < n on the OpenMP threads, one tile per iteration. The
+// first exception is rethrown on the calling thread after the loop.
+template<class F>
+void parallel_tiles(std::size_t n,F f) {
+    std::exception_ptr failure;
+    #pragma omp parallel for schedule(dynamic,64)
+    for (std::ptrdiff_t i=0; i<static_cast<std::ptrdiff_t>(n); ++i) {
+        try {
+            f(static_cast<std::size_t>(i));
+        } catch (...) {
+            #pragma omp critical(gdla_parallel_tiles)
+            if (!failure) failure = std::current_exception();
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+}
+
+// A block present in keep stays even when it falls below the threshold.
 template<class T, class ShapeFn>
 Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
-                           const ShapeFn& shape_fn,const Native<T>& input,double threshold) {
+                           const ShapeFn& shape_fn,const Native<T>& input,double threshold,
+                           const Directory* destinations=nullptr,const Directory* keep=nullptr,bool direct_w=false) {
     using Tile = RI::Tensor<T>;
     Verdict verdict(comm);
     std::map<Key,std::vector<const Tile*>> aliases;
@@ -553,8 +629,78 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
     visit_keys(comm,rank,ranks,keys,[&](const Key& k,int r){
         verdict.run([&]{ senders[k].push_back(r); });
     });
-    verdict.agree();
     auto weight = [&](const Key& k){return sizeof(T)*std::size_t(count(shape_fn(k)));};
+    // A screened W block with one contributor can go straight to its
+    // final owner. Keep coalesced transfers for small tiles and retain
+    // the ordinary fold before screening when several ranks contribute.
+    int direct=direct_w && !destinations && !senders.empty();
+    if (direct) verdict.run([&] {
+        for (const auto& [k,r]:senders)
+            if (r.size()!=1 || weight(k)<64*1024) { direct=0; break; }
+    });
+    MPI_Allreduce(MPI_IN_PLACE,&direct,1,MPI_INT,MPI_MIN,comm);
+    verdict.agree();
+    if (direct) {
+        // A single sender can still hold periodic aliases. Reduce
+        // those in the original order and retain them through Waitall.
+        std::map<Key,Tile> folded;
+        std::map<Key,const Tile*> source;
+        verdict.run([&] {
+            keys.clear();
+            for (const auto& [k,parts]:aliases) {
+                const Tile* t=parts.front();
+                if (parts.size()>1) {
+                    auto& sum=folded.try_emplace(k,shape_fn(k)).first->second;
+                    for (auto p:parts) sum+=*p;
+                    t=&sum;
+                }
+                // LibRI's infinity norm is max(0, abs(t_i)...).
+                if (threshold<0 || std::any_of(std::begin(*t->data),std::end(*t->data),
+                        [threshold](const T& x){return std::abs(x)>threshold;})) {
+                    keys.push_back(k);
+                    source.emplace(k,t);
+                }
+            }
+        });
+        verdict.agree();
+        std::vector<Key> retained;
+        visit_keys(comm,rank,ranks,keys,[&](const Key& k,int) {
+            verdict.run([&]{retained.push_back(k);});
+        });
+        verdict.agree();
+        Store<T> result;
+        struct Transfer { const T* src; T* dst; int n,peer; };
+        std::vector<Transfer> moves;
+        std::vector<MPI_Request> requests;
+        verdict.run([&] {
+            result.owner=place(retained,ranks,weight);
+            for (const auto& [k,to]:result.owner) {
+                const int from=senders.at(k).front();
+                if (from!=rank && to!=rank) continue;
+                const auto shape=shape_fn(k);
+                const int n=count(shape);
+                auto* dst=to==rank ? result.local.try_emplace(k,shape).first->second.ptr() : nullptr;
+                const auto* src=from==rank ? source.at(k)->ptr() : nullptr;
+                if (from==to) std::copy_n(src,n,dst);
+                else moves.push_back({src,dst,n,to==rank ? from : to});
+            }
+            requests.resize(moves.size());
+        });
+        verdict.agree();
+        // All peers traverse the same ordered directory. Allocate and
+        // validate everything before posting the first transfer.
+        for (std::size_t i=0;i<moves.size();++i) {
+            const auto& m=moves[i];
+            if (m.dst) MPI_Irecv(m.dst,m.n,datatype<T>(),m.peer,0,comm,&requests[i]);
+            else MPI_Isend(m.src,m.n,datatype<T>(),m.peer,0,comm,&requests[i]);
+        }
+        for (std::size_t i=0;i<requests.size();) {
+            const int n=static_cast<int>(std::min<std::size_t>(requests.size()-i,INT_MAX));
+            MPI_Waitall(n,requests.data()+i,MPI_STATUSES_IGNORE);
+            i+=std::size_t(n);
+        }
+        return result;
+    }
     Directory first;
     auto post_coalesced=[&](std::map<int,std::vector<T>>& sends,std::map<int,std::vector<T>>& recvs,int tag) {
         std::vector<MPI_Request> reqs;
@@ -589,59 +735,91 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
         keys.reserve(senders.size());
         for (const auto& it : senders) keys.push_back(it.first);
         first = place(keys,ranks,weight);
-        std::map<int,std::size_t> recv_sizes;
+        // Lay out every send buffer first, then fill the tiles in parallel.
+        struct Pack { const std::vector<const Tile*>* parts; RI::Shape_Vector dims; int owner; std::size_t offset; };
+        std::vector<Pack> packs;
+        std::map<int,std::size_t> send_sizes,recv_sizes;
         for (const auto& [k,contributors] : senders) {
             int owner = first.at(k);
             if (rank!=owner && !aliases.count(k)) continue;
             auto dims = shape_fn(k);
-            int n = count(dims);
+            const auto n = static_cast<std::size_t>(count(dims));
             for (int r : contributors) {
                 if (rank==r) {
                     if (rank!=owner) {
-                        const auto& parts = aliases.at(k);
-                        auto& buf = send_bufs[owner];
-                        const auto off = buf.size();
-                        buf.resize(off+static_cast<std::size_t>(n));
-                        if (parts.size()==1) {
-                            std::copy_n(parts.front()->ptr(),n,buf.data()+off);
-                        } else {
-                            Tile partial(dims);
-                            for (auto part : parts) partial += *part;
-                            std::copy_n(partial.ptr(),n,buf.data()+off);
-                        }
+                        auto& size = send_sizes[owner];
+                        packs.push_back({&aliases.at(k),dims,owner,size});
+                        size += n;
                     }
                 } else if (rank==owner) {
-                    recv_sizes[r] += static_cast<std::size_t>(n);
+                    recv_sizes[r] += n;
                 }
             }
         }
+        for (const auto& [peer,tot] : send_sizes) send_bufs[peer].resize(tot);
         for (const auto& [peer,tot] : recv_sizes) recv_bufs[peer].resize(tot);
+        std::vector<T*> bases(packs.size());
+        for (std::size_t i=0; i<packs.size(); ++i) bases[i] = send_bufs.at(packs[i].owner).data()+packs[i].offset;
+        parallel_tiles(packs.size(),[&](std::size_t i) {
+            const auto& pack = packs[i];
+            const auto& parts = *pack.parts;
+            const int n = count(pack.dims);
+            if (parts.size()==1) {
+                std::copy_n(parts.front()->ptr(),n,bases[i]);
+            } else {
+                Tile partial(pack.dims);
+                for (auto part : parts) partial += *part;
+                std::copy_n(partial.ptr(),n,bases[i]);
+            }
+        });
     });
     post_coalesced(send_bufs,recv_bufs,0);
     std::map<Key,Tile> combined;
     verdict.run([&] {
+        // Find every owned tile's contributions in contributor order, sum the
+        // tiles in parallel and keep the map insertion serial and ordered.
+        struct Sum { const Key* key; RI::Shape_Vector dims; std::size_t first,last; };
+        struct Part { const std::vector<const Tile*>* local; const T* remote; };
+        std::vector<Sum> sums;
+        std::vector<Part> parts;
         std::map<int,std::size_t> recv_pos;
         for (const auto& [k,contributors] : senders) {
             int owner = first.at(k);
             if (rank!=owner) continue;
             auto dims = shape_fn(k);
-            int n = count(dims);
-            Tile sum(dims);
+            const auto n = static_cast<std::size_t>(count(dims));
+            const auto begin = parts.size();
             for (int r : contributors) {
                 if (r==rank) {
-                    for (auto part : aliases.at(k)) sum += *part;
+                    parts.push_back({&aliases.at(k),nullptr});
                 } else {
-                    const auto& buf = recv_bufs.at(r);
                     auto& off = recv_pos[r];
-                    T* dst = sum.ptr();
-                    const T* src = buf.data()+off;
-                    for (int i=0; i<n; ++i) dst[i] += src[i];
-                    off += static_cast<std::size_t>(n);
+                    parts.push_back({nullptr,recv_bufs.at(r).data()+off});
+                    off += n;
                 }
             }
-            if (sum.norm(std::numeric_limits<double>::max()) > threshold)
-                combined.emplace(k,std::move(sum));
+            sums.push_back({&k,std::move(dims),begin,parts.size()});
         }
+        std::vector<Tile> tiles(sums.size());
+        std::vector<char> kept(sums.size(),0);
+        parallel_tiles(sums.size(),[&](std::size_t i) {
+            const auto& job = sums[i];
+            Tile sum(job.dims);
+            const int n = count(job.dims);
+            for (auto p=job.first; p<job.last; ++p) {
+                if (parts[p].local) {
+                    for (auto part : *parts[p].local) sum += *part;
+                } else {
+                    T* dst = sum.ptr();
+                    const T* src = parts[p].remote;
+                    for (int e=0; e<n; ++e) dst[e] += src[e];
+                }
+            }
+            kept[i] = sum.norm(std::numeric_limits<double>::max()) > threshold || (keep && keep->count(*job.key));
+            tiles[i] = std::move(sum);
+        });
+        for (std::size_t i=0; i<sums.size(); ++i)
+            if (kept[i]) combined.emplace_hint(combined.end(),*sums[i].key,std::move(tiles[i]));
         keys.clear();
         keys.reserve(combined.size());
         for (const auto& it : combined) keys.push_back(it.first);
@@ -655,7 +833,14 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
     Store<T> result;
     std::map<int,std::vector<std::pair<Key,int>>> recv_items;
     verdict.run([&] {
-        result.owner = place(retained,ranks,weight);
+        // A distributed inner product needs only the intersection, at the
+        // owners of the other operand. Ordinary inputs are balanced by size.
+        if (destinations) {
+            for (const Key& k : retained) {
+                auto it = destinations->find(k);
+                if (it != destinations->end()) result.owner.insert(*it);
+            }
+        } else result.owner = place(retained,ranks,weight);
         send_bufs.clear(); recv_bufs.clear();
         for (const auto& [k,to] : result.owner) {
             int from = first.at(k);

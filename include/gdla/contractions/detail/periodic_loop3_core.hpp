@@ -1,6 +1,7 @@
 // Unified 5-topology periodic Loop3 core covering all 18 RI::Label::ab_ab patterns.
 #pragma once
 #include "periodic_products.hpp"
+#include "periodic_planning.hpp"
 #include <RI/ri/Label_Tools.h>
 #include <algorithm>
 #include <cstdint>
@@ -77,7 +78,7 @@ template<class T, class OpShape>
 std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes& lanes,
                               const std::array<const Store<T>*, 3>& ops,
                               const std::array<OpShape, 3>& op_shapes,
-                              int owner, std::size_t batches, std::size_t team) {
+                              int owner, std::size_t batches, std::size_t team, bool paired = false) {
     if (batches < 2 || terms.size() <= batches) return 1;
     const bool remote_w = std::any_of(lanes.heads().begin(), lanes.heads().end(),
         [&](std::size_t i) { return ops[1]->owner.at(terms[i].out) != owner; });
@@ -126,6 +127,7 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
                 if (ref.stamp == stamp) continue;
                 ref.stamp = stamp;
                 elements += ref.elements;
+                if (paired && i == 0) elements += ref.elements; // Only X has a second sign.
                 if (i == 1) ++outputs; // In Close22 the W key is the output key.
             }
             if (++pos == end && outputs >= team) ++eligible;
@@ -147,7 +149,7 @@ std::size_t close22_chunk_for(const std::vector<Term>& terms, const OutputLanes&
 template<class T>
 std::size_t close22_chunk(const std::vector<Term>& terms, const OutputLanes& lanes,
                           const std::array<const Store<T>*, 5>& data, const Basis& ao,
-                          const Basis& aux, int owner, std::size_t batches, std::size_t team) {
+                          const Basis& aux, int owner, std::size_t batches, std::size_t team, bool paired = false) {
     struct FieldShape {
         Field f;
         const Basis* ao;
@@ -160,7 +162,7 @@ std::size_t close22_chunk(const std::vector<Term>& terms, const OutputLanes& lan
         FieldShape{W, &ao, &aux},
         FieldShape{C, &ao, &aux},
     };
-    return close22_chunk_for(terms, lanes, ops, shapes, owner, batches, team);
+    return close22_chunk_for(terms, lanes, ops, shapes, owner, batches, team, paired);
 }
 
 // Stage-local payload, in elements. Active receives plus idle buffers never
@@ -317,7 +319,7 @@ void visit_loop3(Loop3Stage stage,
                  Emit emit) {
     if (stage == Loop3Stage::CloseCrossed) {
         for (const auto& [x, owner] : tmp_dir) {
-            const Key y = key(x[1], x[0], displacement({}, {}, cell(x), period));
+            const Key y = reversed_key(x, period);
             if (tmp2_dir.count(y)) emit(Term{x, {x, y, {}}});
         }
         return;
@@ -362,19 +364,21 @@ void visit_loop3(Loop3Stage stage,
     const Directory& c_dir = reverse ? a_dir : b_dir;
     for (const auto& [c, owner] : c_dir) by_atom[c[0]].push_back(c);
     for (const auto& [w, owner] : w_dir) {
-        for (const auto& c : by_atom[w[reverse ? 0 : 1]]) {
-            Key x, out;
-            if (stage == Loop3Stage::Close22) {
-                x = key(w[0], c[1], displacement(cell(w), cell(c), {}, period));
-                out = w;
-            } else if (reverse) {
-                x = key(w[1], w[0], displacement({}, {}, cell(w), period));
-                out = key(c[1], w[1], displacement(cell(w), {}, cell(c), period));
-            } else {
-                x = w;
-                out = key(w[0], c[1], displacement(cell(w), cell(c), {}, period));
+        // Close21 and Close12 read one intermediate per W, independent
+        // of the C neighbour. Screen it once before expanding that row.
+        if (stage == Loop3Stage::Close22) {
+            for (const auto& c : by_atom[w[1]]) {
+                const Key x = key(w[0], c[1], displacement(cell(w), cell(c), {}, period));
+                if (tmp_dir.count(x)) emit(Term{w, {x, w, c}});
             }
-            if (tmp_dir.count(x)) emit(Term{out, {x, w, c}});
+            continue;
+        }
+        const Key x = reverse ? reversed_key(w, period) : w;
+        if (!tmp_dir.count(x)) continue;
+        for (const auto& c : by_atom[w[reverse ? 0 : 1]]) {
+            const Key out = reverse ? key(c[1], w[1], displacement(cell(w), {}, cell(c), period))
+                                    : key(w[0], c[1], displacement(cell(w), cell(c), {}, period));
+            emit(Term{out, {x, w, c}});
         }
     }
 }

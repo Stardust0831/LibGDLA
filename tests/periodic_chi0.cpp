@@ -70,7 +70,7 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
             RI::Shape_Vector shape{p,q};
             if (f==0) shape={aux.at(a),p,q};
 
-            auto add=[&](int owner,Cell r,double fraction) {
+            auto add=[&,a=a,b=b](int owner,Cell r,double fraction) {
                 if (rank!=owner) return;
                 RI::Tensor<T> t(shape);
                 for (size_t i=0;i<shape.get_shape_all();++i) {
@@ -90,7 +90,7 @@ Input<T> fixture(int f,int rank,int ranks,Cell period,bool split) {
 // Each contribution t at (a,b,r) adds t/2 there and t^T/2 (or t^H/2) at
 // (b,a,-r), so the summed G obeys G_ab(R) = G_ba(-R)^T (or ^H).
 template<class T>
-Input<T> symmetric(const Input<T>& input,bool hermitian=false) {
+Input<T> symmetric(const Input<T>& input,bool hermitian=false,bool skew=false) {
     Input<T> result;
     auto add=[&](int a,int b,Cell r,const RI::Tensor<T>& t,bool transpose) {
         const auto m=t.shape[0],n=t.shape[1];
@@ -98,6 +98,7 @@ Input<T> symmetric(const Input<T>& input,bool hermitian=false) {
         for (size_t i=0;i<m;++i) for (size_t j=0;j<n;++j) {
             T v=T(.5)*t.ptr()[i*n+j];
             if constexpr (!std::is_floating_point_v<T>) if (transpose && hermitian) v=std::conj(v);
+            if (transpose && skew) v=-v;
             it->second.ptr()[transpose ? j*m+i : i*n+j]+=v;
         }
     };
@@ -187,6 +188,67 @@ double reference_error(int rank,Cell period,const Input<T>& chi0s,const Input<T>
     return error;
 }
 
+// Exercise a change of relation on the same solver. Compare every output
+// by global key because a mirrored result can live on a different rank.
+void checked_spinor(int rank,int ranks,bool gpu) {
+    using Z=std::complex<double>;
+    const Cell period{3,2,1};
+    PeriodicPolarizability<Z> solver(ao,aux);
+    configure(solver,gpu,Layout::automatic,Symmetry::off);
+    solver.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+    enum Case { Adjoint, Skew, Mixed, Broken, ComplexC, Missing };
+    for (Case test:{Adjoint,Skew,Mixed,Broken,ComplexC,Missing,Skew,ComplexC,Adjoint}) {
+        auto field=[&](int f,int r,int n) {
+            auto g=fixture<Z>(f,r,n,period,false);
+            if (f==0) return test==ComplexC ? g : real_part<Z>(std::move(g));
+            if (test==Missing && f==1) return g;
+            const bool skew=test==Skew || (test==Mixed && f==2);
+            auto a=symmetric<Z>(g,!skew,skew);
+            if (test==Broken && f==2 && r==0)
+                a.at(3).at({3,Cell{0,0,0}}).ptr()[0]+=Z(0,.25);
+            return a;
+        };
+        solver.set_Cs(field(0,rank,ranks),0);
+        solver.set_Gs_pos(field(1,rank,ranks),0);
+        solver.set_Gs_neg(field(2,rank,ranks),0);
+        solver.cal_chi0s_spinor();
+        const auto dispatch=solver.last_dispatch();
+        const bool enabled=test==Adjoint || test==Skew;
+        int bad=dispatch.transpose_symmetry!=enabled || dispatch.conjugate!=(test==Adjoint);
+        long count=long(dispatch.mirrored);
+        MPI_Allreduce(MPI_IN_PLACE,&count,1,MPI_LONG,MPI_SUM,MPI_COMM_WORLD);
+        if ((count>0)!=enabled) bad=1;
+        Input<Z> ref;
+        if (!rank) {
+            RI::RPA<int,int,3,Z> plain;
+            plain.set_parallel(MPI_COMM_SELF,positions,lattice,period);
+            plain.set_symmetry(false,{});
+            plain.set_Cs(field(0,0,1),0);
+            plain.set_Gs_pos(field(1,0,1),0);
+            plain.set_Gs_neg(field(2,0,1),0);
+            plain.cal_chi0s();
+            ref=std::move(plain.chi0s);
+        }
+        const double error=reference_error<Z>(rank,period,solver.chi0s,ref,bad);
+        if (error>1.e-10) bad=1;
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        if (!rank) std::cout<<"Checked spinor case="<<int(test)<<" mirrored="<<count
+                            <<" max_abs="<<error<<" bad="<<bad<<std::endl;
+        if (bad) throw std::runtime_error("Incorrect checked spinor mirror");
+        solver.cal_chi0s();
+        // The ordinary call uses the very same directories. Its dispatch
+        // flag alone cannot detect stale mirrors in the cached plan.
+        const auto plain=solver.last_dispatch();
+        const double ordinary=reference_error<Z>(rank,period,solver.chi0s,ref,bad);
+        if (plain.transpose_symmetry || plain.mirrored || (enabled && solver.last_plan().reused)
+            || !std::isfinite(ordinary) || ordinary>1.e-10) bad=1;
+        MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        if (!rank) std::cout<<"Ordinary after spinor case="<<int(test)<<" max_abs="<<ordinary
+                            <<" bad="<<bad<<std::endl;
+        if (bad) throw std::runtime_error("Checked spinor mirror leaked to ordinary call");
+    }
+}
+
 // shared: 1 requires the X exchange on every rank, 0 forbids it, -1 accepts either.
 template<class T>
 void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symmetry,int shared=-1) {
@@ -246,6 +308,45 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
                   route.translation_grid!=expect_grid || shared_min!=shared_max ||
                   (shared>=0 && shared_min!=shared);
 
+    const auto path=solver.chi0_dispatch();
+    const std::string_view transport(path.transport);
+    if (gpu && route.shared_x) {
+        if (std::string_view(path.layout)!="shared-x" ||
+            (transport!="ccl" && transport!="gpu-aware-mpi")) route_bad=1;
+    } else {
+        const char* expected=expect_grid ? "translation-grid" :
+                             layout==Layout::local_y ? "local-y" : "atom-pair";
+        if (std::string_view(path.layout)!=expected ||
+            transport!=(ranks>1 ? "host-mpi" : "none")) route_bad=1;
+    }
+
+    // Select a single orientation before the transpose/Hermitian reduction.
+    // No mirror outside the requested set may be returned.
+    if (period[0]>1 && period[1]>1) {
+        const Cell image{-1,0,0};
+        solver.set_symmetry(true,{{{3,8},{{period[0]-1,0,0}}}});
+        solver.cal_chi0s({"c","w","g"});
+        int n=0;
+        std::vector<T> values(aux.at(3)*aux.at(8));
+        for (const auto& [a,row]:solver.chi0s) for (const auto& [br,t]:row) {
+            ++n;
+            if (a!=3 || br.first!=8 || br.second!=image ||
+                t.shape.size()!=2 || t.shape[0]!=aux.at(3) || t.shape[1]!=aux.at(8)) bad=1;
+            else std::copy_n(t.ptr(),values.size(),values.data());
+        }
+        MPI_Allreduce(MPI_IN_PLACE,&n,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE,values.data(),int(values.size()),periodic_detail::datatype<T>(),
+                      MPI_SUM,MPI_COMM_WORLD);
+        if (n!=1 || solver.last_dispatch().mirrored) bad=1;
+        if (!rank) for (std::size_t i=0;i<values.size();++i)
+            if (!(std::abs(values[i]-ref.at(3).at({8,image}).ptr()[i])<=1e-10)) bad=1;
+        solver.set_symmetry(true,{});
+        solver.cal_chi0s({"c","w","g"});
+        if (!solver.chi0s.empty() || std::string_view(solver.chi0_dispatch().layout)!="none" ||
+            std::string_view(solver.chi0_dispatch().transport)!="none") bad=1;
+        solver.set_symmetry(false,{});
+        solver.cal_chi0s({"c","w","g"});
+    }
     // Scaling C and its threshold keeps the same tiles and changes both C factors.
     // A sign-only change would miss a failure to invalidate both device caches.
     auto changed=field(0);
@@ -254,6 +355,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     solver.set_Cs(changed,.30,"c");
     auto first=std::move(solver.chi0s);
     solver.cal_chi0s({"c","w","g"});
+    if (!solver.last_plan().reused || !solver.last_plan().outputs || solver.last_plan().seconds<0) bad=1;
     ledger=ledger || ledger_bad<T>(solver.chi0s,gpu,expect_mirror);
     for (const auto& [a,row]:first) for (const auto& [br,t]:row) {
         const auto& again=solver.chi0s.at(a).at(br);
@@ -262,7 +364,9 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
     }
     solver.set_Gs_neg({},0,"g");
     solver.cal_chi0s({"c","w","g"});
-    if (!solver.chi0s.empty()) bad=1;
+    if (solver.last_plan().reused || solver.last_plan().outputs) bad=1;
+    if (!solver.chi0s.empty() || std::string_view(solver.chi0_dispatch().layout)!="none" ||
+            std::string_view(solver.chi0_dispatch().transport)!="none") bad=1;
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&route_bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&ledger,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
@@ -271,7 +375,8 @@ void verify(int rank,int ranks,Cell period,bool gpu,Layout layout,Symmetry symme
                         <<" symmetry="<<name(symmetry)<<" route_grid="<<route.translation_grid
                         <<" route_shared_x="<<shared_min<<" route_transpose="<<route.transpose_symmetry
                         <<" route_conjugate="<<route.conjugate<<" mirrored="<<mirrored<<" max_abs="<<error<<" bad="<<bad
-                        <<" route_bad="<<route_bad<<" ledger_bad="<<ledger<<std::endl;
+                        <<" route_bad="<<route_bad<<" ledger_bad="<<ledger
+                        <<" actual_layout="<<path.layout<<" transport="<<path.transport<<std::endl;
     if (bad || route_bad || ledger || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
 }
 
@@ -403,6 +508,7 @@ void verify_held_c(int rank,int ranks,bool gpu) {
         for (const int skip:{0,1,-1}) {
             set_g(reused,skip);
             reused.cal_chi0s({"c","w","g"});
+            if (reused.last_plan().reused) reuse_bad=1;
             const long long mine=ledger.current(ChiBuffer::CLeft);
             PeriodicPolarizability<T> fresh(ao,aux);
             start(fresh);
@@ -733,7 +839,9 @@ void verify_device_cap(int rank,bool gpu,bool unequal) {
                 if (blocks.empty()) bad=1;
                 const auto& d=solver.last_dispatch();
                 return std::make_tuple(std::move(blocks),d.translation_grid,d.shared_x,
-                                       d.transpose_symmetry,d.conjugate,d.mirrored);
+                                       d.transpose_symmetry,d.conjugate,d.restored_x,d.mirrored,
+                                       std::string_view(solver.chi0_dispatch().layout),
+                                       std::string_view(solver.chi0_dispatch().transport));
             };
             const auto previous=snapshot();
             set_g(true);
@@ -784,6 +892,130 @@ void check_output_keys(int rank) {
     if (!chi_output_keys(cs,disjoint,disjoint,period).empty()) bad=1;
     if (!rank) std::cout<<"Symbolic chi0 support bad="<<bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
+// A simultaneous permutation of all three indices leaves C unchanged.
+// G(-R) swaps both AO indices. Compare the two closures to direct X.
+template<class T>
+void check_x_stars(int rank,int ranks,bool gpu,int atoms) {
+    using Solver=PeriodicPolarizability<T>;
+    // The two translations must share a round for restoration. The split
+    // case is covered separately in check_rounds.
+    EnvValue room("LIBGDLA_PERIODIC_CHI0_X_ROUND_MIB","1");
+    constexpr bool spin=!std::is_same_v<T,double>;
+    Basis basis;
+    std::map<int,Point> sites;
+    for (int a=0;a<atoms;++a) {
+        basis[a]=2;
+        sites[a]={double(a)/atoms,0,0};
+    }
+    Solver solver(basis,basis);
+    solver.use_gpu(gpu);
+    solver.use_transpose_symmetry(false);
+    solver.set_parallel(MPI_COMM_WORLD,sites,lattice,{3,1,1});
+    Input<T> c,plus,minus;
+    if (!rank) for (int a=0;a<atoms;++a) {
+        auto& t=c[a][{a,{0,0,0}}]=RI::Tensor<T>({2,2,2});
+        std::fill_n(t.ptr(),8,0.);
+        t.ptr()[0]=t.ptr()[7]=1;
+        for (int r:{-1,1}) {
+            auto& p=plus[a][{a,{r,0,0}}]=RI::Tensor<T>({2,2});
+            auto& m=minus[a][{a,{r,0,0}}]=RI::Tensor<T>({2,2});
+            for (int i=0;i<4;++i) {
+                const int j=r<0 ? 3-i : i;
+                p.ptr()[i]=1+j;
+                m.ptr()[i]=7-j;
+                if constexpr (spin) {
+                    p.ptr()[i]+=T(0,2-j);
+                    m.ptr()[i]+=T(0,3+j);
+                    if (r<0) {
+                        p.ptr()[i]=T(0,1)*std::conj(p.ptr()[i]);
+                        m.ptr()[i]=T(0,1)*std::conj(m.ptr()[i]);
+                    }
+                }
+            }
+        }
+    }
+    solver.set_Cs(c,0);
+    solver.set_Gs_pos(plus,0);
+    solver.set_Gs_neg(minus,0);
+    solver.cal_chi0s();
+    auto ref=std::move(solver.chi0s);
+    typename Solver::XStars stars;
+    int swap=stars.add_axis(2,[](int i,int j){ return double(i!=j); });
+    auto phased=[&](double im) {
+        auto plan=stars;
+        const int partner=plan.add_axis(2,[&](int i,int j) {
+            return std::complex<double>(0,i!=j ? im : 0.);
+        });
+        for (int a=0;a<atoms;++a)
+            plan.add_image({a,a,-1,0,0},{a,a,1,0,0},swap,partner,swap,true);
+        return plan;
+    };
+    if (!spin || ranks>1) {
+        bool rejected=false;
+        try { solver.set_x_stars(phased(rank ? -1 : 1)); }
+        catch (const std::exception&) { rejected=true; }
+        if (!rejected) MPI_Abort(MPI_COMM_WORLD,4);
+    }
+    if constexpr (spin) stars=phased(1);
+    else for (int a=0;a<atoms;++a)
+        stars.add_image({a,a,-1,0,0},{a,a,1,0,0},swap,swap,swap);
+    if (ranks>1) {
+        bool rejected=false;
+        try { solver.set_x_stars(rank?typename Solver::XStars{}:stars); }
+        catch (const std::exception&) { rejected=true; }
+        if (!rejected) MPI_Abort(MPI_COMM_WORLD,4);
+    }
+    solver.set_x_stars(std::move(stars));
+    solver.cal_chi0s();
+    int restored=int(solver.last_dispatch().restored_x);
+    if (atoms>1) {
+        // Each rank holds a strict subset of C, but sees the complete
+        // exchange and must restore every image of both signs.
+        const auto held=periodic_detail::ChiMemoryLedger::instance().peak(periodic_detail::ChiBuffer::CLeft);
+        if (!solver.last_dispatch().shared_x || held<=0 || held>=atoms*8LL*sizeof(T))
+            MPI_Abort(MPI_COMM_WORLD,5);
+    }
+    MPI_Allreduce(MPI_IN_PLACE,&restored,1,MPI_INT,atoms>1?MPI_MIN:MPI_MAX,MPI_COMM_WORLD);
+    if (restored!=2*atoms || solver.chi0s.size()!=ref.size()) MPI_Abort(MPI_COMM_WORLD,5);
+    for (const auto& [a,row]:ref) for (const auto& [br,t]:row)
+        for (int i=0;i<4;++i)
+            if (solver.chi0s.at(a).at(br).ptr()[i]!=t.ptr()[i]) MPI_Abort(MPI_COMM_WORLD,6);
+}
+
+void check_producers() {
+    using namespace periodic_detail;
+    ChiSite<double> heavy,light;
+    heavy.aux=heavy.ao=light.aux=light.ao=1;
+    heavy.width=9;
+    light.width=1;
+    std::vector<ChiHalfPanel<double>> panels{{&heavy,1,{}},{&light,1,{}},{&heavy,1,{}},{&light,1,{}}};
+    // Cyclic assignment aliases the two expensive panels. Both assignments
+    // send the same number of words and use the same X buffer.
+    if (chi_producers(panels,0,4,2,0)!=std::vector<int>{0,1,1,0})
+        throw std::runtime_error("Periodic X producer imbalance");
+    panels[1].width=panels[2].width=2;
+    // Put the two wide panels on different cyclic ranks but the same
+    // greedy rank. Even a compute win cannot grow the peak segment.
+    if (!chi_producers(panels,0,4,2,1).empty())
+        throw std::runtime_error("Periodic X producer communication growth");
+    if (!chi_producers(panels,0,2,4,0).empty())
+        throw std::runtime_error("Unexpected reassignment of short X batch");
+#if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
+    // Nonadjacent producers and two atoms. The larger atom fits exactly.
+    const std::map<int,std::vector<int>> owners{{3,{0,2}},{8,{1,3}}};
+    std::vector<ChiHalfPanel<double>> dense;
+    for (int atom:{3,8}) for (int i=0;i<4;++i)
+        dense.push_back({&heavy,atom==3 ? 2 : 1,{{key(atom,0,{i,0,0}),0,1}}});
+    if (!chi_whole_atom_batches(dense,owners,4,8) ||
+        chi_whole_atom_batches(dense,owners,4,7) ||
+        chi_whole_atom_batches(dense,{{3,{0}},{8,{1,3}}},4,8))
+        throw std::runtime_error("Invalid whole-atom X selection");
+    dense.pop_back();
+    if (chi_whole_atom_batches(dense,owners,4,8))
+        throw std::runtime_error("Short X producer group");
+#endif
 }
 
 // chi_x_panels cuts X into rounds of at most the budget and splits a
@@ -845,6 +1077,53 @@ void check_rounds(int rank) {
             same=plain[i].columns[c].key==whole[i].columns[c].key && plain[i].columns[c].width==whole[i].columns[c].width;
     }
     if (!same) bad=1;
+    // The direct dependency wraps from 1+2 to -2. A remote owner needs
+    // a crossed column but its G is screened, so it adds no shifted X.
+    const Key near=key(0,1,{1,0,0}),far=key(0,4,{0,0,0}),shift=key(0,2,{-2,0,0});
+    const std::vector<std::set<Key>> outputs{{near},{far}};
+    const std::map<int,std::vector<Key>> cs{{1,{key(1,2,{2,0,0})}},{4,{key(4,3,{1,0,0})}}};
+    const Directory outer{{near,1}};
+    const Cell period{5,1,1};
+    const auto local=chi_required_x(outputs,0,false,cs,outer,period);
+    const auto shared=chi_required_x(outputs,1,true,cs,outer,period);
+    if (local!=std::set<Key>{near,shift} || shared!=std::set<Key>{near,shift,far} ||
+        shared!=chi_required_x(outputs,0,true,cs,outer,period)) bad=1;
+    std::vector<std::size_t> ends;
+    // The same source is either available in this window or must be
+    // recomputed. An unrelated screened source must never be synthesized.
+    ChiXStars stars;
+    const auto unit=[](int i,int j){return double(i==j);};
+    const int u=stars.add_axis(3,unit),j=stars.add_axis(4,unit),p=stars.add_axis(2,unit);
+    stars.add_image(near,key(0,1,{0,0,0}),u,j,p);
+    stars.add_image(shift,key(0,2,{-1,0,0}),u,j,p);
+    stars.validate(MPI_COMM_SELF,period,basis,{{0,3}});
+    std::vector<Key> images;
+    const auto reduced=chi_x_sources(whole,0,whole.size(),basis,stars,images);
+    if (images!=std::vector<Key>{near} || reduced.size()!=whole.size() ||
+        reduced.front().width!=whole.front().width-4) bad=1;
+    const auto split=chi_x_panels(sites,gs,active,basis,period,96,ends);
+    std::size_t first=0;
+    for (auto end:ends) {
+        images.clear();
+        const auto direct=chi_x_sources(split,first,end,basis,stars,images);
+        if (!images.empty() || direct.size()!=end-first) bad=1;
+        first=end;
+    }
+    // A chain would race the restoration of its own source.
+    stars.add_image(key(0,1,{0,0,0}),key(0,1,{-2,0,0}),u,j,p);
+    try {
+        stars.validate(MPI_COMM_SELF,period,basis,{{0,3}});
+        bad=1;
+    } catch (const std::invalid_argument&) {}
+    const auto streamed=chi_x_panels(sites,gs,active,basis,period,24,ends,&shared);
+    const auto resident=chi_half_panels(sites,gs,active,basis,period,false,&shared,true);
+    for (const auto* panels:{&streamed,&resident}) {
+        std::set<Key> produced;
+        for (const auto& panel:*panels)
+            for (const auto& c:panel.columns)
+                if (!produced.insert(c.key).second) bad=1;
+        if (produced!=shared || panels->size()!=3) bad=1;
+    }
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"X round planner bad="<<bad<<std::endl;
     if (bad) MPI_Abort(MPI_COMM_WORLD,3);
@@ -1103,6 +1382,13 @@ int main(int argc,char** argv) {
     // A GPU build shares X only with a device transport; without one
     // set_parallel rejects an explicit shared-X request.
     const bool x_transport=!gpu || default_shared_x;
+    checked_spinor(rank,ranks,gpu);
+    // Rectangular auxiliary blocks, odd packed lengths and more than
+    // one direct slice. Keep both signs without any mirror shortcut.
+    const int old_aux=aux.at(8);
+    aux.at(8)=3;
+    verify<std::complex<double>>(rank,ranks,Cell{59,2,1},gpu,Layout::automatic,Symmetry::auto_hermitian);
+    aux.at(8)=old_aux;
     for (Symmetry symmetry:{Symmetry::off,Symmetry::automatic,Symmetry::transpose}) {
         for (Cell period:{Cell{3,2,1},Cell{1,1,1}}) {
             verify<double>(rank,ranks,period,gpu,Layout::automatic,symmetry);
@@ -1139,8 +1425,15 @@ int main(int argc,char** argv) {
     rejects(rank,gpu,layout_env);
     rejects_budgets(rank,ranks,gpu);
     check_output_keys(rank);
+    check_producers();
     check_rounds(rank);
     check_owners(rank);
+    check_x_stars<double>(rank,ranks,gpu,1);
+    check_x_stars<std::complex<double>>(rank,ranks,gpu,1);
+    if (ranks>1 && x_transport) {
+        check_x_stars<double>(rank,ranks,gpu,ranks);
+        check_x_stars<std::complex<double>>(rank,ranks,gpu,ranks);
+    }
     if (!x_transport) rejects_gpu_shared_x(rank);
     // CPU shared X. At 59x2 each atom's X spans two 256-column panels, so up
     // to four ranks each produce a panel; local-y builds only the owned Y.

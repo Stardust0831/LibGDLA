@@ -45,7 +45,8 @@ template<class T> struct ProductScratch {
 
 template<class T>
 void product(ProductScratch<T>& scratch,Stage stage,const Key& w_key,const RI::Tensor<T>& a,const RI::Tensor<T>& b,
-             const RI::Tensor<T>* third,RI::Tensor<T>& out) {
+             const RI::Tensor<T>* third,RI::Tensor<T>& out,
+             const RI::Tensor<T>* other_g=nullptr,RI::Tensor<T>* other_h=nullptr) {
     if (stage==Stage::LeftCG || stage==Stage::RightCG) {
         gemm(false,stage==Stage::RightCG,a.shape[0]*a.shape[1],out.shape[2],a.shape[2],
              a.ptr(),b.ptr(),out.ptr(),true);
@@ -62,7 +63,11 @@ void product(ProductScratch<T>& scratch,Stage stage,const Key& w_key,const RI::T
         const size_t u=a.shape[0],p=a.shape[1],i=a.shape[2],v=b.shape[1],s=c.shape[1];
         scratch.temporary.resize(p*i*v);
         gemm(true,false,p*i,v,u,a.ptr(),b.ptr(),scratch.temporary.data());
+        // C^T W is sign independent. Consume it for both G fields before
+        // this worker reuses scratch. Both transposes are ordinary for complex T.
         gemm(true,false,i*v,s,p,scratch.temporary.data(),c.ptr(),out.ptr(),true);
+        if (other_g)
+            gemm(true,false,i*v,s,p,scratch.temporary.data(),other_g->ptr(),other_h->ptr(),true);
         return;
     }
     const bool reverse=stage==Stage::Close12;

@@ -31,6 +31,19 @@ if(BUILD_TESTING)
                     ${MPIEXEC_POSTFLAGS} --gpu --mpi-dense-pair)
         set_tests_properties(mpi_dense_pair_gpu_4 PROPERTIES PROCESSORS 4 TIMEOUT 300
             ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_MPI_DENSE_PAIR=1")
+        foreach(mode IN ITEMS auto disabled)
+            set(pair_setting)
+            if(mode STREQUAL "disabled")
+                set(pair_setting GDLA_MPI_DENSE_PAIR=0)
+            endif()
+            add_test(NAME mpi_dense_${mode}_gpu_4
+                COMMAND ${CMAKE_COMMAND} -E env --unset=GDLA_MPI_DENSE_PAIR ${pair_setting}
+                        "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 4
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_public_dense_fixed_test>
+                        ${MPIEXEC_POSTFLAGS} --gpu --mpi-dense-${mode})
+            set_tests_properties(mpi_dense_${mode}_gpu_4 PROPERTIES PROCESSORS 4 TIMEOUT 300
+                ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        endforeach()
     elseif(gdla_test_gamma_gpu)
         add_test(NAME gamma_device_transport_required_gpu_2
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
@@ -80,6 +93,12 @@ if(BUILD_TESTING)
         set_tests_properties(periodic_gw_cpu_${np} PROPERTIES
             PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
+    add_test(NAME periodic_gw_cpu_pair_off_2
+        COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
+                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(periodic_gw_cpu_pair_off_2 PROPERTIES
+        PROCESSORS 2 TIMEOUT 300
+        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_PAIR=0")
     # The schedule test also runs with the whole OpenMP team, which takes the
     # threaded and unthreaded tile paths. Three threads per rank: reserve three
     # cores per rank and keep BLAS single-threaded. Open MPI and OpenMP leave
@@ -110,6 +129,38 @@ if(BUILD_TESTING)
         set_tests_properties(periodic_chi0_cpu_${np} PROPERTIES
             PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
+    add_executable(gdla_periodic_exx_test tests/periodic_exx.cpp)
+    target_include_directories(gdla_periodic_exx_test PRIVATE "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
+    target_link_libraries(gdla_periodic_exx_test PRIVATE gdla OpenMP::OpenMP_CXX)
+    foreach(np IN ITEMS 1 4)
+        add_test(NAME periodic_exx_cpu_${np}
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_exx_test> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(periodic_exx_cpu_${np} PROPERTIES
+            PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+    endforeach()
+    add_executable(gdla_periodic_hartree_test tests/periodic_hartree.cpp)
+    target_include_directories(gdla_periodic_hartree_test PRIVATE "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
+    target_link_libraries(gdla_periodic_hartree_test PRIVATE gdla OpenMP::OpenMP_CXX)
+    foreach(np IN ITEMS 1 4)
+        add_test(NAME periodic_hartree_cpu_${np}
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_hartree_test> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(periodic_hartree_cpu_${np} PROPERTIES
+            PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+    endforeach()
+    if(EXISTS "${LIBRI_INCLUDE_DIR}/RI/physics/LR.h")
+        add_executable(gdla_periodic_lr_test tests/periodic_lr.cpp)
+        target_include_directories(gdla_periodic_lr_test PRIVATE "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
+        target_link_libraries(gdla_periodic_lr_test PRIVATE gdla OpenMP::OpenMP_CXX)
+        foreach(np IN ITEMS 1 4)
+            add_test(NAME periodic_lr_cpu_${np}
+                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_lr_test> ${MPIEXEC_POSTFLAGS})
+            set_tests_properties(periodic_lr_cpu_${np} PROPERTIES
+                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        endforeach()
+    endif()
     add_executable(gdla_periodic_loop3_test tests/periodic_loop3.cpp)
     target_include_directories(gdla_periodic_loop3_test PRIVATE "${LIBCOMM_INCLUDE_DIR}" "${CEREAL_INCLUDE_DIR}")
     target_link_libraries(gdla_periodic_loop3_test PRIVATE gdla OpenMP::OpenMP_CXX)
@@ -147,6 +198,14 @@ if(BUILD_TESTING)
         set_tests_properties(periodic_failure_${mode}_2 PROPERTIES
             PROCESSORS 2 TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
+    if(GDLA_TEST_GPU AND GDLA_HAS_CHI0_KERNELS)
+        add_test(NAME periodic_failure_compact_gpu_2
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 2
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_failure_test> ${MPIEXEC_POSTFLAGS} --gpu)
+        set_tests_properties(periodic_failure_compact_gpu_2 PROPERTIES
+            PROCESSORS 2 TIMEOUT 300
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
+    endif()
     if(GDLA_TEST_GPU)
         foreach(np IN ITEMS 1 4)
             add_test(NAME periodic_chi0_gpu_${np}
@@ -159,6 +218,23 @@ if(BUILD_TESTING)
                         ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --gpu)
             set_tests_properties(periodic_gw_gpu_${np} PROPERTIES
                 PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            add_test(NAME periodic_exx_gpu_${np}
+                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_exx_test> ${MPIEXEC_POSTFLAGS} --gpu)
+            set_tests_properties(periodic_exx_gpu_${np} PROPERTIES
+                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            add_test(NAME periodic_hartree_gpu_${np}
+                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_hartree_test> ${MPIEXEC_POSTFLAGS} --gpu)
+            set_tests_properties(periodic_hartree_gpu_${np} PROPERTIES
+                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            if(TARGET gdla_periodic_lr_test)
+                add_test(NAME periodic_lr_gpu_${np}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                            ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_lr_test> ${MPIEXEC_POSTFLAGS} --gpu)
+                set_tests_properties(periodic_lr_gpu_${np} PROPERTIES
+                    PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            endif()
             add_test(NAME periodic_loop3_gpu_${np}
                 COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
                         ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_loop3_test> ${MPIEXEC_POSTFLAGS} --gpu)
@@ -169,6 +245,28 @@ if(BUILD_TESTING)
                         ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_matrix_bridge_test> ${MPIEXEC_POSTFLAGS} --gpu)
             set_tests_properties(periodic_matrix_bridge_gpu_${np} PROPERTIES
                 PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+            if(GDLA_HAS_CHI0_KERNELS)
+                add_test(NAME periodic_gw_compact_gpu_${np}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                            ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --gpu)
+                set_tests_properties(periodic_gw_compact_gpu_${np} PROPERTIES
+                    PROCESSORS ${np} TIMEOUT 300
+                    ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
+                if(np GREATER 1)
+                    add_test(NAME periodic_gw_row_gpu_${np}
+                        COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_gw_test> ${MPIEXEC_POSTFLAGS} --gpu)
+                    set_tests_properties(periodic_gw_row_gpu_${np} PROPERTIES
+                        PROCESSORS ${np} TIMEOUT 300
+                        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1;LIBGDLA_PERIODIC_GW_LAYOUT=row")
+                endif()
+                add_test(NAME periodic_matrix_bridge_compact_gpu_${np}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                            ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_matrix_bridge_test> ${MPIEXEC_POSTFLAGS} --gpu)
+                set_tests_properties(periodic_matrix_bridge_compact_gpu_${np} PROPERTIES
+                    PROCESSORS ${np} TIMEOUT 300
+                    ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
+            endif()
             if((gdla_test_gamma_gpu AND np EQUAL 1) OR gdla_test_gamma_multi_gpu)
                 add_test(NAME contractions_gpu_${np}
                     COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
@@ -178,4 +276,24 @@ if(BUILD_TESTING)
             endif()
         endforeach()
     endif()
+
+    add_executable(gdla_superatom_test tests/superatom_clusters.cpp)
+    target_link_libraries(gdla_superatom_test PRIVATE gdla)
+    foreach(np IN ITEMS 1 2 4)
+        add_test(NAME superatom_clusters_cpu_${np}
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_superatom_test> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(superatom_clusters_cpu_${np} PROPERTIES
+            PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        if((gdla_test_gamma_gpu AND np EQUAL 1) OR gdla_test_gamma_multi_gpu)
+            add_test(NAME superatom_clusters_gpu_${np}
+                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_superatom_test> ${MPIEXEC_POSTFLAGS} --gpu)
+            set_tests_properties(superatom_clusters_gpu_${np} PROPERTIES
+                PROCESSORS ${np} TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+        endif()
+    endforeach()
+
+    add_executable(gdla_superatom_bench tests/superatom_bench.cpp)
+    target_link_libraries(gdla_superatom_bench PRIVATE gdla)
 endif()

@@ -1,12 +1,14 @@
 // Image-resolved independent-particle response for periodic unit cells.
 #pragma once
 #include "periodic_gw.hpp"
+#include "detail/chi0_dispatch.hpp"
 #include "detail/periodic_chi_resident.hpp"
 #include "detail/periodic_chi_memory.hpp"
 #include <gdla/gdla_config.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstdlib>
 #include <limits>
 #include <string_view>
@@ -18,7 +20,8 @@ namespace periodic_detail {
 // crossed term at B=K or a direct term at any B with C_B,K, even when K
 // has no C of its own. Both terms require an opposite-sign G row at A.
 inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_atom,
-                                     const Directory& pos,const Directory& neg,const Cell& period) {
+                                     const Directory& pos,const Directory& neg,const Cell& period,
+                                     const OutputSectors& sectors={}) {
     std::set<int> partners;
     for (const auto& [a,cs]:c_by_atom) {
         partners.insert(a);
@@ -26,10 +29,8 @@ inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_
     }
     std::set<Key> outputs;
     auto close=[&](const Directory& inner,const Directory& outer) {
-        std::map<int,std::vector<const Key*>> from;
-        for (const auto& [g,owner]:inner)
-            if (partners.count(g[1])) from[g[0]].push_back(&g);
-        if (from.empty()) return;
+        const CGSupport support(inner,period,false,&partners);
+        if (support.empty()) return;
         for (const auto& entry:c_by_atom) {
             const int a=entry.first;
             constexpr int lo=std::numeric_limits<int>::min();
@@ -37,13 +38,12 @@ inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_
             if (row==outer.end() || row->first[0]!=a) continue;
             // Keep only one row of X_A,K(T+V) = C_A,I(T) G_I,K(V).
             std::set<Key> xs;
-            for (const auto& ck:entry.second)
-                if (const auto it=from.find(ck[1]); it!=from.end())
-                    for (const Key* g:it->second)
-                        xs.insert(key(a,(*g)[1],displacement(cell(ck),cell(*g),{},period)));
+            support.visit(entry.second,[](const Key& k)->const Key& { return k; },
+                          [&](const Key& k) { xs.insert(k); });
             if (xs.empty()) continue;
             // Crossed: X_A,B(R) with C_B,I(T) and G_A,I(T+R).
             for (const auto& k:xs) {
+                if (!sectors.accepts(k)) continue;
                 const auto c=c_by_atom.find(k[1]);
                 if (c!=c_by_atom.end() && std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
                         return outer.count(key(a,ck[1],displacement(cell(ck),cell(k),{},period)))>0;
@@ -53,6 +53,7 @@ inline std::set<Key> chi_output_keys(const std::map<int,std::vector<Key>>& c_by_
             // Direct: G_A,B(R) with C_B,J(T) and X_A,J(R+T).
             for (;row!=outer.end() && row->first[0]==a;++row) {
                 const auto& k=row->first;
+                if (!sectors.accepts(k)) continue;
                 const auto c=c_by_atom.find(k[1]);
                 if (c!=c_by_atom.end() && !outputs.count(k) &&
                     std::any_of(c->second.begin(),c->second.end(),[&](const Key& ck) {
@@ -79,6 +80,7 @@ template<class T=double> class PeriodicPolarizability {
 public:
     using Basis=periodic_detail::Basis;
     using Cell=periodic_detail::Cell;
+    using XStars=periodic_detail::ChiXStars;
     using Native=periodic_detail::Native<T>;
     using Position=std::array<double,3>;
     // The route the last cal_chi0s took on this rank.
@@ -87,8 +89,10 @@ public:
         bool shared_x=false;            // X exchanged between ranks.
         bool transpose_symmetry=false;  // Mirror pairs share one contraction.
         bool conjugate=false;           // Mirrors are conjugate transposes.
+        std::size_t restored_x=0;       // X tiles restored on this rank, both signs.
         std::size_t mirrored=0;         // Local blocks returned as a mirror.
     };
+    static constexpr bool supports_output_sectors=true;
     Native chi0s;
     PeriodicPolarizability(Basis ao,Basis aux):ao_(std::move(ao)),aux_(std::move(aux)) {}
     void use_gpu(bool enabled=true) {
@@ -135,6 +139,8 @@ public:
         if (comm_) throw std::logic_error("Select periodic chi0 Hermitian symmetry before set_parallel");
         symmetry_=enabled ? Mirror::hermitian : Mirror::off;
     }
+    Chi0Dispatch chi0_dispatch() const noexcept { return path_; }
+    const periodic_detail::PeriodicPlanStats& last_plan() const { return plan_stats_; }
     const Dispatch& last_dispatch() const { return dispatch_; }
     void set_parallel(MPI_Comm comm,const std::map<int,Position>& atoms,const std::array<Position,3>&,Cell period) {
         using namespace periodic_detail;
@@ -231,15 +237,26 @@ public:
         verdict.agree();
         blas_=std::move(blas); comm_=std::move(next); period_=period;
         translation_grid_=translation_grid; shared_x_=shared_x; local_y_=local_y;
-        mirror_=mirror; dispatch_={};
+        mirror_=mirror; dispatch_={}; path_={};
+        plan_.reset(); plan_stats_={};
         x_round_words_=x_round_words; device_x_words_=device_x_words; device_out_words_=device_out_words;
         memory_report_=memory_report;
         MPI_Comm_rank(comm,&rank_); MPI_Comm_size(comm,&ranks_);
         cs_.clear(); positive_.clear(); negative_.clear(); chi0s.clear();
+        sectors_={};
+        stars_={};
         clear_site_cache();
     }
-    void set_symmetry(bool active,const std::map<std::pair<int,int>,std::set<Cell>>&) {
-        if (active) throw std::invalid_argument("Periodic chi0 requires unrestricted output sectors");
+    void set_symmetry(bool active,const periodic_detail::OutputSectors::Map& sectors) {
+        sectors_.set(comm_ ? comm_->value : MPI_COMM_NULL,period_,ao_,active,sectors);
+        plan_.reset(); plan_stats_={};
+    }
+    // Collective. Caller guarantees that screened C and G transform
+    // covariantly on the supplied real-space stars, for both signs.
+    void set_x_stars(XStars stars) {
+        if (!comm_) throw std::logic_error("Set up periodic parallelism before X stars");
+        stars.validate(comm_->value,period_,ao_,aux_,std::is_same_v<T,std::complex<double>>);
+        stars_=std::move(stars);
     }
     void set_Cs(const Native& input,double threshold,const std::string& name="") {
         auto store=inputs(periodic_detail::C,input,threshold);
@@ -248,7 +265,7 @@ public:
         if constexpr (!std::is_floating_point_v<T>) {
             for (const auto& [k,t]:store.local)
                 real=real && std::all_of(t.ptr(),t.ptr()+periodic_detail::count(t.shape),
-                                         [](const T& x){return x.imag()==0;});
+                                         [](const T& x){return x.imag()==0 && std::isfinite(x.real());});
             MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
         }
         // Allocate the map node before any rank changes its inputs. Moving the
@@ -273,25 +290,101 @@ public:
     void free_Gs_neg(const std::string& name="") { negative_.erase(name); }
 
     void cal_chi0s(const std::array<std::string,3>& names={"","",""}) {
+        calculate(names,false);
+    }
+
+    // Collective. Test both screened spinor fields afresh. The ordinary
+    // cal_chi0s and its explicit mirror policies remain independent.
+    void cal_chi0s_spinor(const std::array<std::string,3>& names={"","",""}) {
+        calculate(names,true);
+    }
+private:
+    // Match each distributed tile to its reversed key without replicating G.
+    // A diagonal spin block may be Hermitian, while a time-reversed
+    // off-diagonal block can be skew-symmetric. The two minus signs in
+    // the bubble cancel only if BOTH Green functions are skew-symmetric.
+    enum class SpinMirror { None, Adjoint, Skew };
+    SpinMirror spin_mirror(const Store& pos,const Store& neg) const {
+        using namespace periodic_detail;
+        Verdict verdict(comm_->value);
+        std::array<double,6> residual{};
+        auto check=[&](const Store& store,double* errors) {
+            // Replicated directories make this branch identical on every rank.
+            for (const auto& [k,r]:store.owner)
+                if (!store.owner.count(reversed_key(k,period_))) return false;
+            std::vector<std::set<Key>> want;
+            verdict.run([&] {
+                want.resize(ranks_);
+                for (const auto& [k,r]:store.owner)
+                    want[r].insert(reversed_key(k,period_));
+            });
+            verdict.agree();
+            const Tiles reverse=fetch_needed(G,store,want,verdict);
+            verdict.run([&] {
+                for (const auto& [k,a]:store.local) {
+                    const auto& b=reverse.at(reversed_key(k,period_));
+                    const auto m=ao_.at(k[0]),n=ao_.at(k[1]);
+                    for (std::size_t i=0;i<m;++i) for (std::size_t j=0;j<n;++j) {
+                        const std::complex<double> x=a.ptr()[i*n+j],y=b.ptr()[j*m+i];
+                        const double scale=std::abs(x);
+                        if (!std::isfinite(scale)) {
+                            errors[0]=errors[1]=std::numeric_limits<double>::infinity();
+                            return;
+                        }
+                        errors[0]=std::max(errors[0],std::abs(x-std::conj(y)));
+                        errors[1]=std::max(errors[1],std::abs(x+y));
+                        errors[2]=std::max(errors[2],scale);
+                    }
+                }
+            });
+            verdict.agree();
+            return true;
+        };
+        if (!check(pos,residual.data()) || !check(neg,residual.data()+3)) return SpinMirror::None;
+        MPI_Allreduce(MPI_IN_PLACE,residual.data(),6,MPI_DOUBLE,MPI_MAX,comm_->value);
+        auto matches=[&](int i) {
+            for (int offset:{0,3})
+                if (residual[offset+i]>std::min(1.e-11,1.e-8*residual[offset+2])) return false;
+            return true;
+        };
+        if (matches(0)) return SpinMirror::Adjoint;
+        if (matches(1)) return SpinMirror::Skew;
+        return SpinMirror::None;
+    }
+    void calculate(const std::array<std::string,3>& names,bool check_spinor) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic chi0 needs set_parallel");
         require(comm_->value,cs_.count(names[0]) && positive_.count(names[1]) && negative_.count(names[2]),
                 "Missing periodic chi0 input");
         const auto& c_input=cs_.at(names[0]);
+        blas_->real_c=std::is_same_v<T,std::complex<double>> && c_input.real;
         const auto& cs_store=c_input.store;
         const auto& pos_store=positive_.at(names[1]);
         const auto& neg_store=negative_.at(names[2]);
         // Every rank holds the same reduced flag for C, so all ranks agree here.
-        if (mirror_==Mirror::hermitian && !c_input.real)
+        if (!check_spinor && mirror_==Mirror::hermitian && !c_input.real)
             throw std::invalid_argument("Periodic chi0 Hermitian symmetry requires real C");
         Native result;
         Dispatch route;
+        Chi0Dispatch path;
         route.translation_grid=translation_grid_;
-        route.transpose_symmetry=mirror_!=Mirror::off;
-        route.conjugate=mirror_==Mirror::hermitian;
+        if (check_spinor) {
+            if (c_input.real && !pos_store.owner.empty() && !neg_store.owner.empty() &&
+                !cs_store.owner.empty()) {
+                const auto relation=spin_mirror(pos_store,neg_store);
+                route.transpose_symmetry=relation!=SpinMirror::None;
+                route.conjugate=relation==SpinMirror::Adjoint;
+            }
+        } else {
+            route.transpose_symmetry=mirror_!=Mirror::off;
+            route.conjugate=mirror_==Mirror::hermitian;
+        }
         if (pos_store.owner.empty() || neg_store.owner.empty() || cs_store.owner.empty()) {
+            plan_.reset();
+            plan_stats_={};
             chi0s.swap(result);
             dispatch_=route;
+            path_=path;
             return;
         }
         // The ledger allocates nothing, so it cannot fail on one rank here.
@@ -300,117 +393,36 @@ public:
         ledger.mark("begin");
         Verdict verdict(comm_->value);
         try {
-            std::map<int,std::vector<Key>> c_by_atom;
-            std::vector<Key> local;
-            std::map<Key,Key> mirrors;
-            std::vector<std::set<int>> left_all,right_all,needed_c_all,held_all,left_nbrs,right_nbrs;
-            std::vector<std::set<Key>> local_all;
-            // The ranks that produce the X panels of each left atom, when they are restricted.
-            std::map<int,std::vector<int>> producers;
-            verdict.run([&] {
-                // Allocate inside run() so that a local failure reaches every rank.
-                for (auto* sets:{&left_all,&right_all,&needed_c_all,&left_nbrs,&right_nbrs}) sets->resize(ranks_);
-                local_all.resize(ranks_);
-                for (const auto& [k,owner]:cs_store.owner) c_by_atom[k[0]].push_back(k);
-                // Summed AO width of the C neighbours of each atom.
-                std::map<int,double> width;
-                for (const auto& [a,ckeys]:c_by_atom)
-                    for (const auto& ck:ckeys) width[a]+=double(ao_.at(ck[1]));
-                auto outputs=chi_output_keys(c_by_atom,pos_store.owner,neg_store.owner,period_);
-                std::map<Key,int> owners;
-                // Only the contracted block of each mirror pair gets an owner.
-                if (route.transpose_symmetry) outputs=mirror_pairs(outputs,mirrors);
-                auto bytes=[&](const Key& k){return sizeof(T)*aux_.at(k[0])*aux_.at(k[1]);};
-                if (translation_grid_) {
-                    // Estimated closure cost of an output (A,B,R).
-                    auto cost=[&](const Key& k) {
-                        const double u=double(aux_.at(k[0])),p=double(ao_.at(k[0]));
-                        const double v=double(aux_.at(k[1])),q=double(ao_.at(k[1]));
-                        // Direct: u·W_B·q·(p+v) over the neighbours of B. Crossed: u·v·p·q.
-                        return u*q*(width.at(k[1])*(p+v)+v*p);
-                    };
-                    // The packed C of a right atom, and the device output arena of a rank.
-                    auto held=[&](int b) {
-                        return double(sizeof(T))*double(aux_.at(b))*double(ao_.at(b))*width.at(b);
-                    };
-                    const double cap=blas_->uses_gpu() ? double(device_out_words_)*double(sizeof(T)) :
-                                                         std::numeric_limits<double>::infinity();
-                    owners=translation_owners(outputs,ranks_,aux_,ao_,cost,bytes,held,cap);
-                } else {
-                    owners=place_3d(outputs,ranks_,bytes);
-                }
-                for (const auto& [k,owner]:owners) {
-                    left_all[owner].insert(k[0]);
-                    right_all[owner].insert(k[1]);
-                    needed_c_all[owner].insert(k[0]);
-                    needed_c_all[owner].insert(k[1]);
-                    local_all[owner].insert(k);
-                    if (owner==rank_) local.push_back(k);
-                }
-                if (translation_grid_ && shared_x_) {
-                    // Shared X needs the same left atoms, so the same X panels, on
-                    // every rank, also on a rank that closes none of an atom's outputs.
-                    std::set<int> all;
-                    for (const auto& atoms:left_all) all.insert(atoms.begin(),atoms.end());
-                    for (int r=0; r<ranks_; ++r) {
-                        left_all[r]=all;
-                        needed_c_all[r].insert(all.begin(),all.end());
-                    }
-                }
-                // A rank holds the packed C of the atoms in held_all and only the
-                // shape (neighbours, widths) of the other atoms it plans with.
-                // With shared X, the X panels of an atom go to the ranks that
-                // close it as a right atom and so hold its C anyway, widened to
-                // neighbouring ranks until the atom has at least its share of the
-                // X work in producers. Few atoms (dense k) keep every rank
-                // producing every atom, as before; many atoms (supercells) spread C.
-                held_all=needed_c_all;
-                if (translation_grid_ && shared_x_ && ranks_>1) {
-                    const auto& all=left_all[rank_];
-                    auto x_work=[&](int a) { return double(aux_.at(a))*double(ao_.at(a))*width.at(a); };
-                    double total=0;
-                    for (int a:all) total+=x_work(a);
-                    for (int r=0; r<ranks_; ++r)
-                        for (int b:right_all[r])
-                            if (all.count(b)) producers[b].push_back(r);
-                    for (int a:all) {
-                        auto& ranks=producers[a];
-                        // An atom no rank closes as a right atom stays on every rank.
-                        const auto need=ranks.empty() ? std::size_t(ranks_) : std::size_t(
-                            std::clamp(std::ceil(double(ranks_)*x_work(a)/total-1e-9),1.0,double(ranks_)));
-                        std::set<int> chosen(ranks.begin(),ranks.end());
-                        int lo=ranks.empty() ? 0 : ranks.front(),hi=ranks.empty() ? -1 : ranks.back();
-                        for (bool up=true; chosen.size()<need; up=!up) {
-                            if ((up || lo==0) && hi+1<ranks_) chosen.insert(++hi);
-                            else if (lo>0) chosen.insert(--lo);
-                            else for (int r=0; r<ranks_ && chosen.size()<need; ++r) chosen.insert(r);
-                        }
-                        ranks.assign(chosen.begin(),chosen.end());
-                    }
-                    if (std::all_of(producers.begin(),producers.end(),
-                                    [&](const auto& entry){return entry.second.size()==std::size_t(ranks_);}))
-                        producers.clear();
-                    else {
-                        for (int r=0; r<ranks_; ++r) held_all[r]=right_all[r];
-                        for (const auto& [a,ranks]:producers)
-                            for (int r:ranks) held_all[r].insert(a);
-                    }
-                }
-                for (int r=0; r<ranks_; ++r) {
-                    for (int a:left_all[r])
-                        for (const auto& ck:c_by_atom.at(a)) left_nbrs[r].insert(ck[1]);
-                    for (int b:right_all[r])
-                        for (const auto& ck:c_by_atom.at(b)) right_nbrs[r].insert(ck[1]);
-                }
-            });
-            verdict.agree();
+            // Identical signed directories have identical dependency sets.
+            // Their numerical tiles and transfers remain independent.
+            const bool same_support=pos_store.owner==neg_store.owner;
+            const double started=MPI_Wtime();
+            // Spinor symmetry can change with values alone. The plan stores
+            // which blocks are omitted, while conjugation is chosen per call.
+            const bool reuse=plan_ && plan_->use_mirrors==route.transpose_symmetry &&
+                plan_->inputs.matches(cs_store.owner,pos_store.owner,neg_store.owner);
+            if (!reuse) {
+                plan_.reset();
+                verdict.run([&] {
+                    auto next=std::make_unique<ChiPlan>();
+                    next->use_mirrors=route.transpose_symmetry;
+                    build_dependencies(*next,cs_store.owner,pos_store.owner,neg_store.owner,same_support);
+                    plan_=std::move(next);
+                });
+                verdict.agree();
+            }
+            const auto& plan=*plan_;
+            const PeriodicPlanStats stats{reuse,plan.outputs,MPI_Wtime()-started};
+            if (plan.outputs)
+                path={translation_grid_ ? "translation-grid" : local_y_ ? "local-y" : "atom-pair",
+                      ranks_>1 ? "host-mpi" : "none"};
 
             // Reuse packed C across time points while C and the atoms it serves are
             // unchanged. Only the atoms in held_all are packed; the right layout only
             // for this rank's right atoms; the other planned atoms keep their shape.
             const bool right_c=keep_right_c();
-            const auto& held=held_all[rank_];
-            const auto& right_set=right_all[rank_];
+            const auto& held=plan.held_all[rank_];
+            const auto& right_set=plan.right_all[rank_];
             auto ready=[&](int a) {
                 const auto it=cached_sites_.find(a);
                 if (it==cached_sites_.end()) return false;
@@ -418,7 +430,7 @@ public:
                 return !(right_c && right_set.count(a) && it->second.right.empty());
             };
             bool cache_hit=cached_c_store_==&cs_store;
-            for (int a:needed_c_all[rank_]) cache_hit=cache_hit && ready(a);
+            for (int a:plan.needed_c_all[rank_]) cache_hit=cache_hit && ready(a);
             int all_cached=cache_hit ? 1 : 0;
             MPI_Allreduce(MPI_IN_PLACE,&all_cached,1,MPI_INT,MPI_MIN,comm_->value);
             if (!all_cached) {
@@ -431,7 +443,7 @@ public:
                 verdict.run([&] {
                     for (auto& [atom,site]:cached_sites_) {
                         if (held.count(atom) || (site.left.empty() && site.right.empty())) continue;
-                        auto shape=chi_site_shape<T>(site.aux,site.ao,c_by_atom.at(atom),ao_);
+                        auto shape=chi_site_shape<T>(site.aux,site.ao,plan.c_by_atom.at(atom),ao_);
                         // Device copies are keyed by the host panels freed below.
                         blas_->invalidate_coefficients();
                         cached_left_bytes_-=site.left.size()*sizeof(T);
@@ -442,8 +454,8 @@ public:
                     }
                     want_c.resize(ranks_);
                     for (int r=0; r<ranks_; ++r)
-                        for (int a:held_all[r])
-                            for (const auto& ck:c_by_atom.at(a)) want_c[r].insert(ck);
+                        for (int a:plan.held_all[r])
+                            for (const auto& ck:plan.c_by_atom.at(a)) want_c[r].insert(ck);
                 });
                 verdict.agree();
                 Tiles fetched_c=fetch_needed(C,cs_store,want_c,verdict);
@@ -478,9 +490,9 @@ public:
                         it=fetched_c.erase(it,end);
                         fetched_charge.set(tile_bytes(fetched_c));
                     }
-                    for (int a:needed_c_all[rank_])
+                    for (int a:plan.needed_c_all[rank_])
                         if (!cached_sites_.count(a))
-                            cached_sites_.emplace(a,chi_site_shape<T>(int(aux_.at(a)),int(ao_.at(a)),c_by_atom.at(a),ao_));
+                            cached_sites_.emplace(a,chi_site_shape<T>(int(aux_.at(a)),int(ao_.at(a)),plan.c_by_atom.at(a),ao_));
                     cached_c_store_=&cs_store;
                     ledger.mark("c_packed");
                 });
@@ -488,38 +500,22 @@ public:
             }
 
             // Fetch only the G+ and G- tiles needed by each rank's half-contractions and direct closures.
-            auto build_want_g=[&](const Store& g_store) {
-                std::vector<std::set<Key>> want(ranks_);
-                for (const auto& [g,owner]:g_store.owner) {
-                    for (int r=0; r<ranks_; ++r) {
-                        if (left_nbrs[r].count(g[0]) || right_nbrs[r].count(g[1]) || local_all[r].count(g))
-                            want[r].insert(g);
-                    }
-                }
-                return want;
-            };
-            std::vector<std::set<Key>> want_pos,want_neg;
-            verdict.run([&] {
-                want_pos=build_want_g(pos_store);
-                want_neg=build_want_g(neg_store);
-            });
-            verdict.agree();
-            Tiles pos=fetch_needed(G,pos_store,want_pos,verdict);
-            Tiles neg=fetch_needed(G,neg_store,want_neg,verdict);
+            Tiles pos=fetch_needed(G,pos_store,plan.want_pos,verdict);
+            Tiles neg=fetch_needed(G,neg_store,same_support?plan.want_pos:plan.want_neg,verdict);
             ChiCharge g_charge(ChiBuffer::G,tile_bytes(pos)+tile_bytes(neg));
             ledger.mark("g_fetched");
 
             const auto& cs=cached_sites_;
-            const auto& left=left_all[rank_];
-            const auto& right=right_all[rank_];
+            const auto& left=plan.left_all[rank_];
+            const auto& right=plan.right_all[rank_];
             MPI_Comm x_comm=MPI_COMM_NULL;
 #if DDLA_HAS_GPU
             std::unique_ptr<ChiDeviceClosures<T>> device_closures;
             verdict.run([&] {
                 // With held C every rank must take part in the shared X batches.
-                if (blas_->uses_gpu() && (!local.empty() || !producers.empty())) {
+                if (blas_->uses_gpu() && (!plan.local.empty() || !plan.producers.empty())) {
                     auto candidate=std::make_unique<ChiDeviceClosures<T>>(*blas_);
-                    if (!candidate->begin(local,cs,device_out_words_))
+                    if (!candidate->begin(plan.local,cs,device_out_words_))
                         throw std::runtime_error("Periodic chi0 GPU output exceeds device budget");
                     device_closures=std::move(candidate);
                 }
@@ -527,7 +523,7 @@ public:
 #endif
             // Equal left atom sets give all ranks the same X panels and offsets.
             if (shared_x_ && ranks_>1 &&
-                std::all_of(left_all.begin(),left_all.end(),[&](const auto& atoms){return atoms==left;})) {
+                std::all_of(plan.left_all.begin(),plan.left_all.end(),[&](const auto& atoms){return atoms==left;})) {
                 verdict.agree();
                 int ready=!blas_->uses_gpu();
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
@@ -539,19 +535,24 @@ public:
             route.shared_x=x_comm!=MPI_COMM_NULL;
             const bool share=x_comm!=MPI_COMM_NULL;
             const bool gpu=blas_->uses_gpu();
-            // The translation grid and local-y layouts build only the crossed
-            // half Y of the outputs they own.
-            const bool stream_y=translation_grid_ || local_y_;
+            // With sectors, build only the crossed Y of local outputs and
+            // the direct/crossed X needed by this rank or its sharing group.
+            const bool stream_y=translation_grid_ || local_y_ || sectors_.active();
+            std::array<std::set<Key>,2> required_x;
             std::set<Key> crossed;
             Tiles sums;
             ChiCharge out_charge;
             std::vector<Key> keys;
             std::vector<ChiCloseScratch<T>> scratch;
             verdict.run([&] {
+                if (sectors_.active()) {
+                    required_x[0]=chi_required_x(plan.local_all,rank_,share,plan.c_by_atom,pos_store.owner,period_);
+                    if (!same_support) required_x[1]=chi_required_x(plan.local_all,rank_,share,plan.c_by_atom,neg_store.owner,period_);
+                }
                 if (stream_y)
-                    for (const auto& k:local) crossed.insert(key(k[1],k[0],displacement({},{},cell(k),period_)));
+                    for (const auto& k:plan.local) crossed.insert(reversed_key(k,period_));
                 if (gpu) return;
-                keys.assign(local.begin(),local.end());
+                keys.assign(plan.local.begin(),plan.local.end());
                 scratch.resize(std::size_t(thread_count()));
             });
             // With shared X the GPU sign routine starts with collectives, so a
@@ -562,18 +563,19 @@ public:
             // Words of one host round of direct X, at most INT_MAX for the
             // Allgatherv counts.
             const std::size_t round_words=std::min<std::size_t>(x_round_words_,INT_MAX);
-            for (bool swapped:{false,true}) {
-                const auto& outer=swapped?neg:pos;
-                const auto& inner=swapped?pos:neg;
+            const auto* stars=stars_.empty()?nullptr:&stars_;
+            for (int group=0;group<(same_support ? 1 : 2);++group) {
+                const ChiSignGroup<T> signs{group ? pos : neg,group ? neg : pos,same_support};
+                const auto* demand=sectors_.active()?&required_x[group]:nullptr;
                 if (gpu) {
                     verdict.run([&] {
 #if DDLA_HAS_GPU && GDLA_HAS_CHI0_KERNELS
                         if (!device_closures) return;
-                        if (!producers.empty() && !share)
+                        if (!plan.producers.empty() && !share)
                             throw std::logic_error("Periodic chi0 holds part of C without shared X");
-                        if (!device_closures->add_resident_sign(cs,left,right,ao_,period_,inner,outer,stream_y,x_comm,
-                                                                device_x_words_,
-                                                                producers.empty() ? nullptr : &producers))
+                        if (!device_closures->add_resident_group(cs,left,right,ao_,period_,signs,stream_y,x_comm,
+                                                                device_x_words_,demand,stars,route.restored_x,
+                                                                plan.producers.empty() ? nullptr : &plan.producers))
                             throw std::runtime_error("Periodic chi0 GPU intermediates exceed device budget");
 #else
                         throw std::runtime_error("Periodic chi0 GPU requires device-resident kernels");
@@ -586,8 +588,7 @@ public:
                 // of a round are split over the ranks and gathered in place; every
                 // output owner then closes the round before the buffer is reused.
                 ChiXRounds<T> rounds;
-                Tiles y;
-                ChiCharge y_charge;
+                ChiHalfY<T> half_y;
                 std::vector<RI::Tensor<T>*> outs;
                 std::vector<const T*> direct_g,crossed_y;
                 std::vector<char> have;
@@ -597,69 +598,82 @@ public:
                     crossed_y.assign(keys.size(),nullptr);
                     have.assign(keys.size(),0);
                     std::vector<std::size_t> ends;
-                    auto panels=chi_x_panels(cs,inner,left,ao_,period_,round_words,ends);
+                    auto panels=chi_x_panels(cs,signs.first_inner,left,ao_,period_,round_words,ends,demand);
                     // Restricted producers presume shared X; the planning above ensures it.
-                    if (!producers.empty() && !share)
+                    if (!plan.producers.empty() && !share)
                         throw std::logic_error("Periodic chi0 holds part of C without shared X");
-                    rounds.plan(std::move(panels),std::move(ends),share?ranks_:1,
-                                producers.empty() ? nullptr : &producers);
+                    rounds.plan(std::move(panels),std::move(ends),share?ranks_:1,&ao_,stars,
+                                plan.producers.empty() ? nullptr : &plan.producers);
                     {
                         ChiTimer timer(ChiPhase::YBuild);
-                        y=chi_half_y(chi_half_panels(cs,outer,right,ao_,period_,true,stream_y?&crossed:nullptr),
-                                     outer,period_,y_charge);
-                    }
-                    ledger.mark("y_built");
-                    out_charge.set(ChiBuffer::Output,output_bytes(local));
-                    for (std::size_t i=0;i<keys.size();++i) {
-                        const auto& k=keys[i];
-                        auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
-                        outs[i]=&it->second;
-                        have[i]=fresh?0:1;
-                        const auto g=outer.find(k);
-                        direct_g[i]=g==outer.end()?nullptr:g->second.ptr();
-                        const auto m=y.find(key(k[1],k[0],displacement({},{},cell(k),period_)));
-                        crossed_y[i]=m==y.end()?nullptr:m->second.ptr();
+                        half_y.plan(chi_half_panels(cs,signs.first_outer,right,ao_,period_,true,
+                                                    stream_y?&crossed:nullptr));
                     }
                 });
-                if (share) verdict.agree();
-                for (std::size_t r=0;r<rounds.rounds();++r) {
+                for (int sign=0;sign<signs.size();++sign) {
+                    const bool swapped=group || sign;
+                    const auto& outer=signs.outer(sign);
+                    const auto& inner=signs.inner(sign);
                     verdict.run([&] {
-                        ChiTimer timer(ChiPhase::XProduce);
-                        rounds.produce(r,inner,period_,share?rank_:0,share?ranks_:1);
-                    });
-                    if (share) {
-                        verdict.agree();
-                        ChiTimer timer(ChiPhase::XExchange);
-                        require(x_comm,rounds.exchange(x_comm),"Periodic chi0 X exchange failed");
-                    }
-                    if (!r) ledger.mark(swapped ? "x_round0_neg" : "x_round0_pos");
-                    verdict.run([&] {
-                        ChiTimer timer(ChiPhase::Close);
-                        ChiWorkerErrors errors;
-                        auto find=[&](const Key& k) { return rounds.find(k); };
-                        #pragma omp parallel for schedule(dynamic) if(keys.size()>1)
+                        const auto& y=half_y.compute(outer,period_);
+                        ledger.mark("y_built");
+                        out_charge.set(ChiBuffer::Output,output_bytes(plan.local));
                         for (std::size_t i=0;i<keys.size();++i) {
-                            errors.run([&] {
-                                const auto& k=keys[i];
-                                have[i]=chi_close(k,cs.at(k[0]),cs.at(k[1]),period_,find,direct_g[i],crossed_y[i],
-                                                  outs[i]->ptr(),have[i]!=0,scratch[thread_index()])?1:0;
-                            });
+                            const auto& k=keys[i];
+                            auto [it,fresh]=sums.try_emplace(k,shape(W,k,ao_,aux_));
+                            outs[i]=&it->second;
+                            have[i]=fresh?0:1;
+                            const auto g=outer.find(k);
+                            direct_g[i]=g==outer.end()?nullptr:g->second.ptr();
+                            const auto m=y.find(reversed_key(k,period_));
+                            crossed_y[i]=m==y.end()?nullptr:m->second.ptr();
                         }
-                        errors.rethrow();
+                    });
+                    if (share) verdict.agree();
+                    for (std::size_t r=0;r<rounds.rounds();++r) {
+                        verdict.run([&] {
+                            ChiTimer timer(ChiPhase::XProduce);
+                            rounds.produce(r,inner,period_,share?rank_:0,share?ranks_:1);
+                        });
+                        if (share) {
+                            verdict.agree();
+                            ChiTimer timer(ChiPhase::XExchange);
+                            require(x_comm,rounds.exchange(x_comm),"Periodic chi0 X exchange failed");
+                        }
+                        if (!r) ledger.mark(swapped ? "x_round0_neg" : "x_round0_pos");
+                        verdict.run([&] {
+                            ChiTimer timer(ChiPhase::Close);
+                            route.restored_x+=rounds.restore();
+                            ChiWorkerErrors errors;
+                            auto find=[&](const Key& k) { return rounds.find(k); };
+                            #pragma omp parallel for schedule(dynamic) if(keys.size()>1)
+                            for (std::size_t i=0;i<keys.size();++i) {
+                                errors.run([&] {
+                                    const auto& k=keys[i];
+                                    have[i]=chi_close(k,cs.at(k[0]),cs.at(k[1]),period_,find,direct_g[i],crossed_y[i],
+                                                      outs[i]->ptr(),have[i]!=0,scratch[thread_index()])?1:0;
+                                });
+                            }
+                            errors.rethrow();
+                        });
+                    }
+                    verdict.run([&] {
+                        for (std::size_t i=0;i<keys.size();++i)
+                            if (!have[i]) sums.erase(keys[i]);
+                        ledger.mark(swapped ? "closed_neg" : "closed_pos");
                     });
                 }
-                verdict.run([&] {
-                    for (std::size_t i=0;i<keys.size();++i)
-                        if (!have[i]) sums.erase(keys[i]);
-                    ledger.mark(swapped ? "closed_neg" : "closed_pos");
-                });
             }
             verdict.run([&] {
 #if DDLA_HAS_GPU
-                if (device_closures) device_closures->finish(result);
+                if (device_closures) {
+                    device_closures->finish(result);
+                    if (const char* transport=device_closures->shared_x_transport())
+                        path={"shared-x",transport};
+                }
 #endif
                 for (auto& [k,t]:sums) result[k[0]].emplace(std::make_pair(k[1],cell(k)),std::move(t));
-                route.mirrored=add_mirrors(local,mirrors,route.conjugate,result);
+                route.mirrored=add_mirrors(plan.local,plan.mirrors,route.conjugate,result);
                 // The returned blocks, mirrors included.
                 std::size_t bytes=0;
                 for (const auto& [atom,row]:result) bytes+=tile_bytes(row);
@@ -668,14 +682,154 @@ public:
             });
             verdict.agree();
             if (memory_report_) ledger.report(comm_->value,"cal_chi0s");
+            plan_stats_=stats;
         } catch (...) {
+            plan_.reset();
             clear_site_cache();
             throw;
         }
         chi0s.swap(result);
         dispatch_=route;
+        path_=path;
     }
 private:
+    // Retain topology and routes only. Numerical G tiles, packed C and
+    // device pointers are always rebound to the current time point.
+    struct ChiPlan {
+        periodic_detail::PeriodicPlanKey inputs;
+        std::size_t outputs=0;
+        bool use_mirrors=false;
+        std::map<int,std::vector<Key>> c_by_atom;
+        std::vector<Key> local;
+        std::map<Key,Key> mirrors;
+        std::vector<std::set<int>> left_all,right_all,needed_c_all,held_all;
+        std::vector<std::set<Key>> local_all;
+        std::map<int,std::vector<int>> producers;
+        std::vector<std::vector<Key>> want_pos,want_neg;
+    };
+    std::unique_ptr<ChiPlan> plan_;
+    periodic_detail::PeriodicPlanStats plan_stats_;
+
+    void build_dependencies(ChiPlan& plan,const periodic_detail::Directory& cs,
+                            const periodic_detail::Directory& pos,const periodic_detail::Directory& neg,
+                            bool same_support) const {
+        using namespace periodic_detail;
+        plan.inputs={cs,pos,neg};
+        std::vector<std::set<int>> left_nbrs,right_nbrs;
+        for (auto* sets:{&plan.left_all,&plan.right_all,&plan.needed_c_all,&left_nbrs,&right_nbrs}) sets->resize(ranks_);
+        plan.local_all.resize(ranks_);
+        for (const auto& [k,owner]:cs) plan.c_by_atom[k[0]].push_back(k);
+        // Summed AO width of the C neighbours of each atom.
+        std::map<int,double> width;
+        for (const auto& [a,ckeys]:plan.c_by_atom)
+            for (const auto& ck:ckeys) width[a]+=double(ao_.at(ck[1]));
+        auto outputs=chi_output_keys(plan.c_by_atom,pos,neg,period_,sectors_);
+        std::map<Key,int> owners;
+        // Only the contracted block of each mirror pair gets an owner.
+        if (plan.use_mirrors) outputs=mirror_pairs(outputs,plan.mirrors);
+        auto bytes=[&](const Key& k){return sizeof(T)*aux_.at(k[0])*aux_.at(k[1]);};
+        if (translation_grid_) {
+            // Estimated closure cost of an output (A,B,R).
+            auto cost=[&](const Key& k) {
+                const double u=double(aux_.at(k[0])),p=double(ao_.at(k[0]));
+                const double v=double(aux_.at(k[1])),q=double(ao_.at(k[1]));
+                // Direct: u·W_B·q·(p+v) over the neighbours of B. Crossed: u·v·p·q.
+                return u*q*(width.at(k[1])*(p+v)+v*p);
+            };
+            // The packed C of a right atom, and the device output arena of a rank.
+            auto held=[&](int b) {
+                return double(sizeof(T))*double(aux_.at(b))*double(ao_.at(b))*width.at(b);
+            };
+            const double cap=blas_->uses_gpu() ? double(device_out_words_)*double(sizeof(T)) :
+                                                 std::numeric_limits<double>::infinity();
+            owners=translation_owners(outputs,ranks_,aux_,ao_,cost,bytes,held,cap);
+        } else {
+            owners=place_periodic(outputs,ranks_,Placement::AtomGrid,bytes);
+        }
+        plan.outputs=owners.size();
+        for (const auto& [k,owner]:owners) {
+            plan.left_all[owner].insert(k[0]);
+            plan.right_all[owner].insert(k[1]);
+            plan.needed_c_all[owner].insert(k[0]);
+            plan.needed_c_all[owner].insert(k[1]);
+            plan.local_all[owner].insert(k);
+            if (owner==rank_) plan.local.push_back(k);
+        }
+        if (translation_grid_ && shared_x_) {
+            // Shared X needs the same left atoms, so the same X panels, on
+            // every rank, also on a rank that closes none of an atom's outputs.
+            std::set<int> all;
+            for (const auto& atoms:plan.left_all) all.insert(atoms.begin(),atoms.end());
+            for (int r=0; r<ranks_; ++r) {
+                plan.left_all[r]=all;
+                plan.needed_c_all[r].insert(all.begin(),all.end());
+            }
+        }
+        // A rank holds the packed C of the atoms in held_all and only the
+        // shape (neighbours, widths) of the other atoms it plans with.
+        // With shared X, the X panels of an atom go to the ranks that
+        // close it as a right atom and so hold its C anyway, widened to
+        // neighbouring ranks until the atom has at least its share of the
+        // X work in producers. Few atoms (dense k) keep every rank
+        // producing every atom, as before; many atoms (supercells) spread C.
+        plan.held_all=plan.needed_c_all;
+        if (translation_grid_ && shared_x_ && ranks_>1) {
+            const auto& all=plan.left_all[rank_];
+            auto x_work=[&](int a) { return double(aux_.at(a))*double(ao_.at(a))*width.at(a); };
+            double total=0;
+            for (int a:all) total+=x_work(a);
+            for (int r=0; r<ranks_; ++r)
+                for (int b:plan.right_all[r])
+                    if (all.count(b)) plan.producers[b].push_back(r);
+            for (int a:all) {
+                auto& ranks=plan.producers[a];
+                // An atom no rank closes as a right atom stays on every rank.
+                const auto need=ranks.empty() ? std::size_t(ranks_) : std::size_t(
+                    std::clamp(std::ceil(double(ranks_)*x_work(a)/total-1e-9),1.0,double(ranks_)));
+                std::set<int> chosen(ranks.begin(),ranks.end());
+                int lo=ranks.empty() ? 0 : ranks.front(),hi=ranks.empty() ? -1 : ranks.back();
+                for (bool up=true; chosen.size()<need; up=!up) {
+                    if ((up || lo==0) && hi+1<ranks_) chosen.insert(++hi);
+                    else if (lo>0) chosen.insert(--lo);
+                    else for (int r=0; r<ranks_ && chosen.size()<need; ++r) chosen.insert(r);
+                }
+                ranks.assign(chosen.begin(),chosen.end());
+            }
+            if (std::all_of(plan.producers.begin(),plan.producers.end(),
+                            [&](const auto& entry){return entry.second.size()==std::size_t(ranks_);}))
+                plan.producers.clear();
+            else {
+                for (int r=0; r<ranks_; ++r) plan.held_all[r]=plan.right_all[r];
+                for (const auto& [a,ranks]:plan.producers)
+                    for (int r:ranks) plan.held_all[r].insert(a);
+            }
+        }
+        for (int r=0; r<ranks_; ++r) {
+            for (int a:plan.left_all[r])
+                for (const auto& ck:plan.c_by_atom.at(a)) left_nbrs[r].insert(ck[1]);
+            for (int b:plan.right_all[r])
+                for (const auto& ck:plan.c_by_atom.at(b)) right_nbrs[r].insert(ck[1]);
+        }
+        // A rank needs its own requests plus only the keys it sends to
+        // peers. Traversing the ordered directory keeps both ends aligned.
+        auto requests=[&](const Directory& g) {
+            std::vector<std::vector<Key>> want(ranks_);
+            for (const auto& entry:g) {
+                const Key& k=entry.first;
+                auto needs=[&](int r) {
+                    return left_nbrs[r].count(k[0]) || right_nbrs[r].count(k[1]) || plan.local_all[r].count(k);
+                };
+                if (entry.second==rank_) {
+                    for (int r=0;r<ranks_;++r) if (needs(r)) want[r].push_back(k);
+                } else if (needs(rank_)) want[rank_].push_back(k);
+            }
+            return want;
+        };
+        plan.want_pos=requests(pos);
+        if (!same_support) plan.want_neg=requests(neg);
+        if (!sectors_.active()) plan.local_all.clear();
+    }
+
     // Keep one block of each (A,B,R), (B,A,-R) pair and map it to the block
     // returned as its transpose or conjugate transpose. Within each atom pair
     // the kept block alternates, so the atom grid owners of both blocks share
@@ -686,7 +840,7 @@ private:
         std::set<Key> kept;
         std::map<std::pair<int,int>,std::size_t> pairs;
         for (const auto& k:outputs) {
-            const auto m=key(k[1],k[0],displacement({},{},cell(k),period_));
+            const auto m=reversed_key(k,period_);
             // A missing mirror, for example after screening, is contracted directly.
             if (m==k || !outputs.count(m)) {
                 kept.insert(k);
@@ -775,8 +929,9 @@ private:
         return distribute(comm_->value,rank_,ranks_,period_,ao_,aux_,field,input,threshold);
     }
     // Coalesced non-blocking point-to-point fetch of each rank's requested subset of tiles.
+    template<class Requests>
     Tiles fetch_needed(periodic_detail::Field field,const Store& store,
-                       const std::vector<std::set<Key>>& want,
+                       const Requests& want,
                        periodic_detail::Verdict& verdict) const {
         using namespace periodic_detail;
         Tiles out;
@@ -855,6 +1010,8 @@ private:
 
     Basis ao_,aux_;
     Cell period_{};
+    periodic_detail::OutputSectors sectors_;
+    XStars stars_;
     bool gpu_=false;
     bool translation_grid_=false;
     bool shared_x_=false;
@@ -869,6 +1026,7 @@ private:
     std::size_t x_round_words_=0,device_x_words_=0,device_out_words_=0;
     bool memory_report_=false;
     Dispatch dispatch_;
+    Chi0Dispatch path_;
     int rank_=0,ranks_=0;
     std::unique_ptr<periodic_detail::Comm> comm_;
     std::unique_ptr<periodic_detail::ChiProducts<T>> blas_;
