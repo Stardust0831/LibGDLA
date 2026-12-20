@@ -94,6 +94,27 @@ void verify(int rank, int ranks, bool gpu) {
             err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
         }
     }
+    // Contract the same screened dH with a different unscreened sparse
+    // density, distributed independently of the inner density.
+    const auto outer = field<T>(G, 19, 0, 1);
+    const auto original = ref.post_2D.saves.at("Ds_");
+    ref.post_2D.saves["Ds_"] = ref.post_2D.set_tensors_map2(outer);
+    ref.cal_force();
+    solver.cal_force(field<T>(G, 19, rank, ranks), true);
+    for (int i = 0; i < 3; ++i) for (int j : {0,1}) {
+        compare(solver.dHs[i][j], ref.dHs[i][j], err);
+        err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
+    }
+    ref.post_2D.saves["Ds_"] = original;
+    ref.cal_force();
+    solver.cal_force();
+    solver.cal_stress();
+    for (int i = 0; i < 3; ++i) {
+        for (int j : {0,1})
+            err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
+        for (int j = 0; j < 3; ++j)
+            err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
+    }
     for (int i : {6, 9, 10}) {
         double tol = i == 9 ? .35 : 0;
         ref.set_Ds_delta(field<T>(G, i, 0, 1), tol);
