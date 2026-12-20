@@ -123,6 +123,9 @@ public:
     // Single-sign Pair11 across W keys: every term reads its own W and G.
     // The caller keeps the H outputs of one batch distinct, so the second
     // GEMM still accumulates directly.
+    // Batches are queued without waiting: the stream orders every reuse of
+    // the scratch panel, and each queued batch keeps its own pinned argument
+    // lists until the queue is drained. Call finish_pairs after the last one.
     template<class Input,class Output>
     void pair_batch(const std::vector<Term>& batch,Input view,Output output) {
         if (batch.empty()) return;
@@ -131,23 +134,27 @@ public:
             const auto& dims=view(C,t.input[0]).shape;
             words+=dims[1]*dims[2]*view(W,t.input[1]).shape[1];
         }
-        if (pending_pairs_ || words>tmp_.capacity()) finish_pairs();
+        if (pending_pairs_==pair_args_.size() || words>tmp_.capacity()) finish_pairs();
         if (words>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
         tmp_.resize(words);
-        first_.prepare(batch.size(),true);
-        second_.prepare(batch.size(),true);
+        auto& slot=pair_args_[pending_pairs_];
+        if (!slot) slot.emplace(queue_);
+        slot->cw.prepare(batch.size(),true);
+        slot->apply.prepare(batch.size(),true);
         auto* tmp=tmp_.data();
         for (const auto& t:batch) {
             const auto a=view(C,t.input[0]),b=view(W,t.input[1]),g=view(G,t.input[1]);
             const auto p=a.shape[1],j=a.shape[2],v=b.shape[1];
-            first_.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
-            second_.add(j*v,g.shape[1],p,tmp,g.ptr,output(t.out).ptr);
+            slot->cw.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
+            slot->apply.add(j*v,g.shape[1],p,tmp,g.ptr,output(t.out).ptr);
             tmp+=p*j*v;
         }
         GWInterval timer{profile.products};
-        first_.launch();
-        second_.launch(T(1));
-        gpu::sync(queue_);
+        // Count the slot before launching so an exception after the
+        // first upload also drains the queue before the arenas unwind.
+        ++pending_pairs_;
+        slot->cw.launch();
+        slot->apply.launch(T(1));
     }
 
     // W has logical shape [u,v] and transposed storage. X has been transposed
@@ -1086,19 +1093,25 @@ public:
                             engine_.pair_batch(b.terms,input,target);
                             b.terms.clear(); b.outs.clear();
                         };
-                        local_terms(s,slice,[&](const Term& t) {
-                            const auto& c=t.input[0];
-                            const auto& w=t.input[1];
-                            auto& open=batches[{aux_.at(c[0]),ao_.at(c[0]),ao_.at(c[1]),
-                                                aux_.at(w[1]),ao_.at(w[1])}];
-                            auto b=std::find_if(open.begin(),open.end(),
-                                [&](const Batch& x) { return !x.outs.count(t.out); });
-                            if (b==open.end()) b=open.emplace(open.end());
-                            b->terms.push_back(t);
-                            b->outs.insert(t.out);
-                            if (b->terms.size()==capacity) launch(*b);
-                        });
-                        for (auto& [sig,open]:batches) for (auto& b:open) launch(b);
+                        try {
+                            local_terms(s,slice,[&](const Term& t) {
+                                const auto& c=t.input[0];
+                                const auto& w=t.input[1];
+                                auto& open=batches[{aux_.at(c[0]),ao_.at(c[0]),ao_.at(c[1]),
+                                                    aux_.at(w[1]),ao_.at(w[1])}];
+                                auto b=std::find_if(open.begin(),open.end(),
+                                    [&](const Batch& x) { return !x.outs.count(t.out); });
+                                if (b==open.end()) b=open.emplace(open.end());
+                                b->terms.push_back(t);
+                                b->outs.insert(t.out);
+                                if (b->terms.size()==capacity) launch(*b);
+                            });
+                            for (auto& [sig,open]:batches) for (auto& b:open) launch(b);
+                            engine_.finish_pairs();
+                        } catch (...) {
+                            engine_.drain_pairs();
+                            throw;
+                        }
                         return;
                     }
                     if (s==Stage::Pair11) {
