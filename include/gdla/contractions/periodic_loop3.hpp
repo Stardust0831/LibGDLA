@@ -554,8 +554,12 @@ private:
                 auto arena = std::make_unique<Loop3Arena<T>>(device_->queue());
                 for (const auto& [k, tile] : input->store.local) arena->add(k, tile.shape);
                 std::vector<T> host(arena->length);
-                for (const auto& [k, b] : arena->blocks)
-                    std::copy_n(input->store.local.at(k).ptr(), b.size, host.data() + b.offset);
+                std::vector<std::pair<const T*, const typename Loop3Arena<T>::Block*>> copies;
+                copies.reserve(arena->blocks.size());
+                for (const auto& [k, b] : arena->blocks) copies.emplace_back(input->store.local.at(k).ptr(), &b);
+                parallel_tiles(copies.size(), [&](std::size_t i) {
+                    std::copy_n(copies[i].first, copies[i].second->size, host.data() + copies[i].second->offset);
+                });
                 device_->upload(host, arena->values);
                 gpu::sync(device_->queue());
                 input->device = std::move(arena);

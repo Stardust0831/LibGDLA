@@ -573,6 +573,23 @@ struct Store {
     std::map<Key,RI::Tensor<T>> local;
 };
 
+// Run f(i) for i < n on the OpenMP threads, one tile per iteration. The
+// first exception is rethrown on the calling thread after the loop.
+template<class F>
+void parallel_tiles(std::size_t n,F f) {
+    std::exception_ptr failure;
+    #pragma omp parallel for schedule(dynamic,64)
+    for (std::ptrdiff_t i=0; i<static_cast<std::ptrdiff_t>(n); ++i) {
+        try {
+            f(static_cast<std::size_t>(i));
+        } catch (...) {
+            #pragma omp critical(gdla_parallel_tiles)
+            if (!failure) failure = std::current_exception();
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+}
+
 // A block present in keep stays even when it falls below the threshold.
 template<class T, class ShapeFn>
 Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
@@ -647,59 +664,91 @@ Store<T> distribute_shaped(MPI_Comm comm,int rank,int ranks,Cell period,
         keys.reserve(senders.size());
         for (const auto& it : senders) keys.push_back(it.first);
         first = place(keys,ranks,weight);
-        std::map<int,std::size_t> recv_sizes;
+        // Lay out every send buffer first, then fill the tiles in parallel.
+        struct Pack { const std::vector<const Tile*>* parts; RI::Shape_Vector dims; int owner; std::size_t offset; };
+        std::vector<Pack> packs;
+        std::map<int,std::size_t> send_sizes,recv_sizes;
         for (const auto& [k,contributors] : senders) {
             int owner = first.at(k);
             if (rank!=owner && !aliases.count(k)) continue;
             auto dims = shape_fn(k);
-            int n = count(dims);
+            const auto n = static_cast<std::size_t>(count(dims));
             for (int r : contributors) {
                 if (rank==r) {
                     if (rank!=owner) {
-                        const auto& parts = aliases.at(k);
-                        auto& buf = send_bufs[owner];
-                        const auto off = buf.size();
-                        buf.resize(off+static_cast<std::size_t>(n));
-                        if (parts.size()==1) {
-                            std::copy_n(parts.front()->ptr(),n,buf.data()+off);
-                        } else {
-                            Tile partial(dims);
-                            for (auto part : parts) partial += *part;
-                            std::copy_n(partial.ptr(),n,buf.data()+off);
-                        }
+                        auto& size = send_sizes[owner];
+                        packs.push_back({&aliases.at(k),dims,owner,size});
+                        size += n;
                     }
                 } else if (rank==owner) {
-                    recv_sizes[r] += static_cast<std::size_t>(n);
+                    recv_sizes[r] += n;
                 }
             }
         }
+        for (const auto& [peer,tot] : send_sizes) send_bufs[peer].resize(tot);
         for (const auto& [peer,tot] : recv_sizes) recv_bufs[peer].resize(tot);
+        std::vector<T*> bases(packs.size());
+        for (std::size_t i=0; i<packs.size(); ++i) bases[i] = send_bufs.at(packs[i].owner).data()+packs[i].offset;
+        parallel_tiles(packs.size(),[&](std::size_t i) {
+            const auto& pack = packs[i];
+            const auto& parts = *pack.parts;
+            const int n = count(pack.dims);
+            if (parts.size()==1) {
+                std::copy_n(parts.front()->ptr(),n,bases[i]);
+            } else {
+                Tile partial(pack.dims);
+                for (auto part : parts) partial += *part;
+                std::copy_n(partial.ptr(),n,bases[i]);
+            }
+        });
     });
     post_coalesced(send_bufs,recv_bufs,0);
     std::map<Key,Tile> combined;
     verdict.run([&] {
+        // Find every owned tile's contributions in contributor order, sum the
+        // tiles in parallel and keep the map insertion serial and ordered.
+        struct Sum { const Key* key; RI::Shape_Vector dims; std::size_t first,last; };
+        struct Part { const std::vector<const Tile*>* local; const T* remote; };
+        std::vector<Sum> sums;
+        std::vector<Part> parts;
         std::map<int,std::size_t> recv_pos;
         for (const auto& [k,contributors] : senders) {
             int owner = first.at(k);
             if (rank!=owner) continue;
             auto dims = shape_fn(k);
-            int n = count(dims);
-            Tile sum(dims);
+            const auto n = static_cast<std::size_t>(count(dims));
+            const auto begin = parts.size();
             for (int r : contributors) {
                 if (r==rank) {
-                    for (auto part : aliases.at(k)) sum += *part;
+                    parts.push_back({&aliases.at(k),nullptr});
                 } else {
-                    const auto& buf = recv_bufs.at(r);
                     auto& off = recv_pos[r];
-                    T* dst = sum.ptr();
-                    const T* src = buf.data()+off;
-                    for (int i=0; i<n; ++i) dst[i] += src[i];
-                    off += static_cast<std::size_t>(n);
+                    parts.push_back({nullptr,recv_bufs.at(r).data()+off});
+                    off += n;
                 }
             }
-            if (sum.norm(std::numeric_limits<double>::max()) > threshold || (keep && keep->count(k)))
-                combined.emplace(k,std::move(sum));
+            sums.push_back({&k,std::move(dims),begin,parts.size()});
         }
+        std::vector<Tile> tiles(sums.size());
+        std::vector<char> kept(sums.size(),0);
+        parallel_tiles(sums.size(),[&](std::size_t i) {
+            const auto& job = sums[i];
+            Tile sum(job.dims);
+            const int n = count(job.dims);
+            for (auto p=job.first; p<job.last; ++p) {
+                if (parts[p].local) {
+                    for (auto part : *parts[p].local) sum += *part;
+                } else {
+                    T* dst = sum.ptr();
+                    const T* src = parts[p].remote;
+                    for (int e=0; e<n; ++e) dst[e] += src[e];
+                }
+            }
+            kept[i] = sum.norm(std::numeric_limits<double>::max()) > threshold || (keep && keep->count(*job.key));
+            tiles[i] = std::move(sum);
+        });
+        for (std::size_t i=0; i<sums.size(); ++i)
+            if (kept[i]) combined.emplace_hint(combined.end(),*sums[i].key,std::move(tiles[i]));
         keys.clear();
         keys.reserve(combined.size());
         for (const auto& it : combined) keys.push_back(it.first);
