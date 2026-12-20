@@ -636,6 +636,15 @@ until the CCL transfer finishes. Only disjoint peer blocks need a separate
 packing buffer. The packer copies adjacent tiles as one contiguous
 run and preserves the order of keys in each peer message.
 
+On AMD GPUs joined only by PCIe, such as the gfx906 DCUs of df_dcu, RCCL
+moves peer data at about 4.5 GB/s per rank by default. Set
+`HSA_FORCE_FINE_GRAIN_PCIE=1` in every rank's environment before the
+process starts. An all-to-all among the four cards of one node then reaches
+12.9 GB/s per rank (Slurm 23907255). In ABACUS Mo2C SOC HSE on a 9x9x9
+mesh with four DCUs, the exchange contractions took 133.9 s instead of
+151.5 s, with identical results (23907275-23907278). Measure the setting on
+the target system before adopting it.
+
 These operations can change the order of floating-point additions.
 Set `LIBGDLA_PERIODIC_GW_PAIR=0` on every rank before `set_parallel` to
 disable pairing if device memory is tight. A mismatched G layout or a
