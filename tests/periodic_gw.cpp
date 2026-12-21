@@ -970,6 +970,11 @@ void resident_slice_budget() {
 }
 
 void reduced_close22_schedule() {
+    using periodic_detail::gw_finish_slices;
+    if (!gw_finish_slices(true,false,1) || !gw_finish_slices(false,true,2) ||
+        gw_finish_slices(false,false,2) || gw_finish_slices(false,true,0) ||
+        gw_finish_slices(false,true,1))
+        throw std::runtime_error("Invalid paired X lifetime");
     using namespace periodic_detail;
     const Cell period{32,1,1};
     const periodic_detail::Basis sizes{{0,2},{1,2}};

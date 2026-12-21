@@ -838,6 +838,13 @@ exchange call fell from 20.0 s to 11.0 s. Close22 went from about 3,800
 batches of 9 terms each, at 0.49 TFLOP/s per DCU (7.0 s), to 140 batches
 taking 1.2 s.
 
+Set `LIBGDLA_GW_SHARED_SLICES=1` on all ranks to reuse each shared X
+slice for Close22 and Close21 of both signs before releasing it. This
+applies to multi-rank paired compact GPU rows with local Close22 and
+spinor checks disabled. Remote returns and single-slice calls retain
+their schedule. Accumulation order can change. Compare all output keys
+for both signs and inspect `compact_profile().reused_x`.
+
 For large intermediates, paired compact GW first cuts the global key list
 into slices. For each slice it counts owned tiles and distinct receive
 tiles on each rank, then takes the maximum across ranks. Adjacent slices
