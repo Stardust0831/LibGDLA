@@ -937,6 +937,15 @@ void mesh8(int rank,int ranks,bool gpu) {
 }
 #if DDLA_HAS_GPU
 void resident_slice_budget() {
+    {
+        using namespace periodic_detail;
+        const std::size_t unit=gw_slice_bytes;
+        if (!gw_halo_fits(100,100,4*unit,16*unit) ||
+            gw_halo_fits(101,100,4*unit,16*unit) ||
+            gw_halo_fits(100,100,4*unit-1,12*unit) ||
+            gw_halo_fits(100,100,4*unit,20*unit))
+            throw std::runtime_error("Incorrect screened halo budget");
+    }
     using namespace periodic_detail;
     struct Part { Directory keys; };
     std::vector<Part> parts;

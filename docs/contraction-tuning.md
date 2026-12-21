@@ -564,6 +564,13 @@ freeing W invalidates the halo even if the new keys match. A new plan,
 a failed contraction or completion of the reuse also drops it. Check
 `compact_profile().reused_w` and measure device peaks across both calls.
 
+Set `LIBGDLA_GW_KEEP_W=1` on all ranks before planning to extend this
+one-hit policy to multi-slice paired GPU rows without spinor checks.
+Only unfolded W is eligible for the extension. Each received halo must
+fit one slice and each device must still have at least 8 GiB and 25%
+free after the exchange. A failed memory query or a missing vote on any
+rank disables the extension. This check does not reserve scratch space.
+
 For periodic spinor GW, call `check_spinor_pairs()` on every rank before
 `set_parallel` to request adjoint output recovery. The compact paired GPU
 path checks the folded, screened inputs. C must be real and finite, W must

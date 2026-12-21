@@ -1,5 +1,7 @@
 // Persistent numerical inputs and owner-local outputs for periodic GPU CWCG.
 #pragma once
+#include <cstdlib>
+#include <string_view>
 #include "periodic_loop3_gpu.hpp"
 #include "periodic_ccl.hpp"
 #include <memory>
@@ -27,6 +29,12 @@ struct ResidentGWProfile {
     std::size_t resident_real_words=0;
     std::size_t real_pair_terms=0,real_close_terms=0;
 };
+
+// Keep at most one extra receive slice, with space for later intermediates.
+inline bool gw_halo_fits(std::size_t words,std::size_t capacity,
+                         std::size_t available,std::size_t total) {
+    return words<=capacity && available>=4*gw_slice_bytes && available>=total/4;
+}
 
 struct GWInterval {
     double& seconds;
@@ -635,6 +643,7 @@ private:
     std::array<std::unique_ptr<Arena>,3> halos_;
     std::unique_ptr<Arena> sigma_;
     bool planned_=false,paired_plan_=false,row_policy_=false;
+    bool cache_halo_=false,cached_folded_=false;
     // The two spin channels share all input routes and slices. Cache only
     // the choice of outputs and the corresponding closure work for the
     // reduced channel. A failed check selects the ordinary work list.
@@ -1233,6 +1242,12 @@ public:
         skipped_.clear();
         omit_={};
         row_policy_=row_layout;
+        const char* keep_setting=std::getenv("LIBGDLA_GW_KEEP_W");
+        int keep=keep_setting && std::string_view(keep_setting)=="1";
+        if (paired && row_layout && !check_pairs && ranks_>1)
+            MPI_Allreduce(MPI_IN_PLACE,&keep,1,MPI_INT,MPI_MIN,comm_);
+        else keep=0;
+        cache_halo_=keep!=0;
         std::vector<unsigned long long> peaks;
         verdict.run([&] {
             for (auto& input:halos_) input.reset();
@@ -1422,15 +1437,20 @@ public:
             // one halo for one extra call on complete paired rows.
             // discard() clears the source before free or replacement, even
             // when a new W has the same support and the plan survives.
-            const bool keep_w=partner && row_policy_ && ranks_>1 &&
-                              (row_waves_ || (pairs_.empty() && shared_.size()==1));
-            int hit=keep_w && sources_[Screened]==inputs[Screened];
+            const bool legacy=partner && row_policy_ && ranks_>1 &&
+                               (row_waves_ || (pairs_.empty() && shared_.size()==1));
+            // Keep the legacy policy on its existing route. Only consider
+            // extending an unfurled paired W on a plan with collective opt-in.
+            bool keep_w=legacy || (partner && cache_halo_ && !fold_w);
+            int hit=keep_w && sources_[Screened]==inputs[Screened] &&
+                    cached_folded_==fold_w && halos_[Screened];
             if (keep_w) MPI_Allreduce(MPI_IN_PLACE,&hit,1,MPI_INT,MPI_MIN,comm_);
             if (!hit) {
                 halos_[Screened].reset();
                 sources_[Screened]=nullptr;
             }
             profile().reused_w=hit;
+            cached_folded_=fold_w;
             load_halo(Coeff,*inputs[Coeff],verdict);
             if (resident_real) {
                 verdict.run([&] {
@@ -1443,6 +1463,25 @@ public:
             }
             for (auto s:{Screened,Green})
                 load_halo(s,*inputs[s],verdict,s==Screened && fold_w ? &folded_route_ : nullptr);
+            if (keep_w && !legacy && !hit) {
+                // Owner storage lives across spin channels even without the
+                // cache. Only the receive arena survives longer. Bound this
+                // extra lifetime by one slice and require device headroom
+                // after the first W exchange, with both inputs in place.
+                int fits=0;
+                verdict.run([&] {
+                    auto q=engine_.queue();
+                    std::size_t free=0,total=0;
+                    auto* recv=halos_[Screened].get();
+                    fits=recv &&
+                         ddla::ddlaSetDevice(q)==ddla::ddlaStatus_t::DDLA_STATUS_SUCCESS &&
+                         ddla::ddlaMemGetInfo(q,&free,&total)==ddla::ddlaStatus_t::DDLA_STATUS_SUCCESS &&
+                         gw_halo_fits(recv->length,slice_words(false),free,total);
+                });
+                verdict.agree();
+                MPI_Allreduce(MPI_IN_PLACE,&fits,1,MPI_INT,MPI_MIN,comm_);
+                keep_w=fits!=0;
+            }
             ddla::vector<T> scratch(engine_.queue());
             verdict.run([&]{
                 sigma_=zero_output(Sigma);
