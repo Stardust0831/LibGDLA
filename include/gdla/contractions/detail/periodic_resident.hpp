@@ -1,5 +1,7 @@
 // Persistent numerical inputs and owner-local outputs for periodic GPU CWCG.
 #pragma once
+#include <cstdlib>
+#include <string_view>
 #include "periodic_loop3_gpu.hpp"
 #include "periodic_ccl.hpp"
 #include <memory>
@@ -33,6 +35,10 @@ struct GWInterval {
     double start=MPI_Wtime();
     ~GWInterval() { seconds+=MPI_Wtime()-start; }
 };
+
+inline bool gw_finish_slices(bool waves,bool local,std::size_t slices) {
+    return waves || (local && slices>1);
+}
 
 template<class T>
 class PeriodicDevice {
@@ -925,6 +931,7 @@ private:
     };
     std::vector<Slice> left_,right_,pairs_,shared_;
     bool row_waves_=false;
+    bool stream_both_=false;
     // The dense planner budgets both signs of one complete row per rank.
     // Each wave gives every rank at most one row, and every row is in one
     // wave (gw_row_waves), so the waves are disjoint in the first atom of
@@ -1352,6 +1359,13 @@ public:
             }
         });
         verdict.agree();
+        const char* shared_setting=std::getenv("LIBGDLA_GW_SHARED_SLICES");
+        int shared=shared_setting && std::string_view(shared_setting)=="1";
+        if (paired && row_layout && !check_pairs && ranks_>1)
+            MPI_Allreduce(MPI_IN_PLACE,&shared,1,MPI_INT,MPI_MIN,comm_);
+        else shared=0;
+        // Remote Close22 must return its partial sums before Close21.
+        stream_both_=shared && close22_.empty();
         // All ranks have the same global cuts. Agree on the bounds once
         // per plan, including ranks with no local producer or consumer.
         for (std::size_t i=0;i<peaks.size();) {
@@ -1384,7 +1398,7 @@ public:
                     shared_.resize(2);
                     split_left(shared_);
                 }
-                if (row_waves_)
+                if (gw_finish_slices(row_waves_,stream_both_,shared_.size()))
                     index_slices(Left,shared_,{Stage::LeftCG,Stage::Close22,Stage::Close21});
                 else index_slices(Left,shared_,{Stage::LeftCG,Stage::Close22});
             }
@@ -1773,10 +1787,11 @@ public:
                     agree();
                 }
             };
-            // A complete row feeds both left closures in their original
-            // per-output order. Translation cuts still need separate passes.
-            const bool reuse_x=partner && row_policy_ && left_.empty() &&
-                               (shared_.size()==1 || row_waves_);
+            // Translation cuts can finish locally when both signs have
+            // matching slices. This can reorder the accumulation.
+            const bool each_slice=gw_finish_slices(row_waves_,stream_both_,shared_.size());
+            const bool reuse_x=partner && row_policy_ && (each_slice ||
+                               (left_.empty() && shared_.size()==1));
             profile().reused_x=reuse_x;
             auto close_left=[&](bool second,const Slice* slice) {
                 if (!partner || !inputs[Coeff]->direct.empty()) stage(Stage::Close22,second,slice);
@@ -1848,7 +1863,7 @@ public:
                 };
                 for (const auto& slice:shared_) {
                     shared_slice(slice);
-                    if (row_waves_) finish_left(&slice);
+                    if (each_slice) finish_left(&slice);
                 }
                 if (!close22_.empty()) {
                     return_closure(*remote,*sigma_,verdict);
@@ -1857,7 +1872,7 @@ public:
                 // Large Close21 and Close22 terms can nearly cancel. Close
                 // both signs in their original per-output order, releasing
                 // both X fields before allocating any right-hand products.
-                if (reuse_x && !row_waves_) finish_left(nullptr);
+                if (reuse_x && !each_slice) finish_left(nullptr);
                 for (bool second:{false,true}) {
                     if (second) sigma_.swap(other_sigma);
                     single_sign(second);
