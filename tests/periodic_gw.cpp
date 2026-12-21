@@ -1,4 +1,5 @@
 #include <gdla/contractions.hpp>
+#include <gdla/contractions/detail/gw_placement.hpp>
 #include <RI/physics/GW.h>
 #include <algorithm>
 #include <cmath>
@@ -1042,6 +1043,38 @@ void reduced_close22_schedule() {
 #endif
 
 void check_gw_cost() {
+    using namespace periodic_detail::gw_placement;
+    // The result is indexed by bundle. Check the direction as well as cost.
+    if (assignment({{8,0,9},{9,7,0},{0,6,8}})!=std::vector<int>{2,0,1} ||
+        !assignment({}).empty())
+        throw std::runtime_error("Incorrect GW rank permutation");
+    BundleCost model(2,{4,8});
+    model.consume(false,0,0);
+    model.consume(false,1,1);
+    model.consume(true,0,1);
+    model.consume(true,1,0);
+    if (model.match()!=std::vector<int>{1,0})
+        throw std::runtime_error("Failed to co-locate shared input blocks");
+    for (int n=1;n<=6;++n) {
+        std::vector<std::vector<double>> matrix(n,std::vector<double>(n));
+        std::vector<int> perm(n);
+        std::iota(perm.begin(),perm.end(),0);
+        for (int a=0;a<n;++a) for (int b=0;b<n;++b)
+            matrix[a][b]=(a*a+3*b+2*a*b)%7;
+        const auto result=assignment(matrix);
+        auto order=result;
+        std::sort(order.begin(),order.end());
+        if (order!=perm || assignment(matrix)!=result)
+            throw std::runtime_error("Invalid or unstable GW assignment");
+        auto score=[&](const auto& v) {
+            double sum=0;
+            for (int b=0;b<n;++b) sum+=matrix[v[b]][b];
+            return sum;
+        };
+        do {
+            if (score(perm)<score(result)) throw std::runtime_error("Nonoptimal GW assignment");
+        } while (std::next_permutation(perm.begin(),perm.end()));
+    }
     using namespace periodic_detail;
     const Basis one{{0,1}};
     const Directory here{{Key{},0}},there{{Key{},1}};
