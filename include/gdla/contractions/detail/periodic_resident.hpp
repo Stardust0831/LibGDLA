@@ -37,6 +37,11 @@ inline bool gw_halo_fits(std::size_t words,std::size_t capacity,
     return words<=capacity && available>=4*gw_slice_bytes && available>=total/4;
 }
 
+// Preserve the existing one-hit policy for folded and complete rows.
+inline bool gw_release_w(bool keep,bool hit,bool spins,bool legacy,bool folded) {
+    return !keep || (hit && (!spins || legacy || folded));
+}
+
 struct GWInterval {
     double& seconds;
     double start=MPI_Wtime();
@@ -649,6 +654,7 @@ private:
     std::unique_ptr<Arena> sigma_;
     bool planned_=false,paired_plan_=false,row_policy_=false;
     bool cache_halo_=false,cached_folded_=false;
+    bool reuse_spins_=false;
     // The two spin channels share all input routes and slices. Cache only
     // the choice of outputs and the corresponding closure work for the
     // reduced channel. A failed check selects the ordinary work list.
@@ -1266,6 +1272,12 @@ public:
             MPI_Allreduce(MPI_IN_PLACE,&keep,1,MPI_INT,MPI_MIN,comm_);
         else keep=0;
         cache_halo_=keep!=0;
+        const char* spins_setting=std::getenv("LIBGDLA_GW_KEEP_SPINS");
+        int spins=spins_setting && std::string_view(spins_setting)=="1";
+        if (cache_halo_)
+            MPI_Allreduce(MPI_IN_PLACE,&spins,1,MPI_INT,MPI_MIN,comm_);
+        else spins=0;
+        reuse_spins_=spins!=0;
         std::vector<unsigned long long> peaks;
         verdict.run([&] {
             for (auto& input:halos_) input.reset();
@@ -1860,7 +1872,8 @@ public:
                     verdict.run([&] {
                         // The reduction panel is dead before the next halo is allocated.
                         engine_.release_work();
-                        if (s==Stage::Pair11 && last && (!keep_w || hit)) {
+                        if (s==Stage::Pair11 && last &&
+                            gw_release_w(keep_w,hit,reuse_spins_,legacy,fold_w)) {
                             // Close11 uses only H and C.
                             halos_[Screened].reset();
                             sources_[Screened]=nullptr;

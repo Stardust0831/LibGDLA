@@ -937,6 +937,17 @@ void mesh8(int rank,int ranks,bool gpu) {
     if (count!=512 || err!=0 || total!=8200 || hi>8+16*((512+ranks-1)/ranks)) MPI_Abort(MPI_COMM_WORLD,3);
 }
 #if DDLA_HAS_GPU
+void spin_halo_lifetime() {
+    using periodic_detail::gw_release_w;
+    if (gw_release_w(true,true,true,false,false) ||
+        gw_release_w(true,false,false,false,false) ||
+        !gw_release_w(false,false,true,false,false) ||
+        !gw_release_w(true,true,false,false,false) ||
+        !gw_release_w(true,true,true,true,false) ||
+        !gw_release_w(true,true,true,false,true))
+        throw std::runtime_error("Incorrect screened halo release policy");
+}
+
 void resident_slice_budget() {
     {
         using namespace periodic_detail;
@@ -1519,6 +1530,7 @@ int main(int argc,char** argv) {
         }
 #if DDLA_HAS_GPU
         resident_slice_budget();
+        spin_halo_lifetime();
         reduced_close22_schedule();
 #endif
         check_screening_order(rank,ranks);
