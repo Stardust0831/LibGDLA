@@ -798,6 +798,13 @@ and owners. The paired path shares two products.
   output owner adds each contribution to its previous sum. The new
   grouping can change roundoff. Check `compact_profile().reversed_close12`
   and compare complex outputs by global key.
+  With `LIBGDLA_GW_BALANCE=1` on all ranks, multi-rank paired GPU rows
+  using CCL can assign each right product and its Close12 work together.
+  The planner matches whole bundles to ranks by estimated input footprint
+  and weighted term counts. Sigma ownership stays fixed. This heuristic
+  applies to at most 64 ranks, requires every reverse key and skips
+  shared rows and checked spinor plans. Compare peak device use and
+  wall time for the target workload before enabling it routinely.
 * **Pair11** forms each panel of CᵀW once and contracts it with both G
   fields. At fixed W, distinct canonical C images map to disjoint H
   tiles. Neighbouring output atoms with equal AO widths can therefore

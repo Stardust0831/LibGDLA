@@ -1,7 +1,10 @@
 // Persistent numerical inputs and owner-local outputs for periodic GPU CWCG.
 #pragma once
+#include <cstdlib>
+#include <string_view>
 #include "periodic_loop3_gpu.hpp"
 #include "periodic_ccl.hpp"
+#include "gw_placement.hpp"
 #include <memory>
 #include <gdla/gdla_config.h>
 #if GDLA_HAS_CHI0_KERNELS
@@ -1225,6 +1228,11 @@ public:
     const std::shared_ptr<const Directory>& output_owners() const { return output_owners_; }
     void plan(const Stores& stores,Directory left,Directory right,Directory h,Directory sigma,
               bool paired,bool row_layout,Verdict& verdict,bool check_pairs=false,bool shared_row=false) {
+        const char* balance_setting=std::getenv("LIBGDLA_GW_BALANCE");
+        int balance=balance_setting && std::string_view(balance_setting)=="1";
+        if (paired && row_layout && !check_pairs && ranks_>1)
+            MPI_Allreduce(MPI_IN_PLACE,&balance,1,MPI_INT,MPI_MIN,comm_);
+        else balance=0;
         std::array<int,4> fits{};
         planned_=false;
         paired_plan_=paired;
@@ -1246,9 +1254,57 @@ public:
             // Close12 for (A,B,R) reads the right X row of B. Compute
             // it beside that row and return the small AO result. Keep
             // Sigma ownership unchanged, including for the other stages.
+            // All directories are global here. Reassign whole right-hand
+            // bundles only when every requested output has its reverse.
+            // Limit the matching matrix and the rank-pair input scans.
+            const auto inputs=owners_[Coeff].size()+owners_[Screened].size()+owners_[Green].size();
+            const bool remap=balance && transport_.ccl() && !shared_row &&
+                ranks_<=64 && inputs<=std::size_t(1u<<26)/ranks_/ranks_ &&
+                inputs<=std::size_t(1u<<18) && !owners_[Sigma].empty() &&
+                std::all_of(owners_[Sigma].begin(),owners_[Sigma].end(),
+                    [&](const auto& v){return owners_[Right].count(reversed_key(v.first,period_));});
+            if (remap) {
+                std::array<std::map<Key,std::size_t>,3> ident;
+                std::vector<std::size_t> bytes;
+                std::vector<int> source;
+                for (auto slot:{Coeff,Screened,Green})
+                    for (const auto& [k,r]:owners_[slot]) {
+                        ident[slot].emplace(k,bytes.size());
+                        bytes.push_back(std::size_t(count(shape(field(slot),k,ao_,aux_)))*
+                                        sizeof(T)*(slot==Green?2:1));
+                        source.push_back(r);
+                    }
+                gw_placement::BundleCost model(ranks_,bytes);
+                for (std::size_t j=0;j<bytes.size();++j) model.consume(false,source[j],j);
+                for (Stage st:stages) {
+                    const bool move=st==Stage::RightCG || st==Stage::Close12;
+                    auto fields=operands(st);
+                    auto& output=owners_[output_slot(st)];
+                    // Relative operation costs used for balancing only.
+                    const double weight=st==Stage::Close22 ? 1.0 : st==Stage::Pair11 ? .8 :
+                        st==Stage::Close21 || st==Stage::Close12 ? .33 : .1;
+                    walk(st,[&](const Term& t) {
+                        auto owner=output.find(t.out);
+                        if(owner==output.end())return;
+                        int r=st==Stage::Close12 ? owners_[Right].at(reversed_key(t.out,period_))
+                                                : owner->second;
+                        (move ? model.moving_work : model.fixed_work)[r]+=weight;
+                        for(int a=0;a<fields.count;++a) {
+                            auto slot=input_slot(fields.field[a],st);
+                            if(slot<=Green)model.consume(move,r,ident[slot].at(t.input[a]));
+                        }
+                    });
+                }
+                const auto dest=model.match();
+                auto ordered=dest;
+                std::sort(ordered.begin(),ordered.end());
+                for(int r=0;r<ranks_;++r)
+                    if(ordered[r]!=r)throw std::logic_error("non-permutation of right owners");
+                for(auto& [k,r]:owners_[Right])r=dest.at(r);
+            }
             if (paired && row_layout && transport_.ccl() &&
-                gw_reverse_rows(owners_[Sigma],owners_[Right],owners_[Coeff],
-                                owners_[Screened],ao_.size(),period_,ranks_,shared_row)) {
+                (remap || gw_reverse_rows(owners_[Sigma],owners_[Right],owners_[Coeff],
+                                 owners_[Screened],ao_.size(),period_,ranks_,shared_row))) {
                 for (const auto& [k,r]:owners_[Sigma]) {
                     const auto dst=owners_[Right].at(reversed_key(k,period_));
                     right_output_.emplace_hint(right_output_.end(),k,dst);
