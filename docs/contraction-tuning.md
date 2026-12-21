@@ -707,7 +707,11 @@ blocks. For five atoms and 16 ranks the group sizes are 4, 3, 3, 3 and 3.
 With 64 cells the first group assigns 80 blocks to each rank. Its first
 rank owns all 64 cells for the first partner and 16 for the next partner.
 
-Active symmetry sectors keep the 3D distribution. Outside the
+Active symmetry sectors use the 3D distribution by default. An explicit
+`LIBGDLA_PERIODIC_GW_LAYOUT=row` on compact GPU GW also requests rows
+for sector-restricted outputs. The sector mask still selects the same
+global keys. The row policy reports the request even if an individual
+stage falls back to 3D. Outside the
 memory-aware automatic selection above, each stage falls back to 3D
 if rows outnumber ranks, a row has fewer keys than its group has ranks,
 or the largest estimated tile storage exceeds 1.25 times the mean.
