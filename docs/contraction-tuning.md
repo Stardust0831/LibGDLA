@@ -470,7 +470,7 @@ invalid inputs or runtime failures as errors.
 | GPU configuration | How to select it | Input requirements |
 |---|---|---|
 | One rank | `use_dense_blocks(ao, aux, block_size)` and `use_gpu()` | At most 128 atoms, exactly 13 orbitals and 61 auxiliary functions per atom, all pairs present in C, W and both G fields. |
-| Multiple ranks, uniform 13/61 | `use_atom_pairs(ao, aux)`, `use_gpu()` and `GDLA_MPI_DENSE_PAIR=1` | Same 13/61 dimensions, at most 256 atoms and at least the larger grid dimension. Sparse keys are allowed. |
+| Multiple ranks, uniform 13/61 | `use_atom_pairs(ao, aux)`, `use_gpu()` and `GDLA_MPI_DENSE_PAIR=1` | At least as many atoms as the larger grid dimension. Local tiles and panels must fit the device index limits. Explicit pairing allows sparse keys. |
 | Multiple ranks, mixed auxiliary widths | `use_atom_pairs(ao, aux)` and `use_gpu()` | The two G fields have identical local keys after screening on every rank. The memory preflight must pass on all devices. |
 
 The default tries the guarded 13/61 route or a mixed-width pair on
@@ -501,14 +501,24 @@ subject to available memory. For ordinary atom-pair GW, `GDLA_DENSE22_PANEL`
 calls. Look for `GDLA_DENSE22_ROUTE` to distinguish ordinary atom-pair
 execution from the automatic fixed-size path (`dense_fixed=1`).
 
-**Experimental symmetry.** Leave `GDLA_TEST_SYMMETRIC_CWCG`,
-`GDLA_TEST_TRIANGULAR_TERM22` and `GDLA_TEST_TRIANGULAR_H11` unset for general
-inputs. They form a chain in that order, each requiring the previous option.
-The paired route restricts these experiments to gfx906, 256 atoms, a 2 × 2
-grid and panel width 32. The solver does not check block transpose symmetry
-of W or either signed G. The screened fields, including diagonal blocks,
-must satisfy it at every contraction. Unless construction guarantees this,
-verify all three fields at each time point or leave the switches off.
+**Ordinary real Γ weighting on CUDA.** For uniform 13/61 inputs, set
+`GDLA_EXPERIMENT_WEIGHT_ALGO0=1` to request cuBLAS algorithm 0 for the second
+both-centers multiply (FP64, TN, 13 × 13 × 793, beta one). This applies to
+ordinary atom-pair EXX and separate CWCG calls. The default is
+`DgemmBatched`, also used on HIP, on CUDA before 11 and when cuBLAS returns
+`CUBLAS_STATUS_NOT_SUPPORTED`. Other errors still propagate. See the
+[V100 measurements](benchmarks/c512-v100/README.md) before enabling it.
+
+**Distributed dense pairing.** A completed `GDLA_MPI_DENSE_PAIR n=...`
+audit line means the two signs used a combined term-22 product that bypasses
+the above selection. Leave the three symmetry controls unset for automatic
+checks. On compatible grids the solver tests block-transpose symmetry of W
+and both signed G fields. Set `GDLA_TEST_SYMMETRIC_CWCG=0` to disable the
+mirrored closure, `GDLA_TEST_TRIANGULAR_TERM22=0` to disable both triangular
+closures, or `GDLA_TEST_TRIANGULAR_H11=0` to disable only triangular H11.
+The automatic route requires 80% coverage in each field, or at least 60%
+in C with complete W and G fields, verified symmetry and both triangular
+closures. It also checks workspace on every rank.
 
 ## Checking a change
 
