@@ -655,6 +655,7 @@ private:
     std::set<Key> skipped_;
     std::array<std::vector<unsigned char>,7> omit_;
     bool reduce_outputs_=false;
+    bool keep_real_=false;
     std::unique_ptr<Arena> arena() { return std::make_unique<Arena>(engine_.queue()); }
 
     // Full rows provide both orientations. Choose one original owner
@@ -1247,6 +1248,12 @@ public:
         else balance=0;
         std::array<int,4> fits{};
         planned_=false;
+        const char* resident_setting=std::getenv("LIBGDLA_GW_RESIDENT_C");
+        int resident=resident_setting && std::string_view(resident_setting)=="1";
+        if (paired && row_layout && ranks_>1)
+            MPI_Allreduce(MPI_IN_PLACE,&resident,1,MPI_INT,MPI_MIN,comm_);
+        else resident=0;
+        keep_real_=resident!=0;
         paired_plan_=paired;
         folded_route_={};
         reversed_w_.clear();
@@ -1479,7 +1486,7 @@ public:
                                const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr,
                                bool reduce=false,bool real_coeff=false,bool fold_w=false) {
         const bool resident_real=real_coeff && GDLA_HAS_CHI0_KERNELS &&
-            std::is_same_v<T,std::complex<double>> && row_waves_ &&
+            std::is_same_v<T,std::complex<double>> && (row_waves_ || keep_real_) &&
             std::all_of(aux_.begin(),aux_.end(),[](const auto& a){return a.second<=INT_MAX/2;});
         engine_.use_real_coeff(real_coeff,resident_real);
         // Count only the existing agreements between stages. Exchanges

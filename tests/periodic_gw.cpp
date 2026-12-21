@@ -1253,6 +1253,15 @@ void checked_real_products(int rank,int ranks) {
         }
         const auto p=candidate.compact_profile();
         const auto ref=reference.compact_profile();
+        const char* opt=std::getenv("LIBGDLA_GW_RESIDENT_C");
+        int enabled=opt && std::string_view(opt)=="1";
+        MPI_Allreduce(MPI_IN_PLACE,&enabled,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
+        if (enabled) {
+            int stored=p.resident_real_words!=0;
+            MPI_Allreduce(MPI_IN_PLACE,&stored,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+            if (bool(stored)!=(pass!=1 && GDLA_HAS_CHI0_KERNELS) || ref.resident_real_words)
+                throw std::runtime_error("Invalid real panel residency");
+        }
         int bad=p.mirrored || ref.real_pair_terms || ref.real_close_terms;
         unsigned long long terms[2]={p.real_pair_terms,p.real_close_terms};
         MPI_Allreduce(MPI_IN_PLACE,terms,2,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
