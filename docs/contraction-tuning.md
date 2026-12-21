@@ -571,6 +571,13 @@ fit one slice and each device must still have at least 8 GiB and 25%
 free after the exchange. A failed memory query or a missing vote on any
 rank disables the extension. This check does not reserve scratch space.
 
+When `LIBGDLA_GW_KEEP_W=1` is active, set `LIBGDLA_GW_KEEP_SPINS=1`
+on every rank to keep the same unfolded multi-slice W halo after a hit.
+This can help consecutive spin channels sharing W. Replacing or freeing
+W, a failed solve or replanning invalidates the cache. Folded W and the
+original complete-row route retain their one-hit lifetime. Monitor
+`compact_profile().reused_w` and memory across all calls.
+
 For periodic spinor GW, call `check_spinor_pairs()` on every rank before
 `set_parallel` to request adjoint output recovery. The compact paired GPU
 path checks the folded, screened inputs. C must be real and finite, W must
