@@ -688,6 +688,12 @@ exchange format before sending. Include this setup and the temporary
 complex row in memory measurements. See the [four-device Bi₂Se₃
 comparison](periodic-gw-bi2se3.md) for complete and replay measurements.
 
+Set `LIBGDLA_GW_RESIDENT_C=1` on all ranks to retain verified real C
+on multi-rank paired compact GPU row plans outside the two-pass case.
+This option does not classify C. It requires the complex FP64 backend,
+the real-product kernels and the existing dimension checks. Test the
+peak during packing and on route changes as well as steady-state use.
+
 For equal-length rows with at least one rank per atom, the smallest
 rank group determines how many tiles a rank must hold even with uniform
 dimensions. Allow at most
