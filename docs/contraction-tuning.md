@@ -608,6 +608,14 @@ or a reduced symmetry sector retains direct evaluation. Inspect
 sign. Compare both spin calls including input setup and check `reused_w`
 on the second call.
 
+For restricted outputs set `LIBGDLA_GW_SECTOR_REAL_C=1` before supplying
+C on every rank. Paired complex GPU GW checks folded and screened C
+independently of the sector setter order. A missing vote, nonfinite value
+or nonzero imaginary part vetoes the new path globally. The sector-only
+result is ignored when the mask is disabled. G and W remain complex.
+The collective vote also runs with the option off so different settings
+across ranks cannot select inconsistent products.
+
 The same check identifies strictly real, finite C after folding. On a
 paired complex GPU call the Pair11 and shared Close22 panels can then
 multiply real C by the interleaved real and imaginary columns of W with

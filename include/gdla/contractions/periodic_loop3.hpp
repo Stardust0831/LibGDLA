@@ -75,6 +75,7 @@ class PeriodicLoop3 {
         Store store;
         bool padded = false;
         bool real=false,adjoint=false;  // Checked after folding and screening.
+        bool sector_real=false;         // Consumed only while output sectors are active.
         std::function<RI::Shape_Vector(const Key&)> shape_fn;
 #if DDLA_HAS_GPU
         std::unique_ptr<periodic_detail::Loop3Arena<T>> device;
@@ -523,6 +524,13 @@ private:
 
     bool check_spinor_=false;
 #if DDLA_HAS_GPU
+    static bool finite_real(const Store& store) {
+        for (const auto& [k,t]:store.local)
+            for (const auto& z:*t.data)
+                if (std::imag(z)!=0 || !std::isfinite(std::real(z))) return false;
+        return true;
+    }
+
     // Inspect the screened store, including periodic aliases. No result
     // depends on a spin label or on the values of a previous input.
     void check_mirror(Link role, Input& input, periodic_detail::Verdict& verdict) {
@@ -535,9 +543,7 @@ private:
         if (left_[1].size()>std::size_t(ranks_) &&
             (gw_layout_!=GwLayout::Auto || ranks_<3)) return;
         if (role==Link::a) {
-            int real=1;
-            for (const auto& [k,t]:store.local)
-                for (auto x:*t.data) if (std::imag(x)!=0 || !std::isfinite(std::real(x))) real=0;
+            int real=finite_real(store);
             MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
             input.real=real!=0;
             return;
@@ -667,8 +673,21 @@ private:
         if (device_) {
             if (classify_gw_c_ && check_spinor_ && !sectors_.active())
                 check_mirror(role,*input,verdict);
-            if (classify_gw_c_ && role == Link::a)
+            if (classify_gw_c_ && role == Link::a) {
+                // Fold first. Probe C independently of the ordering
+                // of set_Cs and set_symmetry. This makes no
+                // assertion about the adjoints of G or W, nor about the
+                // availability of the reverse output sector.
+                if constexpr (std::is_same_v<T,std::complex<double>>) {
+                    if (!check_spinor_ || sectors_.active()) {
+                        const char* mode=std::getenv("LIBGDLA_GW_SECTOR_REAL_C");
+                        int real=mode && std::string_view(mode)=="1" && finite_real(input->store);
+                        MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
+                        input->sector_real=real!=0;
+                    }
+                }
                 compact_gw_->classify_coeff(*input->device, input->store, verdict);
+            }
             input->store.local.clear();
         }
 #endif
@@ -1089,7 +1108,8 @@ private:
             auto other = compact_gw_->run({gw.a->device.get(), gw.w->device.get(), gw.g->device.get()},
                                           verdict, gw_stars_, restored_x_,
                                           partner ? partner->device.get() : nullptr,mirrors,
-                                          partner && gw.a==gw.b && gw.a->real,
+                                          partner && gw.a==gw.b &&
+                                              (gw.a->real || (sectors_.active() && gw.a->sector_real)),
                                           partner && check_spinor_ && gw.w->adjoint);
             auto first = compact_gw_->take_result();
             if (download) {
