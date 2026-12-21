@@ -1341,8 +1341,10 @@ private:
             };
 #if DDLA_HAS_GPU
             bool common_rows = false;
+            // Explicit sector rows use the ordinary per-stage skew and size
+            // guards. Automatic planning still assumes complete output rows.
+            if (compact_gw_ && gw_layout_ == GwLayout::Row) policy = Placement::GwRows;
             if (compact_gw_ && !sectors_.active()) {
-                if (gw_layout_ == GwLayout::Row) policy = Placement::GwRows;
                 if (gw_layout_ == GwLayout::Auto && !accumulate_into_result) {
                     out_owner = place_3d(outputs, ranks_, output_bytes);
                     const GwRowBudget budget{std::size_t(free_min),panel_terms_,stores[C]->owner};

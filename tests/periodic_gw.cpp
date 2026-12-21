@@ -293,6 +293,13 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
         };
         gw.cal_Sigmas({"c","w","g"});
         check_sector(gw.Sigmas);
+#if DDLA_HAS_GPU
+        if (gpu && gw.uses_compact_gpu()) {
+            const char* setting=std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT");
+            const bool row=setting && std::string_view(setting)=="row";
+            if (gw.compact_profile().row_policy!=row) bad=1;
+        }
+#endif
         if (gw.can_try_Sigmas_pair()) {
             std::array<Input<T>,2> both;
             if (!gw.try_cal_Sigmas_pair("c","w",{"g","g"},both)) bad=1;
