@@ -324,6 +324,15 @@ in LibGDLA. The tests use LibRI physics classes as independent references.
   Call `set_dCs` and `set_dVs` before `cal_force()`, and `set_dCRs` and
   `set_dVRs` before `cal_stress()`. Pass `true` to retain dH. The caller
   applies the physical sign, spin factors and volume normalization.
+
+  For a mixed response term, call `set_Ds(right)` then
+  `cal_force(left, save)`. The argument `left` is a distributed density in
+  the same format as `right`. It is folded without screening and conjugated
+  in the final inner product. The saved derivatives still come from the
+  effective `right` density. The outer density applies only to this call.
+  As with `cal_force()`, the result is one contribution. For a real
+  bilinear exchange derivative, add the contribution with the two
+  densities interchanged.
 - [PeriodicHartree::compute](include/gdla/contractions/periodic_hartree.hpp)
   accepts complex FP64 C blocks, replicated weighted AO densities and a
   replicated bare q=0 metric. Supply one owner for each original (I,J,R).

@@ -95,7 +95,7 @@ public:
         v.run([&] { if (pending_) next = Hs; });
         v.agree();
         add(next, {p11, p12, p21, p22}, 1, "", "", "", pending_ ? "delta" : "");
-        const auto e = inner(next);
+        const auto e = inner(next, raw_);
         Hs.swap(next);
         energy = e;
         valid_ = true;
@@ -106,6 +106,17 @@ public:
     // Keep dH only on request. Each endpoint uses its own output atom.
     void cal_force(bool save = false) {
         check_density();
+        compute_force(raw_, save);
+    }
+
+    // Only this call uses outer. Keep the Loop3 links and raw D intact.
+    void cal_force(const Native& outer, bool save = false) {
+        check_density();
+        compute_force(collect(outer, -1), save);
+    }
+
+private:
+    void compute_force(const Store& outer, bool save) {
         decltype(force) result;
         decltype(dHs) saved;
         for (int i = 0; i < 3; ++i) {
@@ -114,19 +125,20 @@ public:
             add(h, {p11, p12}, -1, tag, "", "");
             add(h, {p21, p22},  1, tag, "", "");
             add(h, {p22, p21},  1, "", "", tag);
-            inner(h, &result[i], 0);
+            inner(h, outer, &result[i], 0);
             if (save) saved[i][0].swap(h);
             h.clear();
             add(h, {p22, p12}, -1, "", "", tag);
             add(h, {p11, p21}, -1, "", tag, "");
             add(h, {p12, p22},  1, "", tag, "");
-            inner(h, &result[i], 1);
+            inner(h, outer, &result[i], 1);
             if (save) saved[i][1].swap(h);
         }
         force.swap(result);
         dHs.swap(saved);
     }
 
+public:
     void cal_stress(bool save = false) {
         check_density();
         Tile result;
@@ -140,7 +152,7 @@ public:
             add(h, {p11, p21}, 1, tag, "", "");
             add(h, {p11, p21}, 1, "", "", tag);
             add(h, {p11, p21}, 1, "", tag, "");
-            result(i, j) = inner(h);
+            result(i, j) = inner(h, raw_);
             if (save) saved[i][j].swap(h);
         }
         stress = std::move(result);
@@ -244,11 +256,11 @@ private:
         loop_.cal_loop3(labels, h, factor, names);
     }
 
-    T inner(const Native& h, std::map<int, T>* atoms = nullptr, int end = 0) const {
+    T inner(const Native& h, const Store& outer, std::map<int, T>* atoms = nullptr, int end = 0) const {
         using namespace periodic_detail;
         auto aligned = distribute_shaped(comm(), rank_, ranks_, period_, [&](const Key& k) {
             return shape(G, k, ao_, aux_);
-        }, h, -1, &raw_.owner);
+        }, h, -1, &outer.owner);
         Verdict v(comm());
         std::vector<T> sums;
         v.run([&] {
@@ -256,7 +268,7 @@ private:
             std::map<int, std::size_t> offsets;
             if (atoms) for (const auto& a : ao_) offsets.emplace(a.first, offsets.size());
             for (const auto& [k, t] : aligned.local) {
-                const auto& d = raw_.local.at(k);
+                const auto& d = outer.local.at(k);
                 T part{};
                 for (int i = 0, n = count(t.shape); i < n; ++i) {
                     if constexpr (std::is_same_v<T, double>) part += d.ptr()[i] * t.ptr()[i];
