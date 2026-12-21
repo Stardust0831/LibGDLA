@@ -758,15 +758,20 @@ bool experiment_flag(const char *name) {
     return value && std::string_view(value) == "1";
 }
 
+bool has_fixed_basis(const Grid &grid, const Sizes &ao, const Sizes &aux) {
+    return std::all_of(grid.atoms().begin(), grid.atoms().end(), [&](int atom) {
+            const auto p = ao.find(atom), u = aux.find(atom);
+            return p != ao.end() && u != aux.end() && p->second == dense22::ao && u->second == dense22::aux;
+        });
+}
+
 void both_centers(const Grid &grid, const Sizes &ao, const Sizes &aux, const Map &reversed_c,
                   const Panel &weight, const Field &x, Field &result, Engine &engine) {
     const auto rows = basis_on(grid.row_atoms(), ao, aux), cols = basis_on(grid.col_atoms(), ao, aux);
     // The second product is TN in column-major order, with beta one.
-    // Only uniform 13/61 inputs give the measured 13 x 13 x 793 shape throughout.
-    const auto algorithm = experiment_flag("GDLA_EXPERIMENT_WEIGHT_ALGO0") &&
-        std::all_of(grid.atoms().begin(), grid.atoms().end(), [&](int a) {
-            return ao.at(a) == dense22::ao && aux.at(a) == dense22::aux;
-        }) ? gpu::BatchAlgorithm::Algo0 : gpu::BatchAlgorithm::Default;
+    // Restrict the opt-in to uniform 13/61 inputs (13 x 13 x 793).
+    const auto algorithm = experiment_flag("GDLA_EXPERIMENT_WEIGHT_ALGO0") && has_fixed_basis(grid, ao, aux)
+        ? gpu::BatchAlgorithm::Algo0 : gpu::BatchAlgorithm::Default;
     Panel left, right;
     for (int j : grid.atoms()) {
         left.share(grid, x, j, Scope::Row);
@@ -833,6 +838,7 @@ void weighted_y(const Grid &grid, const Sizes &ao, const Sizes &aux, const Panel
     });
     batch.flush();
 }
+
 bool supports_dense_fixed(const Grid &grid, const Sizes &ao, const Sizes &aux,
                           const Map &c, const Map &w, const Map &g) {
     const auto &atoms = grid.atoms();
@@ -840,12 +846,9 @@ bool supports_dense_fixed(const Grid &grid, const Sizes &ao, const Sizes &aux,
     if (grid.nrows() != 1 || grid.ncols() != 1 || n == 0 || n > 128 ||
         c.size() != n*n || w.size() != n*n || g.size() != n*n)
         return false;
-    for (int a : atoms)
-        if (ao.at(a) != dense22::ao || aux.at(a) != dense22::aux)
-            return false;
     // After check_field validates ownership and shapes, n*n entries guarantee
     // that each pair is present, including explicitly stored zero tensors.
-    return true;
+    return has_fixed_basis(grid, ao, aux);
 }
 
 int dense22_panel(const Grid &grid, const Sizes &ao, const Sizes &aux,
@@ -1841,10 +1844,7 @@ static int mpi_dense_pair_panel_limit(const Grid &grid) {
 bool supports_mpi_dense_pair(const Grid &grid, const Sizes &ao, const Sizes &aux) {
     return mpi_dense_pair_panel_limit(grid) &&
         grid.atoms().size() >= size_t(std::max(grid.nrows(), grid.ncols())) &&
-        std::all_of(grid.atoms().begin(), grid.atoms().end(), [&](int atom) {
-            const auto p = ao.find(atom), u = aux.find(atom);
-            return p != ao.end() && u != aux.end() && p->second == dense22::ao && u->second == dense22::aux;
-        });
+        has_fixed_basis(grid, ao, aux);
 }
 
 static bool supports_mpi_dense_symmetry(const Grid &grid) {

@@ -24,6 +24,15 @@ if(BUILD_TESTING)
         set_tests_properties(dense_pair_gemm_gpu_1 PROPERTIES TIMEOUT 300
             ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_H11_DENSE=1;GDLA_TERM22_DENSE=1;GDLA_TERM22_J_PANEL=2")
     endif()
+    if(gdla_test_gamma_gpu AND gdla_device_language STREQUAL "CUDA")
+        # The sparse 13/61 case uses ordinary atom pairs. Mixed shapes retain their default dispatch.
+        add_test(NAME weight_algo0_gpu_1
+            COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 1
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_public_dense_fixed_test>
+                    ${MPIEXEC_POSTFLAGS} --gpu)
+        set_tests_properties(weight_algo0_gpu_1 PROPERTIES TIMEOUT 300
+            ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;GDLA_EXPERIMENT_WEIGHT_ALGO0=1")
+    endif()
     if(gdla_test_gamma_multi_gpu)
         add_test(NAME mpi_dense_pair_gpu_4
             COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" 4
