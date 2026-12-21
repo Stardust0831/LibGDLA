@@ -1229,6 +1229,63 @@ void checked_real_products(int rank,int ranks) {
     }
 }
 
+// Compare the sector-only fast path to the same solver with the option
+// disabled. One dissenting rank or a nonzero imaginary part must veto it.
+void sector_real_products(int rank,int ranks) {
+    using Z=std::complex<double>;
+    constexpr const char* option="LIBGDLA_GW_SECTOR_REAL_C";
+    const char* old=std::getenv(option);
+    const bool had=old!=nullptr;
+    const std::string saved=old ? old : "";
+    const Cell period{3,2,1};
+    const std::array<std::string,2> signs{"p","m"};
+    periodic_detail::OutputSectors::Map sectors;
+    for (int a:{3,8}) for (int b:{3,8}) if (a<=b)
+        for (int r=-1;r<=1;++r) for (int y=-1;y<=0;++y)
+            sectors[{a,b}].insert({r,y,0});
+    for (int pass=0;pass<4;++pass) {
+        auto c=fixture<Z>(0,rank,ranks,period,false,true,ao,true);
+        for (auto& [a,row]:c) for (auto& [br,t]:row)
+            for (auto& z:*t.data) z=Z(z.real()/8.,0.);
+        if (pass==2 && rank==0) c.begin()->second.begin()->second.ptr()[0]+=Z(0.,1.e-25);
+        std::array<Input<Z>,2> reference;
+        for (bool enable:{false,true}) {
+            setenv(option,enable && (pass!=3 || rank!=0) ? "1" : "0",1);
+            PeriodicGW<Z> gw(ao,aux,3);
+            gw.use_gpu();
+            gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+            if (pass==1) gw.set_symmetry(true,sectors);
+            gw.set_Cs(c,0);
+            if (pass!=1) gw.set_symmetry(true,sectors);
+            gw.set_Ws(fixture<Z>(1,rank,ranks,period,false,true),0);
+            gw.set_Gs_pair(fixture<Z>(2,rank,ranks,period,false,true),
+                           fixture<Z>(3,rank,ranks,period,false,true),0,signs);
+            std::array<Input<Z>,2> actual;
+            if (!gw.try_cal_Sigmas_pair("","",signs,actual))
+                throw std::runtime_error("Missing signed sector result");
+            const auto p=gw.compact_profile();
+            int fast=p.real_pair_terms || p.real_close_terms;
+            MPI_Allreduce(MPI_IN_PLACE,&fast,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+            if (bool(fast)!=(enable && pass<2 && GDLA_HAS_CHI0_KERNELS))
+                throw std::runtime_error("Invalid sector C classification");
+            if (!enable) { reference=std::move(actual); continue; }
+            for (int s:{0,1}) {
+                if (actual[s].size()!=reference[s].size())
+                    throw std::runtime_error("Changed sector ownership");
+                for (const auto& [a,row]:reference[s]) {
+                    if (row.size()!=actual[s].at(a).size())
+                        throw std::runtime_error("Changed sector support");
+                    for (const auto& [key,t]:row)
+                        if (!((actual[s].at(a).at(key)-t).norm(2)<=1.e-10))
+                            throw std::runtime_error("Incorrect sector product");
+                }
+            }
+        }
+    }
+    if (had) setenv(option,saved.c_str(),1);
+    else unsetenv(option);
+}
+
 // Alternate the adjoint and direct schedules on one W. Compare every
 // owner-local block with a full paired contraction using the same inputs.
 void checked_spinor_pair(int rank,int ranks) {
@@ -1429,6 +1486,7 @@ int main(int argc,char** argv) {
         {
             checked_spinor_pair(rank,ranks);
             checked_real_products(rank,ranks);
+            sector_real_products(rank,ranks);
         }
 #endif
         // Unequal AO/aux dimensions and 21 translations exercise both panel
